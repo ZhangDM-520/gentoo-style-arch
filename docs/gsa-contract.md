@@ -2409,3 +2409,43 @@ run lock and retires removed or replaced entries. Both commands accept
 of `-Md --fix`. An incomplete local DB read prevents reconciliation. A
 post-transaction bookkeeping failure is reported without changing the
 landed transaction's outcome or replacing the prior snapshot.
+
+*Amendment (2026-11-30, opt-in recipe catalog completion).* When
+`recipe_manifest_url` is configured, recipe target, output and group
+completion use the HTTPS catalog. Only those completion positions consult the
+catalog. The unprivileged invocation uses its own `$XDG_CACHE_HOME/gsa/catalogs`
+or `~/.cache/gsa/catalogs`. Entries are keyed by URL. A missing or hour-old
+entry gets a refresh attempt bounded to one second. An invalid or unavailable
+response leaves any previously validated cache usable. Completion still exits
+zero and emits no diagnostics on failure.
+
+*Amendment (2026-11-30, pacman database refresh).* `-Sy [--config PATH]`
+requires root and runs `pacman -Sy` with the selected pacman configuration.
+It takes no recipe targets or ranges, opens no recipe workspace, and emits
+no GSA build record. Pacman owns the transaction output and process status.
+The pre-build recipe preparation pass remains in the build pipeline.
+
+*Amendment (2026-11-30, recipe catalog publication gate).*
+`--check-recipe-catalog <manifest-path>` validates a local catalog without
+evaluating or fetching recipe code. It validates the shared declarative
+policy and uses the recipe-local topology resolver to reject invalid
+records, ambiguous providers, and dependency cycles. It exits 0 on a valid
+catalog and 2 with a diagnostic on failure.
+
+
+*Amendment (2026-11-30, catalog-backed build and update).* With
+`recipe_manifest_url` set, `-Sl`, `-Qt`, `-Qg` and build selection read the
+catalog metadata. Build runs select the scope with the existing graph and
+fetch or reuse the verified archives for the selected lanes. The build user
+expands them in per-run staging and the existing scheduler consumes that
+staging. Source preparation still verifies release inputs. A catalog lane
+with unverifiable upstream inputs defers so independent lanes can proceed.
+
+In catalog mode, `-Syu` runs pacman's stock upgrade before checking current
+GSA ownership. `-Su` uses the existing pacman sync databases. Stable output
+checks use the declared Arch package mapping and pacman version comparison.
+Development checks use revision evidence copied from digest-bound archive
+sidecars into ownership when an install lands. Weekly snapshot checks use
+the existing Monday-boundary resolver. Once accepted, rebuilds run through
+`-S` with the catalog already selected. A dry run skips the stock transaction
+and weekly snapshot materialization.

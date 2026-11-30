@@ -14,6 +14,7 @@
 //! panic.
 
 mod distributed;
+pub use distributed::{inspect_catalog, CatalogRecipe};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -696,7 +697,10 @@ pub fn load_project(root: &Path) -> Result<ProjectConfig, TopologyError> {
                 .ok_or_else(|| {
                     TopologyError::whole(
                         &path.to_string_lossy(),
-                        format!("topology file not found ({})", gsa_model::config::WORKSPACE_HINT),
+                        format!(
+                            "topology file not found ({})",
+                            gsa_model::config::WORKSPACE_HINT
+                        ),
                     )
                 })?;
             (false, text)

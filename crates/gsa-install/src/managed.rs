@@ -56,6 +56,10 @@ struct Owner {
     archive_sha256: String,
     run_id: String,
     identity: EntryIdentity,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    vcs_revisions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_commit: Option<String>,
 }
 
 pub struct Incoming {
@@ -64,21 +68,115 @@ pub struct Incoming {
     version: String,
     recipe: Option<String>,
     archive_sha256: String,
+    vcs_revisions: BTreeMap<String, String>,
+    snapshot_commit: Option<String>,
 }
 
 impl Incoming {
     fn capture(db: &LocalDb, archive: &Path, recipe: Option<String>) -> Result<Self, String> {
         let info = gsa_recipe::pkginfo::read_pkginfo(archive).map_err(|error| error.to_string())?;
-        let (archive_sha256, _) =
+        let (archive_sha256, archive_size) =
             gsa_state::index::hash_archive(archive).map_err(|error| error.to_string())?;
+        let vcs_revisions = read_vcs_revisions(archive, &archive_sha256, archive_size);
         Ok(Self {
             previous: db.entry_identity(&info.pkgname),
             name: info.pkgname,
             version: info.version,
             recipe,
             archive_sha256,
+            vcs_revisions,
+            snapshot_commit: None,
         })
     }
+}
+
+fn read_vcs_revisions(archive: &Path, digest: &str, size: u64) -> BTreeMap<String, String> {
+    use gsa_recipe::freshness::{manifest_path, VcsBaseline};
+    use std::io::Read;
+    let baseline = (|| {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(manifest_path(archive))
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        const LIMIT: u64 = 1024 * 1024;
+        let length = file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+        if length as u64 > LIMIT {
+            return None;
+        }
+        let baseline = VcsBaseline::parse(&text).ok()?;
+        (baseline.archive_sha256 == digest && baseline.archive_size == size).then_some(baseline)
+    })();
+    baseline
+        .into_iter()
+        .flat_map(|baseline| baseline.rows)
+        .map(|row| (row.key, row.revision))
+        .collect()
+}
+
+pub(crate) fn attach_snapshot_commit(incoming: &mut [Incoming], recipe_dir: &Path) {
+    use gsa_recipe::freshness::{source_vcs, vcs_source_key, vcs_source_ref_info, RefKind};
+    if !incoming.iter().any(|item| !item.vcs_revisions.is_empty()) {
+        return;
+    }
+    let Ok(sources) = gsa_recipe::sync::pkgbuild_array_checked(recipe_dir, "source") else {
+        return;
+    };
+    let Some(primary) = sources.iter().find(|entry| source_vcs(entry).is_some()) else {
+        return;
+    };
+    let Some(source) = vcs_source_ref_info(primary).filter(|source| source.kind == RefKind::Commit)
+    else {
+        return;
+    };
+    let key = vcs_source_key(primary);
+    for item in incoming {
+        if let Some(revision) = item.vcs_revisions.get(&key) {
+            if revision
+                .to_ascii_lowercase()
+                .starts_with(&source.value.to_ascii_lowercase())
+            {
+                item.snapshot_commit = Some(revision.clone());
+            }
+        }
+    }
+}
+
+pub struct CurrentOwner {
+    pub name: String,
+    pub recipe: String,
+    pub version: String,
+    pub vcs_revisions: BTreeMap<String, String>,
+    pub snapshot_commit: Option<String>,
+}
+
+/// Read ownership against the live pacman database after the stock transaction.
+pub fn current(state: &Path, root: &Path) -> Result<Vec<CurrentOwner>, String> {
+    let database = Database::load(&state.join("ownership.json"))?;
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let Some(snapshot) = database.targets.get(&root) else {
+        return Ok(Vec::new());
+    };
+    let installed = complete_db(&root, !snapshot.owners.is_empty())?;
+    let mut owners = Vec::new();
+    for (name, owner) in &snapshot.owners {
+        if let Some(recipe) = &owner.recipe {
+            if owner_status(&installed, name, owner)? == OwnerStatus::Current {
+                owners.push(CurrentOwner {
+                    name: name.clone(),
+                    version: owner.version.clone(),
+                    recipe: recipe.clone(),
+                    vcs_revisions: owner.vcs_revisions.clone(),
+                    snapshot_commit: owner.snapshot_commit.clone(),
+                });
+            }
+        }
+    }
+    Ok(owners)
 }
 
 impl Database {
@@ -287,6 +385,8 @@ pub fn refresh(
                 version: item.version,
                 recipe: item.recipe,
                 archive_sha256: item.archive_sha256,
+                vcs_revisions: item.vcs_revisions,
+                snapshot_commit: item.snapshot_commit,
                 run_id: run_id.into(),
                 identity,
             },

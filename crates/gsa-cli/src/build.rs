@@ -74,7 +74,7 @@ pub const REAL_INSTALL_FLAGS: [&str; 13] = [
 /// `gsa -B <targets…> [ranges…]` — run the selection build-only. Returns the
 /// process exit code (§G.1) and writes every rendering through `out`/`err`.
 pub fn run_build(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    exit::render(run_build_with(inv, out, err, None), err)
+    exit::render(run_build_with(inv, out, err, None, None), err)
 }
 
 /// `gsa -S <targets…> [ranges…]` (contract §B.4): the build pipeline plus
@@ -88,7 +88,7 @@ pub fn run_build_install(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Wr
     } else {
         DecideMode::Checked
     };
-    exit::render(run_build_with(inv, out, err, Some(mode)), err)
+    exit::render(run_build_with(inv, out, err, Some(mode), None), err)
 }
 
 /// `Ok(code)` is a computed run code (§G.1's outcome classes); `Err(exit)` is
@@ -98,6 +98,7 @@ fn run_build_with(
     out: &mut dyn Write,
     err: &mut dyn Write,
     install: Option<DecideMode>,
+    locked_catalog: Option<crate::catalog::Catalog>,
 ) -> Result<i32, Exit> {
     // ── the run's compiler family (§B.11) ────────────────────────────────
     pin_toolchain(inv)?;
@@ -125,10 +126,26 @@ fn run_build_with(
     // read-only (`fetch: false`) and a host with no workspace yet preflights
     // nothing, so the gate answers rc 3 instead of dying in an unprivileged
     // state write (round-2 audit, F-R2-C-01).
+    let catalog_url = if inv.standalone_root.is_none() {
+        gsa_model::config::load()
+            .map_err(Exit::Usage)?
+            .recipe_manifest_url
+    } else {
+        None
+    };
+    if catalog_url.is_none() && std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some() {
+        return Err(Exit::Usage(
+            "a pinned build requires recipe_manifest_url".into(),
+        ));
+    }
     let mut draft: Option<select::SelectionDraft> = None;
-    let probe = match &inv.standalone_root {
-        Some(root) => Ok(root.clone()),
-        None => crate::resolve_root(false, inv.state_dir.as_deref()),
+    let probe = if catalog_url.is_some() {
+        Err(crate::RootFailure::NeedsRoot)
+    } else {
+        match &inv.standalone_root {
+            Some(root) => Ok(root.clone()),
+            None => crate::resolve_root(false, inv.state_dir.as_deref()),
+        }
     };
     match probe {
         Ok(root) => {
@@ -155,7 +172,7 @@ fn run_build_with(
         Err(crate::RootFailure::NotFound(_) | crate::RootFailure::NeedsRoot) => {}
     }
     let prefetch_ahead = resolve_prefetch(inv).map_err(Exit::Usage)?;
-    let cfg = prepare::pass_config(inv).map_err(Exit::Usage)?;
+    let mut cfg = prepare::pass_config(inv).map_err(Exit::Usage)?;
 
     // ── privilege gate (contract §B.10; after every usage preflight) ─────
     if let Some(exit) = crate::privilege_gate(
@@ -168,12 +185,33 @@ fn run_build_with(
     }
 
     // ── the run's workspace (§B.10): a mutating run may fetch the store ───
-    let root = crate::resolve_workspace(inv, err)?;
-    let project = gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
+    let catalog = match locked_catalog {
+        Some(catalog) => Some(catalog),
+        None => catalog_url
+            .as_deref()
+            .map(crate::catalog::load_for_build)
+            .transpose()
+            .map_err(Exit::Usage)?,
+    };
+    if let Some(catalog) = &catalog {
+        cfg.catalog = catalog.policies();
+    }
+    let root = if catalog.is_some() {
+        std::path::PathBuf::new()
+    } else {
+        crate::resolve_workspace(inv, err)?
+    };
+    let project = match &catalog {
+        Some(catalog) => catalog.project(&root).map_err(Exit::Usage)?,
+        None => gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?,
+    };
     let graph = Graph::build(&project.topology.records)
         .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-    let db =
-        RecipeDb::load(&root, graph.records()).map_err(|error| Exit::Usage(error.to_string()))?;
+    let db = match &catalog {
+        Some(catalog) => catalog.recipe_db(&root, graph.records()),
+        None => RecipeDb::load(&root, graph.records()),
+    }
+    .map_err(|error| Exit::Usage(error.to_string()))?;
     let ctx = Ctx {
         project: &project,
         graph: &graph,
@@ -435,6 +473,34 @@ fn run_build_with(
     // Startup orphan sweep (§K.3): dead runs' lane jobs and stale artifacts.
     lock::sweep_orphans(&state_dir, &run_id, err);
 
+    let staged = catalog
+        .as_ref()
+        .map(|catalog| {
+            catalog.stage(
+                selection.listed.iter().map(|(_, id)| id.to_string()),
+                &project.topology,
+            )
+        })
+        .transpose();
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(message) => {
+            let _ = writeln!(err, "gsa: {message}");
+            return Err(refuse_before_dispatch(
+                inv,
+                &selection,
+                &budget,
+                &state_dir,
+                out,
+                err,
+                RefusalClass::StartupRefused,
+            ));
+        }
+    };
+    let root = staged
+        .as_ref()
+        .map_or(root, |staged| staged.path().to_path_buf());
+
     // ── prune strength 1 first (§B.5 cluster letter `c`) ─────────────────
     if inv.modifiers.contains(&'c') {
         let mut report = gsa_build::clean::CleanReport::default();
@@ -618,7 +684,8 @@ fn run_build_with(
     let mut latents: Vec<String> = Vec::new();
     if install.is_some() {
         for id in std::iter::once("rust-git".to_string()).chain(core_members.iter().cloned()) {
-            if graph.index_of(id.as_str()).is_some()
+            if catalog.is_none()
+                && graph.index_of(id.as_str()).is_some()
                 && !selection.listed.iter().any(|(_, sel)| sel.as_str() == id)
                 && !latents.contains(&id)
             {
@@ -884,6 +951,8 @@ fn run_build_with(
     // only — the mid-run trigger is a real ABI mismatch and engages even
     // under `--allow-broken-rustc` (that flag is a PREFLIGHT escape hatch,
     // contract §B.8). The topology oracles come from the one graph view.
+    let staged_for_lane =
+        |id: &str| catalog.is_none() || ids.iter().any(|candidate| candidate.as_str() == id);
     let remediation = install.map(|_| supervisor::RemediationSetup {
         scratch_base: probe_scratch(),
         trigger_installs: vec!["llvm-git".to_string(), "llvm-libs-git".to_string()],
@@ -891,9 +960,16 @@ fn run_build_with(
         known: graph
             .records()
             .iter()
+            .filter(|record| staged_for_lane(record.id.as_str()))
             .map(|record| record.id.as_str().to_string())
             .collect(),
-        core_members: core_members.clone(),
+        core_members: if core_members.iter().all(|id| staged_for_lane(id)) {
+            core_members.clone()
+        } else {
+            // A sparse run can only remediate within its locked bundle set.
+            // Do not advertise a partial core chain as a valid repair.
+            Vec::new()
+        },
         toolchain_consumers: {
             let mut map = std::collections::HashMap::new();
             for trigger in ["llvm-git", "llvm-libs-git"] {
@@ -1034,6 +1110,12 @@ fn run_build_with(
         &run_outcome,
         prefetch_warnings,
     );
+    if let Some(catalog) = &catalog {
+        if let Some(replay) = record.continuation.command.strip_prefix("sudo ") {
+            record.continuation.command =
+                format!("sudo GSA_RECIPE_CATALOG_SHA256={} {replay}", catalog.digest,);
+        }
+    }
     // Which compiler built this, under which identity, and when (§H.2).
     let (toolchain, toolchain_identity) = record_toolchain(&graph, &record_root, &selection, true);
     record.stamp = gsa_model::RecordStamp {
@@ -1409,6 +1491,14 @@ fn run_update_inner(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, Exit> {
+    if inv.standalone_root.is_none() {
+        if let Some(url) = gsa_model::config::load()
+            .map_err(Exit::Usage)?
+            .recipe_manifest_url
+        {
+            return run_catalog_update(inv, &url, out, err);
+        }
+    }
     preflight_budget_syntax(inv)?;
 
     // ── read-only probe + usage preflight, then the gate (§B.10, §G.1) ───
@@ -1502,7 +1592,7 @@ fn run_update_inner(
     let state_dir =
         gsa_state::resolve_state_root(resolved_inv.state_dir.as_deref()).map_err(Exit::Usage)?;
 
-    // ── 1. the `-Sy` phase (`gsa -Syu` only — H9: `gsa -Su` updates with no
+    // ── 1. the recipe sync phase (`gsa -Syu` only — H9: `gsa -Su` updates with no
     //    sync pass). A dry run never rewrites recipes, so it runs no sync at
     //    all; the routing below owns the rc classes.
     if resolved_inv.sync_first && !resolved_inv.no_sync && !resolved_inv.dry_run {
@@ -1595,7 +1685,89 @@ fn run_update_inner(
     } else {
         DecideMode::Checked
     };
-    run_build_with(&update_inv, out, err, Some(mode))
+    run_build_with(&update_inv, out, err, Some(mode), None)
+}
+
+fn run_catalog_update(
+    inv: &Invocation,
+    url: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, Exit> {
+    preflight_budget_syntax(inv)?;
+    let _ = resolve_prefetch(inv).map_err(Exit::Usage)?;
+    let _ = prepare::pass_config(inv).map_err(Exit::Usage)?;
+    if let Some(exit) = crate::privilege_gate(
+        &inv.spelling(),
+        crate::invocation_privilege(inv, &crate::Command::Update),
+        true,
+        err,
+    ) {
+        return Err(exit);
+    }
+    let catalog = crate::catalog::load_for_build(url).map_err(Exit::Usage)?;
+    let root = Path::new("");
+    let project = catalog.project(root).map_err(Exit::Usage)?;
+    let graph =
+        Graph::build(&project.topology.records).map_err(|error| Exit::Usage(error.to_string()))?;
+    let db = catalog
+        .recipe_db(root, graph.records())
+        .map_err(|error| Exit::Usage(error.to_string()))?;
+    let ctx = Ctx {
+        project: &project,
+        graph: &graph,
+        db: &db,
+        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+    };
+    let selection = prepare::pass_selection(&ctx, inv, None).map_err(Exit::Usage)?;
+    let _ = resolve_budget(inv, &project, selection.listed.len()).map_err(Exit::Usage)?;
+    let conf = inv.config.as_deref().map(Path::new);
+    if inv.sync_first && !inv.dry_run {
+        let code = crate::pacman_sync("-Syu", inv.config.as_deref(), err);
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    let allowed = selection
+        .listed
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+    let pacman_root = pacman_db_root_for(conf).map_err(Exit::Usage)?;
+    let owners = gsa_install::managed::current(&state, &pacman_root).map_err(Exit::Usage)?;
+    let targets =
+        catalog.rebuild_targets(owners, &allowed, &project.topology, conf, inv.dry_run, err);
+    if targets.is_empty() {
+        let _ = writeln!(out, "No GSA-owned recipes need rebuilding.");
+        return Ok(0);
+    }
+    let mut build = inv.clone();
+    // Once the scope is accepted this is a normal -S run. Its continuation
+    // therefore resumes the build without repeating the stock transaction.
+    build.action = None;
+    build.sync_first = false;
+    build.targets = targets;
+    build.ranges.clear();
+    if inv.dry_run {
+        return plan_only(&ctx, &build, &project, root, out, err);
+    }
+    if crate::prompt::interactive(inv.machine_requested())
+        && !crate::prompt::confirm(
+            err,
+            &mut std::io::stdin().lock(),
+            "Build and install the listed recipes?",
+        )
+        .map_err(|error| Exit::Usage(error.to_string()))?
+    {
+        return Ok(0);
+    }
+    let mode = if inv.modifiers.contains(&'f') {
+        DecideMode::Force
+    } else {
+        DecideMode::Checked
+    };
+    run_build_with(&build, out, err, Some(mode), Some(catalog))
 }
 
 /// Fetch-ahead configuration (owner decision 1): prefetch is DEFAULT-ON
@@ -2578,7 +2750,6 @@ mod tests {
             &mut err,
             &prepare::SyncPhase {
                 refused: Some(crate::exit::RefusalClass::SyncRefused),
-                members: Vec::new(),
             },
             || Ok(budget()),
         )
@@ -2632,14 +2803,7 @@ mod tests {
             &dir,
             &mut deferred_out,
             &mut err,
-            &prepare::SyncPhase {
-                refused: None,
-                members: vec![prepare::SyncMember {
-                    id: gsa_model::RecipeId::new("gtk4-git").expect("id"),
-                    class: prepare::SyncClass::Defer("source-unfetchable"),
-                    reason: "source-unfetchable".to_string(),
-                }],
-            },
+            &prepare::SyncPhase { refused: None },
             || Ok(budget()),
         )
         .is_none());
@@ -2654,7 +2818,6 @@ mod tests {
                 &mut err,
                 &prepare::SyncPhase {
                     refused: Some(crate::exit::RefusalClass::SyncRefused),
-                    members: Vec::new(),
                 },
                 || Err("--lanes: garbage".to_string()),
             ),

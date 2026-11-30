@@ -5,7 +5,7 @@ use gsa_model::RecipeId;
 use gsa_recipe::dependency::{atom, satisfies, Atom, CmpOp};
 use serde::Deserialize;
 
-use super::{FsProbe, Topology, TopologyError, parse_topology, read_file};
+use super::{parse_topology, read_file, ConstProbe, FsProbe, RecipeProbe, Topology, TopologyError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +32,114 @@ struct Manifest {
     external: BTreeSet<String>,
     #[serde(default)]
     provider_overrides: BTreeMap<String, String>,
+}
+
+/// Recipe declarations and source metadata available without a recipe bundle.
+#[derive(Clone, Deserialize)]
+pub struct CatalogRecipe {
+    pub id: String,
+    pub path: String,
+    pub groups: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    topology: CatalogOverrides,
+    pub srcinfo: CatalogSources,
+}
+
+type SourceFields = BTreeMap<String, Vec<String>>;
+
+#[derive(Clone, Deserialize)]
+pub struct CatalogSources {
+    base: SourceFields,
+    pub outputs: BTreeMap<String, SourceFields>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CatalogOverrides {
+    checks: bool,
+    provides: Vec<String>,
+    depends: Vec<String>,
+    external: BTreeSet<String>,
+    provider_overrides: BTreeMap<String, String>,
+}
+
+fn borrow_fields(fields: &SourceFields) -> gsa_recipe::SrcinfoFields<'_> {
+    fields
+        .iter()
+        .map(|(key, values)| (key.as_str(), values.iter().map(String::as_str).collect()))
+        .collect()
+}
+
+impl CatalogSources {
+    pub fn vcs_sources(&self) -> impl Iterator<Item = &str> {
+        self.base
+            .iter()
+            .chain(self.outputs.values().flat_map(|fields| fields.iter()))
+            .filter(|(key, _)| matches!(key.as_str(), "source" | "source_x86_64"))
+            .flat_map(|(_, values)| values.iter().map(String::as_str))
+            .filter(|source| gsa_recipe::freshness::source_vcs(source).is_some())
+    }
+
+    pub fn render(&self) -> String {
+        use std::fmt::Write;
+        fn fields(out: &mut String, fields: &SourceFields) {
+            for (key, values) in fields {
+                for value in values {
+                    let _ = writeln!(out, "{key} = {value}");
+                }
+            }
+        }
+
+        let mut result = String::new();
+        fields(&mut result, &self.base);
+        for (name, section) in &self.outputs {
+            let _ = writeln!(result, "pkgname = {name}");
+            fields(&mut result, section);
+        }
+        result
+    }
+}
+
+impl CatalogRecipe {
+    fn into_recipe(self) -> Result<Recipe, TopologyError> {
+        let origin = PathBuf::from(format!("manifest.json ({})", self.path));
+        if self.path != format!("packages/{}", self.id) || matches!(self.id.as_str(), "." | "..") {
+            return Err(error(&origin, "invalid flat recipe path"));
+        }
+        let sections = gsa_recipe::SrcinfoSections {
+            base: borrow_fields(&self.srcinfo.base),
+            outputs: self
+                .srcinfo
+                .outputs
+                .iter()
+                .map(|(name, fields)| (name.as_str(), borrow_fields(fields)))
+                .collect(),
+        };
+        let metadata = Manifest {
+            id: self.id,
+            groups: self.groups,
+            tags: self.tags,
+            checks: self.topology.checks,
+            provides: self.topology.provides,
+            depends: self.topology.depends,
+            external: self.topology.external,
+            provider_overrides: self.topology.provider_overrides,
+        };
+        validate_fields(&origin, &self.path, &metadata)?;
+        from_sections(origin.clone(), self.path, metadata, &origin, sections)
+    }
+}
+
+pub fn inspect_catalog(
+    rows: Vec<CatalogRecipe>,
+) -> Result<super::TopologyInspection, TopologyError> {
+    let recipes = rows
+        .into_iter()
+        .map(CatalogRecipe::into_recipe)
+        .collect::<Result<Vec<_>, _>>()?;
+    resolve_topology(recipes, Path::new("manifest.json"), &ConstProbe(true))
 }
 
 struct Recipe {
@@ -84,6 +192,20 @@ fn discover(root: &Path, standalone: bool) -> Result<Vec<PathBuf>, TopologyError
     Ok(recipes)
 }
 
+fn validate_fields(file: &Path, path: &str, manifest: &Manifest) -> Result<(), TopologyError> {
+    // The existing strict topology parser handles groups, tags and IDs. Keep
+    // each manifest value within its own field and synthetic record.
+    if path.contains(['|', '\n', '\r'])
+        || RecipeId::new(&manifest.id).is_err()
+        || manifest.groups.iter().chain(&manifest.tags).any(|value| {
+            value.is_empty() || value.trim() != value || value.contains([',', '|', '\n', '\r'])
+        })
+    {
+        return Err(error(file, "invalid recipe ID, path, group or tag"));
+    }
+    Ok(())
+}
+
 fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, TopologyError> {
     let manifest: Manifest =
         toml::from_str(&read_file(&file)?).map_err(|e| error(&file, e.to_string()))?;
@@ -97,16 +219,7 @@ fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, Topolo
     if !dir.join("PKGBUILD").is_file() {
         return Err(error(&file, "missing PKGBUILD"));
     }
-    // The existing strict topology parser handles groups, tags and IDs. Keep
-    // each manifest value within its own field and synthetic record.
-    if path.contains(['|', '\n', '\r'])
-        || RecipeId::new(&manifest.id).is_err()
-        || manifest.groups.iter().chain(&manifest.tags).any(|value| {
-            value.is_empty() || value.trim() != value || value.contains([',', '|', '\n', '\r'])
-        })
-    {
-        return Err(error(&file, "invalid recipe ID, path, group or tag"));
-    }
+    validate_fields(&file, path, &manifest)?;
     if standalone {
         if manifest.checks
             || !manifest.depends.is_empty()
@@ -133,11 +246,21 @@ fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, Topolo
     let text = read_file(&src)?;
     let sections = gsa_recipe::parse_srcinfo_sections(&text, &src.to_string_lossy())
         .map_err(|e| error(&src, e.to_string()))?;
+    from_sections(file.clone(), path.to_string(), manifest, &src, sections)
+}
+
+fn from_sections(
+    file: PathBuf,
+    path: String,
+    manifest: Manifest,
+    src: &Path,
+    sections: gsa_recipe::SrcinfoSections<'_>,
+) -> Result<Recipe, TopologyError> {
     let version = sections
         .full_version()
-        .ok_or_else(|| error(&src, "missing package version or release"))?;
+        .ok_or_else(|| error(src, "missing package version or release"))?;
     if sections.outputs.is_empty() {
-        return Err(error(&src, "missing pkgname"));
+        return Err(error(src, "missing pkgname"));
     }
     let mut requirements: BTreeSet<String> = manifest.depends.iter().cloned().collect();
     let mut provides: BTreeSet<String> = manifest.provides.iter().cloned().collect();
@@ -150,7 +273,7 @@ fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, Topolo
             continue;
         }
         if RecipeId::new(output).is_err() {
-            return Err(error(&src, format!("invalid output name {output:?}")));
+            return Err(error(src, format!("invalid output name {output:?}")));
         }
         outputs.push(output.to_string());
         for field in ["provides", "depends", "makedepends", "checkdepends"] {
@@ -175,10 +298,10 @@ fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, Topolo
         }
     }
     if outputs.is_empty() {
-        return Err(error(&src, "recipe has no x86_64 output"));
+        return Err(error(src, "recipe has no x86_64 output"));
     }
     Ok(Recipe {
-        path: path.to_string(),
+        path,
         file,
         manifest,
         outputs,
@@ -389,6 +512,14 @@ pub(super) fn inspect(
         .into_iter()
         .map(|file| recipe(root, file, format.standalone))
         .collect::<Result<Vec<_>, _>>()?;
+    resolve_topology(recipes, marker, &FsProbe { root })
+}
+
+fn resolve_topology(
+    recipes: Vec<Recipe>,
+    origin: &Path,
+    probe: &dyn RecipeProbe,
+) -> Result<super::TopologyInspection, TopologyError> {
     let mut records = String::new();
     for recipe in &recipes {
         let manifest = &recipe.manifest;
@@ -400,13 +531,13 @@ pub(super) fn inspect(
             manifest.tags.join(",")
         ));
     }
-    let mut topology = parse_topology(&records, &marker.to_string_lossy(), &FsProbe { root })
-        .map_err(
-            |err| match err.line.and_then(|line| recipes.get(line - 1)) {
+    let mut topology =
+        parse_topology(&records, &origin.to_string_lossy(), probe).map_err(|err| {
+            match err.line.and_then(|line| recipes.get(line - 1)) {
                 Some(recipe) => error(&recipe.file, err.message),
                 None => err,
-            },
-        )?;
+            }
+        })?;
     let mut blockers = Vec::new();
     let graph = resolve(&recipes, &mut blockers)?;
     if let Err(reason) = check_cycles(&recipes, &topology, &graph) {
@@ -624,13 +755,11 @@ mod tests {
             "id = \" a\"\ngroups = [\"stable\"]\n",
         )
         .unwrap();
-        assert!(
-            store
-                .load()
-                .unwrap_err()
-                .to_string()
-                .contains("invalid recipe ID")
-        );
+        assert!(store
+            .load()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid recipe ID"));
     }
 
     #[test]
@@ -639,20 +768,16 @@ mod tests {
         std::fs::write(store.0.join("config/topology.conf"), "legacy malformed").unwrap();
         assert!(store.load().unwrap().records.is_empty());
         store.add("a", "unknown_key = true\n", "pkgname = a\n");
-        assert!(
-            store
-                .load()
-                .unwrap_err()
-                .to_string()
-                .contains("unknown_key")
-        );
+        assert!(store
+            .load()
+            .unwrap_err()
+            .to_string()
+            .contains("unknown_key"));
         std::fs::write(store.0.join("config/recipe-store.toml"), "version = 99\n").unwrap();
-        assert!(
-            store
-                .load()
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported recipe store version 99")
-        );
+        assert!(store
+            .load()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported recipe store version 99"));
     }
 }

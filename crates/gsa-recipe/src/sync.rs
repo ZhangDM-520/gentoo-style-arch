@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
@@ -1849,6 +1849,24 @@ fn snapshot_git() -> Command {
     cmd
 }
 
+/// Verify that a candidate advances the recorded snapshot on its mirror.
+pub fn snapshot_is_ancestor(mirror: &Path, previous: &str, candidate: &str) -> bool {
+    let valid = |sha: &str| {
+        (7..=64).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if !valid(previous) || !valid(candidate) {
+        return false;
+    }
+    snapshot_git()
+        .arg("-C")
+        .arg(mirror)
+        .args(["merge-base", "--is-ancestor", previous, candidate])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Recreate the `refs/` directory a bare mirror is required to have.
 ///
 /// Safe by construction: only `refs/` is touched. Every loose ref of a mirror
@@ -2356,14 +2374,7 @@ fn sync_snapshot_inner(
     // pin already recorded (a re-run later in the same week). Only forward
     // moves are written, so a second `-Sy` in one week is a no-op rather than
     // a rewind.
-    let is_ancestor = snapshot_git()
-        .arg("-C")
-        .arg(&mirror)
-        .args(["merge-base", "--is-ancestor", &source.commit, &sha])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !is_ancestor {
+    if !snapshot_is_ancestor(&mirror, &source.commit, &sha) {
         return SyncReport::nochange(pkg, NoChangeReason::Current);
     }
 
@@ -3230,6 +3241,49 @@ pub fn vcs_source_sum(
 #[derive(Clone, Debug, Default)]
 pub struct ArchOfficial;
 
+pub fn arch_version(name: &str, conf: Option<&Path>) -> Result<VersionAnswer, ProviderError> {
+    let mut command = Command::new("pacman");
+    command.env("LC_ALL", "C").arg("-Si");
+    if let Some(conf) = conf {
+        command.arg("--config").arg(conf);
+    }
+    if name.starts_with('-') {
+        command.arg("--");
+    }
+    let out = command
+        .arg(name)
+        .output()
+        .map_err(|e| ProviderError::ToolMissing(format!("pacman: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let err_text = String::from_utf8_lossy(&out.stderr).to_string();
+    let combined = format!("{text}{err_text}");
+    if out.status.success() {
+        if text.trim().is_empty() {
+            // A zero-exit answer that advertises nothing: nothing to sync to.
+            return Ok(VersionAnswer::UnknownName);
+        }
+        let version = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Version"))
+            .and_then(|l| l.trim_start().strip_prefix(':'))
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+        if version.is_empty() {
+            return Ok(VersionAnswer::UnknownName);
+        }
+        return match VersionFields::parse(&version) {
+            Some(v) => Ok(VersionAnswer::Found(v)),
+            None => Ok(VersionAnswer::QueryFailed(format!(
+                "cannot parse repository version '{version}'"
+            ))),
+        };
+    }
+    if combined.contains("was not found") {
+        return Ok(VersionAnswer::UnknownName);
+    }
+    Ok(VersionAnswer::QueryFailed(combined.trim().to_string()))
+}
+
 impl VersionProvider for ArchOfficial {
     fn label(&self) -> String {
         "Arch repo".to_string()
@@ -3244,40 +3298,7 @@ impl VersionProvider for ArchOfficial {
     }
 
     fn query_name(&self, name: &str) -> Result<VersionAnswer, ProviderError> {
-        let out = Command::new("pacman")
-            .env("LC_ALL", "C")
-            .arg("-Si")
-            .arg(name)
-            .output()
-            .map_err(|e| ProviderError::ToolMissing(format!("pacman: {e}")))?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        let err_text = String::from_utf8_lossy(&out.stderr).to_string();
-        let combined = format!("{text}{err_text}");
-        if out.status.success() {
-            if text.trim().is_empty() {
-                // A zero-exit answer that advertises nothing: nothing to sync to.
-                return Ok(VersionAnswer::UnknownName);
-            }
-            let version = text
-                .lines()
-                .find_map(|l| l.strip_prefix("Version"))
-                .and_then(|l| l.trim_start().strip_prefix(':'))
-                .map(|v| v.trim().to_string())
-                .unwrap_or_default();
-            if version.is_empty() {
-                return Ok(VersionAnswer::UnknownName);
-            }
-            return match VersionFields::parse(&version) {
-                Some(v) => Ok(VersionAnswer::Found(v)),
-                None => Ok(VersionAnswer::QueryFailed(format!(
-                    "cannot parse repository version '{version}'"
-                ))),
-            };
-        }
-        if combined.contains("was not found") {
-            return Ok(VersionAnswer::UnknownName);
-        }
-        Ok(VersionAnswer::QueryFailed(combined.trim().to_string()))
+        arch_version(name, None)
     }
 
     fn release_metadata(
@@ -4783,6 +4804,21 @@ pub fn sync_arch(
         return SyncReport::nochange(pkg, NoChangeReason::NotStableStaged);
     }
 
+    sync_arch_recipe(recipe_dir, provider, policy, &[], None)
+}
+
+/// Sync a recipe whose update policy explicitly selects Arch.
+pub fn sync_arch_recipe(
+    recipe_dir: &Path,
+    provider: &dyn VersionProvider,
+    policy: &SyncPolicy,
+    stock: &[String],
+    conf: Option<&Path>,
+) -> SyncReport {
+    let pkg = recipe_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     // pkgver()-driven PKGBUILDs have NO stable pkgver= line — inserting one
     // would OVERRIDE pkgver() and pin the version to the repo release,
     // defeating dev tracking. Skip them.
@@ -4840,12 +4876,21 @@ pub fn sync_arch(
         }
     }
 
+    if !stock.is_empty() {
+        candidates = stock.to_vec();
+    }
+
     // Query loop: "name unknown" continues to the next candidate; a real
     // query failure aborts as unverified-freshness.
     let mut found: Option<(String, VersionFields)> = None;
     let mut query_failure: Option<String> = None;
     for c in &candidates {
-        match provider.query_name(c) {
+        let answer = if conf.is_some() {
+            arch_version(c, conf)
+        } else {
+            provider.query_name(c)
+        };
+        match answer {
             Ok(VersionAnswer::Found(v)) => {
                 found = Some((c.clone(), v));
                 break;
@@ -4889,7 +4934,6 @@ pub fn sync_arch(
     let Some((repo_name, repo)) = found else {
         return SyncReport::nochange(pkg, NoChangeReason::UnknownInRepos);
     };
-    let _ = repo_name;
 
     // The parsed pieces are about to become PKGBUILD lines; refuse a value the
     // rewrite cannot write safely BEFORE the first write.
@@ -4924,24 +4968,35 @@ pub fn sync_arch(
     // epoch (repo "1:7.1-1" vs local "7.2-1": 7.2 content is newer, keep it).
     // vercmp when present, exact-string fallback otherwise (the fish
     // fallback: inequality reads as "repo is ahead").
-    let vercmp_res = match vercmp(&cur_pkgver, &repo.pkgver) {
-        Some(v) => v,
-        None if cur_pkgver == repo.pkgver => 0,
-        None => -1,
-    };
-    if vercmp_res > 0 {
-        return SyncReport::nochange(pkg, NoChangeReason::NeverDowngrade);
-    }
-    if vercmp_res == 0 {
-        if cur_pkgrel == repo.pkgrel {
-            return SyncReport::nochange(pkg, NoChangeReason::Current);
+    if stock.is_empty() {
+        let vercmp_res = match vercmp(&cur_pkgver, &repo.pkgver) {
+            Some(v) => v,
+            None if cur_pkgver == repo.pkgver => 0,
+            None => -1,
+        };
+        if vercmp_res > 0 {
+            return SyncReport::nochange(pkg, NoChangeReason::NeverDowngrade);
         }
-        // Only a repo pkgrel actually AHEAD is a sync worth making; a local
-        // pkgrel ahead of the repo is a deliberate bump (2026-09-28).
-        let pkgrel_cmp = vercmp(&cur_pkgrel, &repo.pkgrel).unwrap_or(0);
-        if pkgrel_cmp >= 0 {
-            return SyncReport::nochange(pkg, NoChangeReason::LocalPkgrelAhead);
+        if vercmp_res == 0 {
+            if cur_pkgrel == repo.pkgrel {
+                return SyncReport::nochange(pkg, NoChangeReason::Current);
+            }
+            // Only a repo pkgrel actually AHEAD is a sync worth making; a local
+            // pkgrel ahead of the repo is a deliberate bump (2026-09-28).
+            let pkgrel_cmp = vercmp(&cur_pkgrel, &repo.pkgrel).unwrap_or(0);
+            if pkgrel_cmp >= 0 {
+                return SyncReport::nochange(pkg, NoChangeReason::LocalPkgrelAhead);
+            }
         }
+    } else if cur_pkgver == repo.pkgver
+        && cur_pkgrel == repo.pkgrel
+        && pkgbuild_var(recipe_dir, "epoch")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "0".into())
+            == repo.epoch
+    {
+        return SyncReport::nochange(pkg, NoChangeReason::Current);
     }
 
     let pkgver_changed = cur_pkgver != repo.pkgver;
@@ -5106,7 +5161,7 @@ pub fn sync_arch(
             }],
         )
     } else {
-        let info = match RecipeInfo::read(recipe_dir) {
+        let mut info = match RecipeInfo::read(recipe_dir) {
             Ok(i) => i,
             Err(e) => {
                 let restored = tx.restore();
@@ -5125,6 +5180,14 @@ pub fn sync_arch(
                 };
             }
         };
+        if !stock.is_empty() {
+            info.pkgnames = stock.to_vec();
+            // Keep the original base as an anchor candidate for stock split
+            // packages. The selected stock name is tried as an output alias.
+            if !info.pkgnames.contains(&repo_name) {
+                info.pkgnames.push(repo_name);
+            }
+        }
         let owner = provider.anchor_owner_label();
         let a = anchor_sums(&mut tx, &info, provider, &repo, &moved_sources, &owner);
         let anchor_restored = a.restored();

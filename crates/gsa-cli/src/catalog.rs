@@ -1,0 +1,792 @@
+//! Remote catalog decoding and the unprivileged completion cache.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use gsa_model::RecipeId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const LIMIT: u64 = 16 * 1024 * 1024;
+const TTL: Duration = Duration::from_secs(3600);
+
+#[derive(Deserialize)]
+pub(crate) struct Catalog {
+    format: u32,
+    #[serde(skip)]
+    pub digest: String,
+    pub recipes: Vec<Entry>,
+    shared: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Entry {
+    #[serde(flatten)]
+    pub metadata: gsa_topo::CatalogRecipe,
+    bundle: Bundle,
+    pub update_mode: UpdateMode,
+    pub stock: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UpdateMode {
+    Stable,
+    Devel,
+    WeeklySnapshot,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Bundle {
+    url: String,
+    sha256: String,
+}
+
+fn https(value: &str) -> bool {
+    value.strip_prefix("https://").is_some_and(|rest| {
+        !rest.starts_with('/') && !rest.is_empty() && !rest.contains(char::is_whitespace)
+    })
+}
+
+fn decode(data: &[u8]) -> Option<Catalog> {
+    let mut catalog: Catalog = serde_json::from_slice(data).ok()?;
+    let mut ids = BTreeSet::new();
+    if catalog.format != 1
+        || catalog.recipes.is_empty()
+        || catalog.recipes.iter().any(|entry| {
+            let metadata = &entry.metadata;
+            !valid_id(&metadata.id)
+                || !ids.insert(&metadata.id)
+                || metadata.path != format!("packages/{}", metadata.id)
+                || metadata.groups.is_empty()
+                || metadata.groups.iter().any(|group| {
+                    !matches!(
+                        group.as_str(),
+                        "git" | "stable" | "core" | "misc" | "app" | "build-tools"
+                    )
+                })
+                || metadata.srcinfo.outputs.is_empty()
+                || metadata.srcinfo.outputs.keys().any(|id| !valid_id(id))
+                || entry.stock.iter().any(|(output, stock)| {
+                    !matches!(entry.update_mode, UpdateMode::Stable)
+                        || !metadata.srcinfo.outputs.contains_key(output)
+                        || !valid_id(stock)
+                })
+                || !valid_bundle(&entry.bundle)
+        })
+    {
+        return None;
+    }
+    catalog.digest = format!("{:x}", Sha256::digest(data));
+    Some(catalog)
+}
+
+fn valid_id(id: &str) -> bool {
+    !matches!(id, "." | "..") && RecipeId::new(id).is_ok()
+}
+
+fn cache_base() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            gsa_model::config::build_user_home()
+                .ok()
+                .map(|home| home.join(".cache"))
+        })?;
+    Some(base.join("gsa"))
+}
+
+fn cache_path(url: &str) -> Option<PathBuf> {
+    let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+    Some(cache_base()?.join("catalogs").join(format!("{key}.json")))
+}
+
+fn read_cache(path: &Path) -> Option<(Catalog, bool)> {
+    let (bytes, metadata) = read_regular(path, LIMIT)?;
+    let fresh = metadata
+        .modified()
+        .ok()
+        .is_some_and(|mtime| mtime.elapsed().is_ok_and(|age| age < TTL));
+    Some((decode(&bytes)?, fresh))
+}
+
+fn limited(reader: impl Read) -> Option<Vec<u8>> {
+    bounded(reader, LIMIT)
+}
+
+fn bounded(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn fetch(url: &str, seconds: &str, limit: u64) -> Option<Vec<u8>> {
+    let size = limit.to_string();
+    let mut child = Command::new("curl")
+        .args([
+            "--disable",
+            "--globoff",
+            "--silent",
+            "--fail",
+            "--location",
+            "--max-redirs",
+            "3",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            seconds,
+            "--max-filesize",
+            &size,
+            "--",
+            url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let bytes = child
+        .stdout
+        .take()
+        .and_then(|reader| bounded(reader, limit));
+    let status = child.wait().ok()?;
+    bytes.filter(|_| status.success())
+}
+
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().expect("catalog cache path has a parent"))?;
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), nonce.as_nanos()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = file.write_all(bytes).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Completion is advisory. A failed refresh must never replace a good cache.
+pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
+    // Completion normally runs in the invoking shell before sudo. Never
+    // write to a user cache (or follow its paths) from a privileged process.
+    if !https(url) || gsa_model::privilege::effective_uid() == 0 {
+        return None;
+    }
+    let path = cache_path(url)?;
+    let cached = match read_cache(&path) {
+        Some((catalog, true)) => return Some(catalog),
+        Some((catalog, false)) => Some(catalog),
+        None => None,
+    };
+    if let Some(bytes) = fetch(url, "1", LIMIT) {
+        if let Some(catalog) = decode(&bytes) {
+            let _ = save(&path, &bytes);
+            return Some(catalog);
+        }
+    }
+    cached
+}
+
+/// Validate the publishable artifact using the same provider and cycle checks
+/// as a recipe-local store. Completion keeps its bounded, advisory fast path.
+pub(crate) fn check(path: &Path) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let data = limited(file).ok_or("cannot read recipe catalog within size limit")?;
+    let input = decode(&data).ok_or("invalid recipe catalog")?;
+    input.project(Path::new("")).map(|_| ())
+}
+
+#[derive(Clone)]
+pub(crate) struct RecipePolicy {
+    pub mode: UpdateMode,
+    pub stock: Vec<String>,
+}
+
+impl Catalog {
+    pub fn policies(&self) -> BTreeMap<String, RecipePolicy> {
+        self.recipes
+            .iter()
+            .map(|entry| {
+                let stock = entry
+                    .metadata
+                    .srcinfo
+                    .outputs
+                    .keys()
+                    .map(|output| entry.stock.get(output).unwrap_or(output).clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                (
+                    entry.metadata.id.clone(),
+                    RecipePolicy {
+                        mode: entry.update_mode,
+                        stock,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub fn project(&self, root: &Path) -> Result<gsa_topo::ProjectConfig, String> {
+        let defaults = self
+            .shared
+            .get("config/build-defaults.conf")
+            .ok_or("recipe catalog is missing config/build-defaults.conf")?;
+        let defaults = gsa_topo::parse_build_defaults(defaults, "config/build-defaults.conf")
+            .map_err(|error| error.to_string())?;
+        let abi_exclusions = self
+            .shared
+            .get("config/abi-exclusions.conf")
+            .map(|exclusions| {
+                gsa_topo::parse_abi_exclusions(exclusions, "config/abi-exclusions.conf")
+            })
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let inspection = gsa_topo::inspect_catalog(
+            self.recipes
+                .iter()
+                .map(|entry| entry.metadata.clone())
+                .collect(),
+        )
+        .map_err(|error| error.to_string())?;
+        if !inspection.blockers.is_empty() {
+            return Err(inspection
+                .blockers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        Ok(gsa_topo::ProjectConfig {
+            root: root.to_path_buf(),
+            topology: inspection.topology,
+            defaults,
+            abi_exclusions,
+            sets: Vec::new(),
+        })
+    }
+
+    pub fn recipe_db(
+        &self,
+        root: &Path,
+        records: &[gsa_model::TopologyRecord],
+    ) -> Result<gsa_recipe::RecipeDb, gsa_recipe::RecipeError> {
+        let source = self
+            .recipes
+            .iter()
+            .map(|entry| (entry.metadata.id.as_str(), &entry.metadata.srcinfo))
+            .collect::<BTreeMap<_, _>>();
+        gsa_recipe::RecipeDb::load_with(root, records, |record| {
+            Ok(source
+                .get(record.id.as_str())
+                .map(|srcinfo| srcinfo.render()))
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StageRequest {
+    bundles: BTreeMap<String, Bundle>,
+    topology: String,
+    shared: BTreeMap<String, String>,
+}
+
+pub(crate) struct Staged(PathBuf);
+
+impl Staged {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = gsa_model::privilege::build_command("rm")
+            .args(["-rf", "--"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+pub(crate) fn load_for_build(url: &str) -> Result<Catalog, String> {
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let output = gsa_model::privilege::build_command(binary)
+        .args(["--read-recipe-catalog", url])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    decode(&output.stdout).ok_or_else(|| "invalid recipe catalog".into())
+}
+
+pub(crate) fn read_for_build(url: &str, out: &mut dyn Write) -> Result<(), String> {
+    require_unprivileged()?;
+    if !https(url) {
+        return Err("recipe catalog URL must use HTTPS".into());
+    }
+    let path = cache_path(url).ok_or("cannot resolve catalog cache directory")?;
+    if let Some(pin) = std::env::var_os("GSA_RECIPE_CATALOG_SHA256") {
+        let pin = pin
+            .to_str()
+            .filter(|value| valid_digest(value))
+            .ok_or("invalid GSA_RECIPE_CATALOG_SHA256")?;
+        let (bytes, _) = read_regular(&pinned_path(&path, pin), LIMIT)
+            .ok_or("pinned recipe catalog is absent from the build user's cache")?;
+        let catalog = decode(&bytes).ok_or("invalid pinned recipe catalog")?;
+        if catalog.digest != pin {
+            return Err("pinned recipe catalog SHA-256 mismatch".into());
+        }
+        return out.write_all(&bytes).map_err(|error| error.to_string());
+    }
+    if let Some(bytes) = fetch(url, "30", LIMIT) {
+        let catalog = decode(&bytes).ok_or("invalid recipe catalog")?;
+        catalog.project(Path::new(""))?;
+        save(&pinned_path(&path, &catalog.digest), &bytes).map_err(|error| error.to_string())?;
+        save(&path, &bytes).map_err(|error| error.to_string())?;
+        return out.write_all(&bytes).map_err(|error| error.to_string());
+    }
+    let (bytes, _) = read_regular(&path, LIMIT)
+        .ok_or("cannot fetch recipe catalog and no cache is available")?;
+    let catalog = decode(&bytes).ok_or("invalid cached recipe catalog")?;
+    save(&pinned_path(&path, &catalog.digest), &bytes).map_err(|error| error.to_string())?;
+    out.write_all(&bytes).map_err(|error| error.to_string())
+}
+
+impl Catalog {
+    pub fn stage(
+        &self,
+        ids: impl Iterator<Item = String>,
+        topology: &gsa_topo::Topology,
+    ) -> Result<Staged, String> {
+        let entries = self
+            .recipes
+            .iter()
+            .map(|entry| (entry.metadata.id.as_str(), &entry.bundle))
+            .collect::<BTreeMap<_, _>>();
+        let bundles = ids
+            .map(|id| {
+                let bundle = entries
+                    .get(id.as_str())
+                    .ok_or_else(|| format!("recipe {id} is absent from the locked catalog"))?;
+                Ok((id, (*bundle).clone()))
+            })
+            .collect::<Result<_, String>>()?;
+        let bundles: BTreeMap<_, _> = bundles;
+        let mut selected_topology = String::new();
+        use std::fmt::Write as _;
+        for record in &topology.records {
+            if bundles.contains_key(record.id.as_str()) {
+                let mut record = record.clone();
+                record
+                    .edges
+                    .retain(|edge| bundles.contains_key(edge.as_str()));
+                let _ = writeln!(selected_topology, "{}", record.wire());
+            }
+        }
+        let request = StageRequest {
+            bundles,
+            topology: selected_topology,
+            shared: self.shared.clone(),
+        };
+        let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut child = gsa_model::privilege::build_command(binary)
+            .arg("--stage-recipe-catalog")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let sent = serde_json::to_writer(child.stdin.take().expect("piped stdin"), &request);
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        sent.map_err(|error| error.to_string())?;
+        let path = PathBuf::from(
+            String::from_utf8(output.stdout)
+                .map_err(|error| error.to_string())?
+                .trim(),
+        );
+        if !path.is_absolute() {
+            return Err("recipe staging returned an invalid path".into());
+        }
+        Ok(Staged(path))
+    }
+}
+
+fn require_unprivileged() -> Result<(), String> {
+    if gsa_model::privilege::effective_uid() == 0 {
+        Err("recipe catalog I/O requires an unprivileged build user".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn stage_from_stdin(out: &mut dyn Write) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    require_unprivileged()?;
+    let data = limited(std::io::stdin().lock()).ok_or("invalid recipe staging request length")?;
+    let request: StageRequest = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let base = cache_base()
+        .ok_or("cannot resolve recipe cache directory")?
+        .join("recipes");
+    fs::create_dir_all(&base).map_err(|error| error.to_string())?;
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let root = base.join(format!("run-{}-{nonce}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .map_err(|error| error.to_string())?;
+    if let Err(error) = populate(&root, &base, request) {
+        let _ = fs::remove_dir_all(&root);
+        return Err(error);
+    }
+    if let Err(error) = writeln!(out, "{}", root.display()) {
+        let _ = fs::remove_dir_all(&root);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn read_regular(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Metadata)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some(())?;
+    Some((bounded(file, limit)?, metadata))
+}
+
+fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), String> {
+    for (name, content) in request.shared {
+        if !matches!(
+            name.as_str(),
+            "config/build-defaults.conf"
+                | "config/abi-exclusions.conf"
+                | "lib/pgo.sh"
+                | "lib/cups-config"
+        ) {
+            return Err(format!("unexpected catalog shared file {name:?}"));
+        }
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().expect("catalog shared path"))
+            .map_err(|error| error.to_string())?;
+        fs::write(&path, content).map_err(|error| error.to_string())?;
+        if path.ends_with("cups-config") {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    fs::create_dir_all(root.join("config")).map_err(|error| error.to_string())?;
+    fs::write(root.join("config/topology.conf"), request.topology)
+        .map_err(|error| error.to_string())?;
+    for (id, bundle) in request.bundles {
+        if !valid_id(&id) || !valid_bundle(&bundle) {
+            return Err(format!("invalid recipe bundle record for {id:?}"));
+        }
+        let bytes = bundle_bytes(base, &bundle).map_err(|error| format!("{id}: {error}"))?;
+        unpack(&root.join("packages").join(&id), &bytes)
+            .map_err(|error| format!("{id}: {error}"))?;
+    }
+    Ok(())
+}
+
+const BUNDLE_LIMIT: u64 = 128 * 1024 * 1024;
+const EXPANDED_LIMIT: u64 = 256 * 1024 * 1024;
+
+fn pinned_path(cache: &Path, digest: &str) -> PathBuf {
+    cache.with_extension("pins").join(format!("{digest}.json"))
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_bundle(bundle: &Bundle) -> bool {
+    https(&bundle.url) && valid_digest(&bundle.sha256)
+}
+
+fn bundle_bytes(base: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {
+    let path = base
+        .join("bundles")
+        .join(format!("{}.tar.gz", bundle.sha256));
+    let valid = |bytes: &Vec<u8>| format!("{:x}", Sha256::digest(bytes)) == bundle.sha256;
+    if let Some(bytes) = read_regular(&path, BUNDLE_LIMIT)
+        .map(|(bytes, _)| bytes)
+        .filter(valid)
+    {
+        return Ok(bytes);
+    }
+    let bytes = fetch(&bundle.url, "60", BUNDLE_LIMIT).ok_or("cannot download recipe bundle")?;
+    if !valid(&bytes) {
+        return Err("recipe bundle SHA-256 mismatch".into());
+    }
+    save(&path, &bytes).map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    let mut gzip = Command::new("gzip")
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let mut input = gzip.stdin.take().expect("piped stdin");
+    let output = gzip.stdout.take().expect("piped stdout");
+    let decoded = std::thread::scope(|scope| {
+        let input = scope.spawn(move || input.write_all(bytes));
+        let decoded = bounded(output, EXPANDED_LIMIT);
+        let sent = input.join().ok()?.ok()?;
+        Some((sent, decoded?))
+    });
+    let status = gzip.wait().map_err(|error| error.to_string())?;
+    let (_, decoded) = decoded
+        .filter(|_| status.success())
+        .ok_or("invalid gzip or expanded size limit exceeded")?;
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let mut archive = tar::Archive::new(decoded.as_slice());
+    for entry in archive.entries().map_err(|error| error.to_string())? {
+        let mut entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.path().map_err(|error| error.to_string())?;
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir())
+            || name.as_os_str().is_empty()
+            || name
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(format!("unsafe recipe archive entry {name:?}"));
+        }
+        let path = root.join(name);
+        if kind.is_dir() {
+            fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+            continue;
+        }
+        fs::create_dir_all(path.parent().expect("relative recipe entry"))
+            .map_err(|error| error.to_string())?;
+        let mode = entry.header().mode().map_err(|error| error.to_string())?;
+        let mut output = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600 | (mode & 0o111))
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+    }
+    for file in ["PKGBUILD", ".SRCINFO", "gsa.toml"] {
+        if !root.join(file).is_file() {
+            return Err(format!("recipe archive is missing {file}"));
+        }
+    }
+    Ok(())
+}
+
+impl Catalog {
+    pub fn rebuild_targets(
+        &self,
+        owners: Vec<gsa_install::managed::CurrentOwner>,
+        allowed: &BTreeSet<&str>,
+        topology: &gsa_topo::Topology,
+        conf: Option<&Path>,
+        dry_run: bool,
+        err: &mut dyn Write,
+    ) -> Vec<String> {
+        let entries: BTreeMap<_, _> = self
+            .recipes
+            .iter()
+            .map(|entry| (entry.metadata.id.as_str(), entry))
+            .collect();
+        let mut targets = BTreeSet::new();
+        let mut stock = BTreeMap::new();
+        let mut revisions = BTreeMap::new();
+        let mut snapshots = BTreeMap::new();
+        for owner in owners {
+            let Some(entry) = entries.get(owner.recipe.as_str()) else {
+                let _ = writeln!(
+                    err,
+                    "gsa: {}: recipe {} is absent from the catalog",
+                    owner.name, owner.recipe
+                );
+                continue;
+            };
+            if !allowed.contains(owner.recipe.as_str())
+                || !entry.metadata.srcinfo.outputs.contains_key(&owner.name)
+            {
+                continue;
+            }
+            let result = match entry.update_mode {
+                UpdateMode::Stable => {
+                    use gsa_recipe::sync::{arch_version, vercmp, VersionAnswer};
+                    let name = entry.stock.get(&owner.name).unwrap_or(&owner.name);
+                    let answer = stock
+                        .entry(name.clone())
+                        .or_insert_with(|| arch_version(name, conf));
+                    match answer {
+                        Ok(VersionAnswer::Found(value)) => {
+                            let version = value.render();
+                            match vercmp(&version, &owner.version) {
+                                Some(order) if order > 0 => Ok(Some(format!(
+                                    "{name} {version} is newer than {}",
+                                    owner.version
+                                ))),
+                                Some(_) => Ok(None),
+                                None => Err("cannot compare Arch and installed versions".into()),
+                            }
+                        }
+                        Ok(VersionAnswer::UnknownName) => Err(format!(
+                            "stock package {name} is absent from the sync databases"
+                        )),
+                        Ok(VersionAnswer::QueryFailed(error)) => Err(error.clone()),
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+                UpdateMode::Devel => devel_reason(entry, &owner, &mut revisions),
+                UpdateMode::WeeklySnapshot if dry_run => {
+                    Err("weekly snapshot inputs are resolved during an update run".into())
+                }
+                UpdateMode::WeeklySnapshot => {
+                    let reason = snapshots
+                        .entry(owner.recipe.clone())
+                        .or_insert_with(|| self.snapshot_reason(entry, topology));
+                    reason.clone().and_then(|(key, revision, mirror)| {
+                        if owner
+                            .vcs_revisions
+                            .get(&key)
+                            .is_some_and(|previous| previous == &revision)
+                            || owner.snapshot_commit.as_deref() == Some(revision.as_str())
+                        {
+                            return Ok(None);
+                        }
+                        if let Some(previous) = owner.snapshot_commit {
+                            if !gsa_recipe::sync::snapshot_is_ancestor(
+                                &mirror, &previous, &revision,
+                            ) {
+                                return Err(
+                                    "weekly snapshot does not advance the installed pin".into()
+                                );
+                            }
+                        }
+                        Ok(Some(format!("weekly snapshot candidate {revision}")))
+                    })
+                }
+            };
+            match result {
+                Ok(Some(reason)) => {
+                    let _ = writeln!(
+                        err,
+                        "gsa: rebuild {} for {}: {reason}",
+                        owner.recipe, owner.name
+                    );
+                    targets.insert(owner.recipe);
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let _ = writeln!(err, "gsa: {}: {reason}", owner.name);
+                }
+            }
+        }
+        targets.into_iter().collect()
+    }
+
+    fn snapshot_reason(
+        &self,
+        entry: &Entry,
+        topology: &gsa_topo::Topology,
+    ) -> Result<(String, String, PathBuf), String> {
+        use gsa_recipe::freshness::vcs_source_key;
+        use gsa_recipe::sync;
+        let staged = self.stage(std::iter::once(entry.metadata.id.clone()), topology)?;
+        let dir = staged.path().join(&entry.metadata.path);
+        let srcdest = gsa_model::config::resolve_srcdest().ok_or("cannot resolve SRCDEST")?;
+        let boundary = sync::monday_boundary(gsa_model::epoch_now());
+        let report = sync::sync_snapshot(&dir, staged.path(), &srcdest, &boundary);
+        match report.outcome {
+            sync::SyncOutcome::Deferred { message, .. }
+            | sync::SyncOutcome::Refused { message, .. }
+            | sync::SyncOutcome::Unsupported { message, .. }
+            | sync::SyncOutcome::QueryFailed { message } => return Err(message),
+            _ => {}
+        }
+        let source = sync::snapshot_source(&dir).map_err(|error| error.message())?;
+        let entries =
+            sync::pkgbuild_array_checked(&dir, "source").map_err(|error| error.to_string())?;
+        let primary = entries
+            .iter()
+            .find(|item| gsa_recipe::freshness::source_vcs(item).is_some())
+            .ok_or("weekly snapshot has no VCS source")?;
+        Ok((
+            vcs_source_key(primary),
+            source.commit,
+            srcdest.join(source.name),
+        ))
+    }
+}
+
+fn devel_reason(
+    entry: &Entry,
+    owner: &gsa_install::managed::CurrentOwner,
+    revisions: &mut BTreeMap<String, Result<String, String>>,
+) -> Result<Option<String>, String> {
+    use gsa_recipe::freshness::{
+        source_vcs, vcs_remote_revision, vcs_source_key, vcs_source_ref_info,
+    };
+    use gsa_recipe::VcsKind;
+    let mut found = false;
+    for source in entry.metadata.srcinfo.vcs_sources() {
+        if source_vcs(source) != Some(VcsKind::Git) {
+            return Err("development update check currently requires Git sources".into());
+        }
+        found = true;
+        let key = vcs_source_key(source);
+        let Some(previous) = owner.vcs_revisions.get(&key) else {
+            return Ok(Some("establish VCS revision baseline".into()));
+        };
+        let revision = revisions.entry(key).or_insert_with(|| {
+            let source = vcs_source_ref_info(source).ok_or("invalid VCS source".to_string())?;
+            vcs_remote_revision(&source, &mut |_| {}).map_err(|error| error.to_string())
+        });
+        match revision {
+            Ok(revision) if revision != previous => {
+                return Ok(Some(format!("VCS revision advanced to {revision}")))
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error.clone()),
+        }
+    }
+    if found {
+        Ok(None)
+    } else {
+        Err("development recipe has no indexed VCS source".into())
+    }
+}

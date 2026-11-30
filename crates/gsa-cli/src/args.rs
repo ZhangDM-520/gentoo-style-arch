@@ -464,7 +464,7 @@ pub const ACTIONS: &[ActionSpec] = &[
         family: Family::S,
         letter: 'y',
         terminal: true,
-        description: "version-sync pass only (rewrites stay uncommitted)",
+        description: "refresh pacman sync databases",
     },
     ActionSpec {
         family: Family::S,
@@ -569,6 +569,10 @@ pub enum Hidden {
     /// so the recipe battery can prove its packaging roster covers every one.
     /// Reads nothing, mutates nothing, needs no workspace.
     SeamRoster,
+    /// Validate a staged recipe catalog with the production topology resolver.
+    CheckRecipeCatalog(String),
+    ReadRecipeCatalog(String),
+    StageRecipeCatalog,
 }
 
 /// One parsed invocation.
@@ -702,7 +706,7 @@ pub enum Parsed {
     Hidden(Hidden),
 }
 
-const HIDDEN_SEAMS: [&str; 14] = [
+const HIDDEN_SEAMS: [&str; 17] = [
     "--install-decide",
     "--lane-job",
     "--build-history-user",
@@ -717,6 +721,9 @@ const HIDDEN_SEAMS: [&str; 14] = [
     "--complete",
     "--print-completion",
     "--seam-roster",
+    "--check-recipe-catalog",
+    "--read-recipe-catalog",
+    "--stage-recipe-catalog",
 ];
 
 /// Seams whose verb is `--print-*`: they emit a file body that `gsa-pm` must
@@ -818,6 +825,20 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                     Hidden::SeamRoster
                 }
                 "--complete" => Hidden::Complete(rest),
+                "--read-recipe-catalog" => match rest.as_slice() {
+                    [url] => Hidden::ReadRecipeCatalog(url.clone()),
+                    _ => return Err("--read-recipe-catalog takes one URL".into()),
+                },
+                "--stage-recipe-catalog" => {
+                    if !rest.is_empty() {
+                        return Err("--stage-recipe-catalog takes its request on stdin".into());
+                    }
+                    Hidden::StageRecipeCatalog
+                }
+                "--check-recipe-catalog" => match rest.as_slice() {
+                    [path] => Hidden::CheckRecipeCatalog(path.clone()),
+                    _ => return Err("--check-recipe-catalog takes one manifest path".into()),
+                },
                 "--print-completion" => match rest.as_slice() {
                     [shell] => Hidden::PrintCompletion(shell.clone()),
                     [] => Hidden::PrintCompletion(String::new()),

@@ -623,18 +623,17 @@ state**. A file owned by someone else is preserved under a
 `<path>.stale.<epoch>.<pid>` name — announced, never silently adopted — before
 the write opens it; a possibly-held pacman-lock inode is never renamed.
 
-The canonical recipe store is build-user working data and lives **outside**
-the state root: `GSA_RECIPES_DIR` > the gsa.conf `recipe_dir` key > the build
-user's `~/.local/share/gsa/recipes` (contract §B.11/§J.2); `--state-dir` and
-`GSA_STATE_DIR` never move it. `gsa -Sy` (or a mutating run's on-demand
-fetch) populates it from `recipe_url`, refreshes it in place with a fetch +
-hard reset (hand edits to the store are not preserved — point `project` at a
-dev checkout for that), and hands it to the build user — as it does after the
-one-shot migration of a legacy `<state>/recipes` (`.git` and any dirty
-worktree survive the move; when both trees exist the resolved store wins and
-the legacy tree is left in place, never deleted; a move failure is a hard
-error). A root-owned store is never correct state: the makepkg family writes
-there as the build user.
+Set `recipe_manifest_url` in `gsa.conf` to use a published recipe catalog.
+Selected recipes are staged from verified bundles in the build user's
+`$XDG_CACHE_HOME/gsa/recipes` or `~/.cache/gsa/recipes`. Completion caches
+only the manifest. `gsa -Sy` refreshes the pacman databases. In catalog mode,
+`gsa -Syu` also upgrades stock packages, then proposes GSA-owned rebuilds.
+`gsa -Su` uses the current sync databases.
+
+During rollout a run without a catalog URL still uses the existing workspace
+discovery and checkout store. That store lives outside the state root at
+`GSA_RECIPES_DIR`, the gsa.conf `recipe_dir`, or the build user's
+`~/.local/share/gsa/recipes`. A mutating build can populate an absent store.
 
 makepkg's working state is the **build user's cache**, never the recipe tree
 (the W4a layout, contract §J.2). The engine passes `BUILDDIR`, `PKGDIR` and
@@ -1054,10 +1053,8 @@ pacman `db.lck` status. Never delete a lock a live run holds.
 A store `PKGBUILD` the build user cannot write makes checksum refresh refuse
 (`updpkgsums could not refresh the checksums … No write permission in …` →
 `anchoring-refused` deferrals). The store is build-user working data
-(contract §J.2): run `sudo gsa -Sy` once — it refreshes the store and hands
-it to the build user, and migrates a legacy `<state>/recipes` on sight (one
-loud note; move failure is a hard error, move the tree manually then retry).
-A root-owned store is never correct state.
+(contract §J.2). Check that the build user owns the checkout or the
+per-run recipe staging before retrying.
 
 ### `mirror-unusable` — a source mirror lost its `refs/`
 
@@ -1077,10 +1074,8 @@ sudo gsa -Md            # mirror:<path> unusable <git's words>
 sudo gsa -Md --fix      # repaired refs-restored
 ```
 
-`sudo gsa -Sy` heals the same fault in place, because the snapshot pass needs
-those mirrors anyway. Deleting the directory also works (the next build
-re-clones, at network cost). Only `refs/` is ever created — a mirror broken
-some other way keeps deferring and needs the directory deleted.
+Snapshot preparation can also restore a missing `refs/` directory. Mirrors
+with other damage defer until repaired.
 
 ### `host-prerequisite-missing` — the box cannot start a build
 

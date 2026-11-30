@@ -157,6 +157,11 @@ dependencies = [
  "gsa-sched",
  "gsa-state",
  "gsa-topo",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
 ]
 
 [[package]]

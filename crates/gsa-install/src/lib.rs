@@ -1718,13 +1718,16 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
         .filter(|group| group.rows.iter().any(|r| r.decision == Decision::Install))
         .map(|group| group.candidate.archive.clone())
         .collect();
-    let ownership = managed::capture(
+    let mut ownership = managed::capture(
         &db_root,
         install_archives
             .iter()
             .filter(|_| run.register_ignorepkg)
             .map(|archive| (archive, Some(run.recipe_id.clone()))),
     );
+    if let Ok(incoming) = &mut ownership {
+        managed::attach_snapshot_commit(incoming, recipe_dir);
+    }
     // The `--with` archives the ABI gate needed ride the SAME invocation
     // (§E.3 2026-11-20 amendment): stock consumers of a moved soname have
     // no other coverage class, and a second `pacman -U` would leave a dead

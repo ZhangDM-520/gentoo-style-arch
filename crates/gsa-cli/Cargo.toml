@@ -22,3 +22,8 @@ gsa-fetch = { workspace = true }
 gsa-qa = { workspace = true }
 gsa-state = { workspace = true }
 gsa-maint = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+libc = "0.2"

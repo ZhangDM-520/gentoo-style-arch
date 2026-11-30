@@ -46,7 +46,7 @@ impl Names {
         if namespace {
             for set in &self.sets {
                 let token = format!("@{set}");
-                if token.starts_with(partial) {
+                if token.starts_with(partial) && !out.iter().any(|(value, _)| value == &token) {
                     out.push((token, format!("set {set}")));
                 }
             }
@@ -174,7 +174,7 @@ fn cluster_extensions(family: Family, partial: &str) -> Vec<(String, String)> {
     match (family, suffix) {
         (Family::S, "" | "y") => out.push((
             "-Syu".to_string(),
-            "sync versions, then build and install stale recipes".to_string(),
+            "refresh and upgrade Arch, then check GSA rebuilds (catalog mode)".to_string(),
         )),
         (Family::M, "c") => out.push((
             "-Mcc".to_string(),
@@ -263,6 +263,16 @@ pub fn answer(words: &[String], names: impl FnOnce() -> Names) -> Answer {
     }
 
     let family = family_in(preceding);
+    let action = action_in(preceding);
+    if family == Some(Family::S) && action == Some('y') {
+        return Answer::Values(
+            [("--config", "target pacman configuration")]
+                .into_iter()
+                .filter(|(flag, _)| partial.starts_with('-') && flag.starts_with(partial))
+                .map(|(flag, description)| (flag.into(), description.into()))
+                .collect(),
+        );
+    }
 
     // `-Qp <archive…>` and `-Qo <path…>` are filesystem positions (§B.3,
     // §D.1): the shell owns them, so never offer recipe ids or group names —
@@ -305,7 +315,6 @@ pub fn answer(words: &[String], names: impl FnOnce() -> Names) -> Answer {
     }
 
     if partial.starts_with('-') {
-        let action = action_in(preceding);
         let mut out: Vec<(String, String)> = Vec::new();
         out.extend(
             FLAGS
@@ -361,15 +370,25 @@ pub fn run(words: &[String], out: &mut dyn Write) -> i32 {
 /// turn a TAB into a diagnostic.
 fn load_names() -> Names {
     let mut names = Names::default();
-    let Some(root) = crate::resolve_root_readonly() else {
-        return names;
-    };
-    if let Ok(project) = crate::load_project(&root) {
-        for record in &project.topology.records {
-            names.ids.push(record.id.as_str().to_string());
+    if let Some(url) = gsa_model::config::load()
+        .ok()
+        .and_then(|config| config.recipe_manifest_url)
+    {
+        if let Some(catalog) = crate::catalog::for_completion(&url) {
+            for entry in catalog.recipes.into_iter().map(|entry| entry.metadata) {
+                names.ids.push(entry.id);
+                names.ids.extend(entry.srcinfo.outputs.into_keys());
+                names.sets.extend(entry.groups);
+            }
         }
-        for set in &project.sets {
-            names.sets.push(set.name.clone());
+    } else if let Some(root) = crate::resolve_root_readonly() {
+        if let Ok(project) = crate::load_project(&root) {
+            for record in &project.topology.records {
+                names.ids.push(record.id.as_str().to_string());
+            }
+            for set in &project.sets {
+                names.sets.push(set.name.clone());
+            }
         }
     }
     for (name, _) in crate::select::load_user_sets_at(None).unwrap_or_default() {

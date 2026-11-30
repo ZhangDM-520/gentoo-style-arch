@@ -1969,7 +1969,10 @@ pub fn git_ls_remote(args: &[String], sleeper: &mut dyn FnMut(Duration)) -> LsRe
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let mut cmd = git_base();
+        let mut cmd = gsa_model::privilege::build_command("git");
+        cmd.env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file");
         cmd.arg("-c")
             .arg("safe.bareRepository=all")
             .arg("ls-remote")

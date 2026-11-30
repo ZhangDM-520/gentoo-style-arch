@@ -12,6 +12,7 @@
 mod args;
 mod build;
 mod builddir;
+mod catalog;
 mod complete;
 mod dashboard;
 mod exit;
@@ -186,7 +187,7 @@ pub(crate) fn resolve_root(fetch: bool, state_flag: Option<&str>) -> Result<Path
         use std::io::IsTerminal;
         if std::io::stderr().is_terminal() {
             eprintln!(
-                "gsa: note: workspace discovered from cwd (deprecated) — set `project` in gsa.conf or run `sudo gsa -Sy` to use the recipe store"
+                "gsa: note: workspace discovered from cwd (deprecated) — set `project` in gsa.conf to explicitly select a workspace"
             );
         }
         return Ok(root);
@@ -285,6 +286,39 @@ pub(crate) fn resolve_workspace_for_run(
     resolve_root(false, inv.state_dir.as_deref()).map_err(|failure| Exit::Usage(failure.message()))
 }
 
+fn sync_pacman(inv: &Invocation, err: &mut dyn Write) -> i32 {
+    if let Some(exit) = privilege_gate(
+        &inv.spelling(),
+        invocation_privilege(inv, &Command::SyncPass),
+        true,
+        err,
+    ) {
+        return exit.render(err);
+    }
+
+    pacman_sync("-Sy", inv.config.as_deref(), err)
+}
+
+fn pacman_sync(action: &str, conf: Option<&str>, err: &mut dyn Write) -> i32 {
+    let mut command = std::process::Command::new("pacman");
+    command.args([action, "--noconfirm"]);
+    if let Some(conf) = conf {
+        command.arg("--config").arg(conf);
+    }
+    match command.status() {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        }
+        Err(error) => {
+            let _ = writeln!(err, "gsa: cannot run pacman {action}: {error}");
+            RC_REFUSED
+        }
+    }
+}
+
 fn classify(inv: &Invocation) -> Disposition {
     // The build-run modifiers (§B.8) are real on the runs that build or
     // install and still deferred on every other spelling; everything else
@@ -299,8 +333,7 @@ fn classify(inv: &Invocation) -> Disposition {
     // first, `-Su` never does. Both take a build run's five §B.8
     // sync/freshness/toolchain modifiers.
     let is_update_run = inv.family == Family::S && inv.action == Some('u');
-    // `-Sy` (§B.4): the version-sync pass only; it takes no build modifiers
-    // beyond the state root its recipe work resolves through (§J.3).
+    // `-Sy` refreshes only the configured pacman databases.
     let is_sync_pass = inv.family == Family::S && inv.action == Some('y');
     // `-Sw` (§B.4): fetch-only; its run record resolves the state root
     // (§J.4 registration context) — the same `--state-dir` surface.
@@ -339,8 +372,7 @@ fn classify(inv: &Invocation) -> Disposition {
         // follows it (I1-ren-2).
         vec!["--state-dir", "--toolchain"]
     } else if is_sync_pass {
-        // The sync pass reads the state root and nothing else.
-        vec!["--state-dir"]
+        vec!["--config"]
     } else if inv.family == Family::Q && inv.action == Some('d') {
         vec!["--state-dir", "--config"]
     } else if is_state_query {
@@ -409,6 +441,9 @@ fn classify(inv: &Invocation) -> Disposition {
             accepted.join(", ")
         ));
     }
+    if is_sync_pass && (!inv.targets.is_empty() || !inv.ranges.is_empty()) {
+        return Disposition::Bad("-Sy refreshes pacman databases and takes no selection".into());
+    }
     let accepts_pacman_args = matches!(inv.family, Family::S | Family::U) && inv.action.is_none();
     if inv.pacman_args.is_some() && !accepts_pacman_args {
         // `-- <pacman args…>` reaches only install transactions (§B.1).
@@ -467,7 +502,7 @@ fn classify(inv: &Invocation) -> Disposition {
         )
     {
         return Disposition::Bad(
-            "--dry-run applies to build/install/fetch/update actions (-S/-B/-U/-Sw/-Su) and the -M maintain verbs; queries are already read-only and `gsa -Sy` is the rewrite pass itself (recipe rewrites left uncommitted — there is no dry form)"
+            "--dry-run applies to build/install/fetch/update actions (-S/-B/-U/-Sw/-Su) and the -M maintain verbs; queries are already read-only and `gsa -Sy` only refreshes pacman databases"
                 .to_string(),
         );
     }
@@ -543,14 +578,12 @@ pub(crate) fn command_privilege(command: &Command) -> Privilege {
         | Command::QueryRevdep
         | Command::QueryDependencies
         | Command::Plan => Privilege::ReadOnly,
-        Command::Build
-        | Command::BuildInstall
-        | Command::Fetch
-        | Command::SyncPass
-        | Command::Update => Privilege::Root {
-            needs_build_user: true,
-        },
-        Command::Upgrade => Privilege::Root {
+        Command::Build | Command::BuildInstall | Command::Fetch | Command::Update => {
+            Privilege::Root {
+                needs_build_user: true,
+            }
+        }
+        Command::SyncPass | Command::Upgrade => Privilege::Root {
             needs_build_user: false,
         },
         // Refined per verb (and its mutation flags) by `maint::privilege`.
@@ -705,13 +738,41 @@ fn execute(
         }
         return Ok(RC_OK);
     }
-    let root = match &inv.standalone_root {
-        // A standalone-target run staged its own workspace (plan W4); the
-        // report verbs' own discovery never fetches (read-only, §B.10).
-        Some(root) => root.clone(),
-        None => find_root(inv.state_dir.as_deref()).map_err(|e| cmd_error(e.message()))?,
+    let catalog = if inv.standalone_root.is_none()
+        && matches!(
+            command,
+            Command::Topology | Command::List | Command::QueryGroups | Command::Plan
+        ) {
+        gsa_model::config::load()
+            .map_err(cmd_error)?
+            .recipe_manifest_url
+            .map(|url| {
+                if gsa_model::privilege::effective_uid() == 0
+                    || std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some()
+                {
+                    catalog::load_for_build(&url).map_err(cmd_error)
+                } else {
+                    catalog::for_completion(&url)
+                        .ok_or_else(|| cmd_error(format!("cannot load recipe catalog from {url}")))
+                }
+            })
+            .transpose()?
+    } else {
+        None
     };
-    let project = load_project(&root).map_err(|e| cmd_error(e.to_string()))?;
+    let root = if catalog.is_some() {
+        // Catalog-backed reports use metadata only.
+        std::path::PathBuf::new()
+    } else {
+        match &inv.standalone_root {
+            Some(root) => root.clone(),
+            None => find_root(inv.state_dir.as_deref()).map_err(|e| cmd_error(e.message()))?,
+        }
+    };
+    let project = match &catalog {
+        Some(catalog) => catalog.project(&root).map_err(cmd_error)?,
+        None => load_project(&root).map_err(|e| cmd_error(e.to_string()))?,
+    };
     let graph = Graph::build(&project.topology.records)
         .map_err(|e| cmd_error(format!("config/topology.conf: {e}")))?;
 
@@ -726,7 +787,11 @@ fn execute(
         return Ok(RC_OK);
     }
 
-    let db = RecipeDb::load(&root, graph.records()).map_err(|e| cmd_error(e.to_string()))?;
+    let db = match &catalog {
+        Some(catalog) => catalog.recipe_db(&root, graph.records()),
+        None => RecipeDb::load(&root, graph.records()),
+    }
+    .map_err(|e| cmd_error(e.to_string()))?;
     let ctx = Ctx {
         project: &project,
         graph: &graph,
@@ -1100,8 +1165,26 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 }
             }
         }
+        Ok(Parsed::Hidden(Hidden::ReadRecipeCatalog(url))) => exit::render(
+            catalog::read_for_build(&url, out)
+                .map(|()| RC_OK)
+                .map_err(Exit::Usage),
+            err,
+        ),
+        Ok(Parsed::Hidden(Hidden::StageRecipeCatalog)) => exit::render(
+            catalog::stage_from_stdin(out)
+                .map(|()| RC_OK)
+                .map_err(Exit::Usage),
+            err,
+        ),
+        Ok(Parsed::Hidden(Hidden::CheckRecipeCatalog(path))) => {
+            match catalog::check(std::path::Path::new(&path)) {
+                Ok(()) => RC_OK,
+                Err(message) => crate::exit::Exit::Usage(message).render(err),
+            }
+        }
         Ok(Parsed::Hidden(Hidden::Complete(words))) => {
-            // Shell completion (§D.1): advisory, fail-soft, never writes.
+            // Shell completion (§D.1): advisory and fail-soft.
             complete::run(&words, out)
         }
         Ok(Parsed::Hidden(Hidden::PrintCompletion(shell))) => {
@@ -1166,7 +1249,7 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                             Command::Build => build::run_build(&inv, out, err),
                             Command::BuildInstall => build::run_build_install(&inv, out, err),
                             Command::Fetch => fetch::run_fetch_only(&inv, out, err),
-                            Command::SyncPass => prepare::run_sync_pass(&inv, out, err),
+                            Command::SyncPass => sync_pacman(&inv, err),
                             Command::Update => build::run_update(&inv, out, err),
                             Command::Upgrade => install::run_upgrade(&inv, out, err),
                             Command::Maint => maint::run(&inv, out, err),

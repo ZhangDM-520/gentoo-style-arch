@@ -959,6 +959,27 @@ impl RecipeDb {
     /// `.SRCINFO` falls back to the strict scan; a recipe whose read path can
     /// answer nothing at all is refused by name.
     pub fn load(root: &Path, records: &[TopologyRecord]) -> Result<RecipeDb, RecipeError> {
+        Self::load_with(root, records, |record| {
+            let path = root.join(&record.path).join(".SRCINFO");
+            if path.is_file() {
+                std::fs::read_to_string(&path).map(Some).map_err(|error| {
+                    RecipeError::whole(
+                        &record.path,
+                        format!("cannot read committed .SRCINFO: {error}"),
+                    )
+                })
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    /// Build the package-name index from an alternate .SRCINFO source.
+    pub fn load_with(
+        root: &Path,
+        records: &[TopologyRecord],
+        mut read_srcinfo: impl FnMut(&TopologyRecord) -> Result<Option<String>, RecipeError>,
+    ) -> Result<RecipeDb, RecipeError> {
         let mut db = RecipeDb {
             root: root.to_path_buf(),
             metas: HashMap::new(),
@@ -970,11 +991,7 @@ impl RecipeDb {
         for record in records {
             let dir = root.join(&record.path);
             let origin = record.path.clone();
-            let srcinfo_path = dir.join(".SRCINFO");
-            let (srcinfo, scanned, source) = if srcinfo_path.is_file() {
-                let content = std::fs::read_to_string(&srcinfo_path).map_err(|e| {
-                    RecipeError::whole(&origin, format!("cannot read committed .SRCINFO: {e}"))
-                })?;
+            let (srcinfo, scanned, source) = if let Some(content) = read_srcinfo(record)? {
                 (
                     Some(parse_srcinfo(&content, &origin)?),
                     None,

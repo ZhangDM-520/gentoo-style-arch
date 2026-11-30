@@ -67,8 +67,7 @@ pub const DEFAULT_RECIPE_URL: &str = "https://github.com/ZhangDM-520/gsa-recipe.
 /// every user-visible not-found path renders this same clause (the CLI's
 /// discovery errors and the topology loader's not-found error alike) — the
 /// retired cwd-only advice taught a workflow the store replaced.
-pub const WORKSPACE_HINT: &str =
-    "set `project` in gsa.conf, run inside the recipe repository, or fetch the store with `sudo gsa -Sy`";
+pub const WORKSPACE_HINT: &str = "set `project` in gsa.conf or run inside the recipe repository";
 
 /// The build-cache layout (docs/plans/plan-gsa-isolation.md W4): the build user's
 /// `~/.cache/gsa` (config `build_dir`; `GSA_BUILD_DIR` env = fixture control
@@ -310,9 +309,10 @@ pub fn checkout_roots(
 }
 
 /// The known key roster — one place, reused by the parse error message.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 9] = [
     "project",
     "recipe_url",
+    "recipe_manifest_url",
     "build_dir",
     "state_dir",
     "recipe_dir",
@@ -327,6 +327,7 @@ const KEYS: [&str; 8] = [
 pub struct GsaConfig {
     pub project: Option<PathBuf>,
     pub recipe_url: Option<String>,
+    pub recipe_manifest_url: Option<String>,
     pub build_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub recipe_dir: Option<PathBuf>,
@@ -366,6 +367,7 @@ impl GsaConfig {
         GsaConfig {
             project: over.project.or(self.project),
             recipe_url: over.recipe_url.or(self.recipe_url),
+            recipe_manifest_url: over.recipe_manifest_url.or(self.recipe_manifest_url),
             build_dir: over.build_dir.or(self.build_dir),
             state_dir: over.state_dir.or(self.state_dir),
             recipe_dir: over.recipe_dir.or(self.recipe_dir),
@@ -410,6 +412,7 @@ pub fn parse_layer(text: &str, origin: &str, home: &Path) -> Result<GsaConfig, S
             "recipe_dir" => cfg.recipe_dir = Some(expand_home(value, home)),
             "srcdest" => cfg.srcdest = Some(expand_home(value, home)),
             "recipe_url" => cfg.recipe_url = Some(value.to_string()),
+            "recipe_manifest_url" => cfg.recipe_manifest_url = Some(value.to_string()),
             "extra_cflags" | "extra_ldflags" => {
                 // A shell flag list, kept VERBATIM (expanded neither as a
                 // path nor as `~`); the composite single-quotes it.
@@ -1257,7 +1260,7 @@ mod tests {
             WORKSPACE_HINT.contains("set `project` in gsa.conf"),
             "{WORKSPACE_HINT}"
         );
-        assert!(WORKSPACE_HINT.contains("sudo gsa -Sy"), "{WORKSPACE_HINT}");
+        assert!(WORKSPACE_HINT.contains("set `project`"), "{WORKSPACE_HINT}");
     }
 
     #[test]

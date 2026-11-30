@@ -1,5 +1,5 @@
-//! Pre-build preparation (contract §B.4/§B.8): the version-sync pass (`gsa
-//! -Sy` and the pre-build step of every build run), the GCC toolchain drift
+//! Pre-build preparation (contract §B.4/§B.8): the recipe version-sync
+//! pass, the GCC toolchain drift
 //! gate, the `--skip`/`--skip-built` freshness claims, and the `-Su` stale
 //! set. One pass runs per selected recipe in canonical build order BEFORE any
 //! lane dispatches, and its answers become the run's plan rows (`skip
@@ -22,9 +22,7 @@
 //!    with `absorb_wait` = the consumer chain can absorb a deferral (fish
 //!    `unverifiable_defer_plan`, waiter cap 3).
 //!
-//! The `-Sy` surface prints the run-level disposition block
-//! (`sync::render_disposition`) and commits nothing; `-Su` runs the pass and
-//! then builds+installs the stale set. Everything external resolves through
+//! Everything external resolves through
 //! `PATH` — including the transport-retry backoff, which shells out to
 //! `sleep` so fixtures can cap it (`tests/lib/fixture-lib.bash` `stub_sleep`,
 //! the fish-era convention this port keeps).
@@ -35,7 +33,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use gsa_graph::Graph;
-use gsa_model::{OutcomeRow, PlanAction, PlanRow, RecipeId, RowStatus, RunOutcome, Tag};
+use gsa_model::{PlanAction, PlanRow, RecipeId, Tag};
 use gsa_recipe::freshness::{self, Discovery, FreshnessContext, ProbeOptions, SkipMode, Verdict};
 use gsa_recipe::sync::{
     self, AnchorOutcome, DispositionRow, NvcheckerRunner, ProviderError, ProviderFamily,
@@ -43,10 +41,9 @@ use gsa_recipe::sync::{
 };
 use gsa_recipe::toolchain;
 use gsa_recipe::RecipeDb;
-use gsa_topo::load_project;
 
 use crate::args::Invocation;
-use crate::exit::{self, Exit, Refusal, RefusalClass};
+use crate::exit::RefusalClass;
 use crate::select::{self, Ctx, Selection};
 
 /// How many transitive consumers may wait on one parked recipe before the
@@ -138,6 +135,8 @@ pub struct PassConfig {
     /// `None` when the ladder cannot answer: a pinned recipe then defers
     /// instead of guessing a path.
     pub srcdest: Option<PathBuf>,
+    pub catalog: std::collections::BTreeMap<String, crate::catalog::RecipePolicy>,
+    pub pacman_conf: Option<PathBuf>,
 }
 
 /// Resolve the pass configuration from an invocation; `Err` is a usage-class
@@ -166,6 +165,8 @@ pub fn pass_config(inv: &Invocation) -> Result<PassConfig, String> {
         no_sync: inv.no_sync,
         notes: resolution.warning.into_iter().collect(),
         srcdest: gsa_model::config::resolve_srcdest(),
+        catalog: Default::default(),
+        pacman_conf: inv.config.as_deref().map(PathBuf::from),
     })
 }
 
@@ -271,6 +272,19 @@ pub fn sync_one(
     graph: &Graph<'_>,
     srcdest: Option<&Path>,
 ) -> SyncReport {
+    sync_recipe(recipe_dir, root, idx, graph, srcdest, None, None)
+}
+
+fn sync_recipe(
+    recipe_dir: &Path,
+    root: &Path,
+    idx: usize,
+    graph: &Graph<'_>,
+    srcdest: Option<&Path>,
+    catalog: Option<&crate::catalog::RecipePolicy>,
+    conf: Option<&Path>,
+) -> SyncReport {
+    use crate::catalog::UpdateMode;
     let policy = SyncPolicy {
         repo_root: root.to_path_buf(),
     };
@@ -282,7 +296,21 @@ pub fn sync_one(
     // this one placement exclusion is the whole dispatch: no tag, no group
     // and no name decides it.
     let stable_staged = recipe_dir.starts_with(root.join("packages").join("stable"));
-    if let Some(snapshot) = (!stable_staged)
+    if let Some(entry) = catalog {
+        if matches!(entry.mode, UpdateMode::Stable) {
+            return sync::sync_arch_recipe(
+                recipe_dir,
+                &sync::ArchOfficial,
+                &policy,
+                &entry.stock,
+                conf,
+            );
+        }
+    }
+    let use_snapshot = catalog.map_or(!stable_staged, |entry| {
+        matches!(entry.mode, UpdateMode::WeeklySnapshot)
+    });
+    if let Some(snapshot) = use_snapshot
         .then(|| sync::snapshot_source(recipe_dir))
         .and_then(Result::ok)
     {
@@ -316,6 +344,19 @@ pub fn sync_one(
             .unwrap_or(0);
         let boundary = sync::monday_boundary(now);
         return sync::sync_snapshot(recipe_dir, root, srcdest, &boundary);
+    }
+    if catalog.is_some_and(|entry| matches!(entry.mode, UpdateMode::WeeklySnapshot)) {
+        return SyncReport {
+            pkg: graph.record(idx).id.to_string(),
+            outcome: SyncOutcome::Deferred {
+                reason: sync::DeferReason::SourceUnfetchable,
+                message: "weekly snapshot recipe has no readable pinned source".into(),
+                restored: sync::RestoreStatus::NothingToRestore,
+            },
+            anchor: None,
+            rows: Vec::new(),
+            log: Vec::new(),
+        };
     }
     let nvchecker = graph.record(idx).tags.contains(&Tag::VersionSyncNvchecker);
     if !nvchecker {
@@ -865,9 +906,35 @@ fn prepare_one(
         drift_clean(recipe_dir, &mut log);
     }
 
-    // ── 2. version-sync (unless --no-sync) ─────────────────────────────────
-    if !cfg.no_sync {
-        let report = sync_one(recipe_dir, root, idx, graph, cfg.srcdest.as_deref());
+    // ── 2. version-sync ───────────────────────────────────────────
+    let catalog = cfg.catalog.get(name);
+    if !cfg.no_sync || catalog.is_some() {
+        let report = sync_recipe(
+            recipe_dir,
+            root,
+            idx,
+            graph,
+            cfg.srcdest.as_deref(),
+            catalog,
+            cfg.pacman_conf.as_deref(),
+        );
+        if catalog.is_some()
+            && matches!(
+                report.outcome,
+                SyncOutcome::QueryFailed { .. }
+                    | SyncOutcome::NoChange {
+                        reason: sync::NoChangeReason::UnknownInRepos
+                            | sync::NoChangeReason::PkgverFunction
+                    }
+            )
+        {
+            return PackagePrep {
+                plan: NodePlan::Defer {
+                    reason: "upstream-unverified".into(),
+                },
+                log: vec![format!("{name}: cannot establish live recipe inputs")],
+            };
+        }
         let (class, mut notes) = classify_sync(&report, absorb_wait(graph, idx));
         log.append(&mut notes);
         match class {
@@ -875,6 +942,14 @@ fn prepare_one(
                 return PackagePrep {
                     plan: NodePlan::Defer {
                         reason: reason.to_string(),
+                    },
+                    log,
+                };
+            }
+            SyncClass::Refuse(class) if catalog.is_some() => {
+                return PackagePrep {
+                    plan: NodePlan::Defer {
+                        reason: class.key().to_string(),
                     },
                     log,
                 };
@@ -1092,22 +1167,6 @@ fn sync_status_line(id: &str, outcome: &SyncOutcome, human: bool) -> Option<Stri
 pub struct SyncPhase {
     /// The first refusing recipe's class, `None` when nothing refused.
     pub refused: Option<RefusalClass>,
-    /// Every selected recipe's verdict, in canonical build order — the
-    /// per-member evidence a `-Sy` run record needs (I1-ivy-3: the pass used
-    /// to write nothing at all, so 89 deferrals left no trace on disk).
-    pub members: Vec<SyncMember>,
-}
-
-/// One selected recipe's verdict in a `sync_phase` pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SyncMember {
-    /// The recipe.
-    pub id: RecipeId,
-    /// The typed class the pass answered with.
-    pub class: SyncClass,
-    /// The §H.3 reason key: the class's own key for a deferral or refusal,
-    /// the rewritten/unchanged evidence otherwise.
-    pub reason: String,
 }
 
 pub fn sync_phase(
@@ -1120,7 +1179,7 @@ pub fn sync_phase(
 ) -> SyncPhase {
     let mut rows: Vec<DispositionRow> = Vec::new();
     let mut refused: Option<RefusalClass> = None;
-    let mut members: Vec<SyncMember> = Vec::new();
+    let (mut deferred_count, mut rewritten, mut unchanged) = (0, 0, 0);
     for (_, id) in &selection.listed {
         let idx = graph.index_of(id.as_str()).expect("selection ids resolve");
         let recipe_dir = root.join(&graph.record(idx).path);
@@ -1137,9 +1196,9 @@ pub fn sync_phase(
             let _ = writeln!(err, "gsa: note: {line}");
         }
         rows.extend(report.rows.iter().cloned());
-        let member_class = class.clone();
         match class {
             SyncClass::Defer(key) => {
+                deferred_count += 1;
                 // The pass rewrites recipes and builds nothing, so the note
                 // must not claim a build stood down (I1-ivy-3): what a
                 // deferral costs HERE is the rewrite it could not make.
@@ -1160,18 +1219,9 @@ pub fn sync_phase(
                 // stop or a named sync refusal aborts before dispatch).
                 refused.get_or_insert(class);
             }
-            _ => {}
+            SyncClass::Rewritten => rewritten += 1,
+            SyncClass::Continue => unchanged += 1,
         }
-        members.push(SyncMember {
-            id: id.clone(),
-            class: member_class,
-            reason: match &class {
-                SyncClass::Defer(key) => key.to_string(),
-                SyncClass::Refuse(class) => class.key().to_string(),
-                SyncClass::Rewritten => "rewritten".to_string(),
-                SyncClass::Continue => "ok".to_string(),
-            },
-        });
     }
     let block = sync::render_disposition(&rows);
     if !block.is_empty() {
@@ -1181,183 +1231,16 @@ pub fn sync_phase(
     // (I1-ivy-3): the counted summary is the only line that tells an operator —
     // or a cron job's log — how much of the selection it actually looked at.
     // "nothing to do" survives only for a genuinely clean, deferral-free pass.
-    let (deferred_count, rewritten, unchanged) =
-        members
-            .iter()
-            .fold((0usize, 0usize, 0usize), |acc, member| {
-                match &member.class {
-                    SyncClass::Defer(_) => (acc.0 + 1, acc.1, acc.2),
-                    SyncClass::Rewritten => (acc.0, acc.1 + 1, acc.2),
-                    SyncClass::Continue => (acc.0, acc.1, acc.2 + 1),
-                    SyncClass::Refuse(_) => acc,
-                }
-            });
     if deferred_count > 0 || refused.is_some() {
         let _ = writeln!(
             out,
             "Version and checksum sync: {deferred_count} deferred, {rewritten} rewritten, {unchanged} unchanged (of {} selected)",
-            members.len()
+            selection.listed.len()
         );
     } else if block.is_empty() && rewritten == 0 {
         let _ = writeln!(out, "Version and checksum sync: nothing to do");
     }
-    SyncPhase { refused, members }
-}
-
-/// `gsa -Sy [targets…] [ranges…]` (contract §B.4): the version-sync pass
-/// only — provider queries, transactional recipe rewrites left UNCOMMITTED,
-/// the run-level disposition block. rc: 0 clean, 3 refusal class (§G.1
-/// integrity stop), 5 deferral-only.
-pub fn run_sync_pass(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    exit::render(run_sync_pass_inner(inv, out, err), err)
-}
-
-fn sync_pass_selection(root: &Path, inv: &Invocation) -> Result<Selection, Exit> {
-    let project = load_project(root).map_err(|error| Exit::Usage(error.to_string()))?;
-    let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-    let db = gsa_recipe::RecipeDb::load(root, graph.records())
-        .map_err(|error| Exit::Usage(error.to_string()))?;
-    let ctx = Ctx {
-        project: &project,
-        graph: &graph,
-        db: &db,
-        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
-    };
-    pass_selection(&ctx, inv, None).map_err(Exit::Usage)
-}
-
-fn refresh_recipe_store(root: &Path, inv: &Invocation, err: &mut dyn Write) -> Result<bool, Exit> {
-    // W3 store semantics: `-Sy` refreshes the canonical store alongside the
-    // version-sync pass. A `project` override (dev checkout) supersedes the
-    // store and is never refreshed; a cwd workspace is the deprecated path
-    // and refreshes nothing (the note keeps that visible).
-    match gsa_model::config::load() {
-        Ok(cfg) if cfg.project.is_some() => {
-            let _ = writeln!(
-                err,
-                "gsa: note: project override active — the recipe store is not refreshed"
-            );
-            Ok(false)
-        }
-        Ok(cfg) => {
-            let state = gsa_model::config::resolve_state_dir(inv.state_dir.as_deref())
-                .map_err(Exit::Usage)?;
-            // The workspace comparison uses the RESOLVED store root (pure);
-            // resolve_workspace already ran the ensure/migrate step and
-            // printed its note — a second ensure here would double-print.
-            let store = gsa_state::recipes::store_dir().map_err(Exit::Usage)?;
-            if root == store {
-                let url = cfg
-                    .recipe_url
-                    .unwrap_or_else(|| gsa_model::config::DEFAULT_RECIPE_URL.to_string());
-                let (head, note) =
-                    gsa_state::recipes::refresh(&state, &url).map_err(Exit::Usage)?;
-                if let Some(note) = note {
-                    let _ = writeln!(err, "gsa: {note}");
-                }
-                let _ = writeln!(err, "gsa: recipe store refreshed: {head}");
-                Ok(true)
-            } else {
-                let _ = writeln!(
-                    err,
-                    "gsa: note: workspace is not the recipe store — nothing to refresh"
-                );
-                Ok(false)
-            }
-        }
-        Err(message) => Err(Exit::Usage(message)),
-    }
-}
-
-fn run_sync_pass_inner(
-    inv: &Invocation,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<i32, Exit> {
-    // Usage validation runs BEFORE the privilege gate when a workspace already
-    // exists, and the store is never refreshed or mutated before both pass.
-    // When no workspace exists yet, the privilege gate answers first (rc 3)
-    // instead of creating state/store as an unprivileged caller.
-    let preflight = match &inv.standalone_root {
-        Some(root) => Ok(root.clone()),
-        None => crate::resolve_root(false, inv.state_dir.as_deref()),
-    };
-    let mut selection = match &preflight {
-        Ok(root) => Some(sync_pass_selection(root, inv)?),
-        Err(crate::RootFailure::Usage(msg)) => return Err(Exit::Usage(msg.clone())),
-        Err(crate::RootFailure::NotFound(_) | crate::RootFailure::NeedsRoot) => None,
-    };
-
-    // ── privilege gate (contract §B.10; after every usage preflight) ─────
-    if let Some(exit) = crate::privilege_gate(
-        &inv.spelling(),
-        crate::invocation_privilege(inv, &crate::Command::SyncPass),
-        true,
-        err,
-    ) {
-        return Err(exit);
-    }
-
-    let root = crate::resolve_workspace(inv, err)?;
-    let refreshed = refresh_recipe_store(&root, inv, err)?;
-    let selection = match selection.take() {
-        Some(sel) if !refreshed => sel,
-        _ => sync_pass_selection(&root, inv)?,
-    };
-    crate::write_notes(err, &selection.notes);
-
-    let project = load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-    let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-
-    let srcdest = gsa_model::config::resolve_srcdest();
-    let phase = sync_phase(&root, &graph, &selection, srcdest.as_deref(), out, err);
-    // A pass that looked at recipes owes a record whether it succeeded, deferred
-    // or refused (I1-ivy-3): the disposition block is the human deliverable,
-    // the `format: 2` block plus its persisted history row are what makes the
-    // run inspectable after the terminal is closed. The rc is the ROWS' own
-    // (§G.1), computed once from them.
-    let members = phase.members.clone();
-    let outcomes: Vec<OutcomeRow> = members
-        .iter()
-        .map(|member| match &member.class {
-            SyncClass::Defer(key) => OutcomeRow {
-                pkg: member.id.clone(),
-                status: RowStatus::Deferred,
-                rc: Some(99),
-                dur: None,
-                reason: key.to_string(),
-            },
-            SyncClass::Refuse(class) => OutcomeRow {
-                pkg: member.id.clone(),
-                status: RowStatus::Failed,
-                rc: Some(1),
-                dur: None,
-                reason: class.key().to_string(),
-            },
-            _ => OutcomeRow {
-                pkg: member.id.clone(),
-                status: RowStatus::Succeeded,
-                rc: Some(0),
-                dur: None,
-                reason: "ok".to_string(),
-            },
-        })
-        .collect();
-    let run_outcome = RunOutcome::compute(&outcomes, inv.fail_fast, false, phase.refused.is_some());
-    let record = crate::record::build_sync_record(inv, &members, outcomes, &run_outcome);
-    if let Some(class) = phase.refused {
-        // A one-shot `-Sy` renders the disposition block and the record only:
-        // the refusal class is the rc, and the per-recipe refusal line was
-        // already printed by the pass.
-        let rec_state = crate::install::record_state_dir(inv, err);
-        crate::record::emit_machine_record(out, &record, &rec_state, err);
-        return Err(Exit::Refuse(Refusal::recorded(class)));
-    }
-    let rec_state = crate::install::record_state_dir(inv, err);
-    crate::record::emit_machine_record(out, &record, &rec_state, err);
-    Ok(run_outcome.rc)
+    SyncPhase { refused }
 }
 
 /// One stale-set row: the decision AND the evidence it was made on, computed
@@ -1602,6 +1485,8 @@ mod tests {
             no_sync: true,
             notes: Vec::new(),
             srcdest: None,
+            catalog: Default::default(),
+            pacman_conf: None,
         };
         let mut log = Vec::new();
         let plan = skip_decision(

@@ -134,63 +134,23 @@ fn f_cli_04_usage_preflight_runs_before_privilege_gate() {
 }
 
 #[test]
-fn f_cli_05_sy_validates_selection_and_privilege_before_refreshing_store() {
+fn f_cli_05_sy_rejects_selectors_and_gates_without_a_workspace() {
     if gsa_model::privilege::effective_uid() == 0 {
         return;
     }
     let dir = scratch("cli05");
-    let ws = dir.join("recipes");
+    let ws = dir.join("missing-recipes");
     let state = dir.join("state");
     let build = dir.join("build");
-    std::fs::create_dir_all(&state).unwrap();
-    std::fs::create_dir_all(&build).unwrap();
-    setup_workspace(&ws);
-
-    // Initialize ws as a git repo pointing at a nonexistent remote so any
-    // refresh attempt leaves a telltale error or creates recipes.last-fetch.
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&ws)
-        .env("GIT_CONFIG_COUNT", "0")
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
-            "remote",
-            "add",
-            "origin",
-            "file:///nonexistent/gsa-remote.git"
-        ])
-        .current_dir(&ws)
-        .env("GIT_CONFIG_COUNT", "0")
-        .status()
-        .unwrap()
-        .success());
-
-    let (rc, _out, err) = run_gsa(&ws, &state, &build, &["-Sy", "nonexistent-pkg"]);
-    assert_eq!(
-        rc, 2,
-        "-Sy unknown package must exit 2 before refresh/privilege gate, got {rc}: {err}"
-    );
-    assert!(
-        !state.join("recipes.last-fetch").exists(),
-        "recipes.last-fetch must not be created before privilege gate"
-    );
-
     let (rc, _out, err) = run_gsa(&ws, &state, &build, &["-Sy", "p1"]);
-    assert_eq!(
-        rc, 3,
-        "unprivileged -Sy p1 must hit privilege gate rc 3 without refreshing store, got {rc}: {err}"
-    );
-    assert!(
-        !state.join("recipes.last-fetch").exists(),
-        "recipes.last-fetch must not be touched by unprivileged -Sy"
-    );
-    assert!(
-        !err.contains("gsa: failed to fetch") && !err.contains("sync_recipes"),
-        "store refresh must not execute before privilege gate: {err}"
-    );
+    assert_eq!(rc, 2, "-Sy accepts no recipe selection: {err}");
+    assert!(err.contains("takes no selection"), "{err}");
+
+    let (rc, _out, err) = run_gsa(&ws, &state, &build, &["-Sy"]);
+    assert_eq!(rc, 3, "the pacman refresh requires root: {err}");
+    assert!(err.contains("unless you are root"), "{err}");
+    assert!(!ws.exists(), "the refresh must not populate a recipe store");
+    assert!(!state.exists(), "the refresh must not create GSA state");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
