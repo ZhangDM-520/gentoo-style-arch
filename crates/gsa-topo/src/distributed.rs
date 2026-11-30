@@ -103,6 +103,10 @@ impl CatalogSources {
 }
 
 impl CatalogRecipe {
+    pub fn checks_enabled(&self) -> bool {
+        self.topology.checks
+    }
+
     fn into_recipe(self) -> Result<Recipe, TopologyError> {
         let origin = PathBuf::from(format!("manifest.json ({})", self.path));
         if self.path != format!("packages/{}", self.id) || matches!(self.id.as_str(), "." | "..") {

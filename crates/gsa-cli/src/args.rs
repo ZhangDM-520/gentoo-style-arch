@@ -298,6 +298,12 @@ pub const FLAGS: &[FlagSpec] = &[
         families: &[Family::S, Family::U],
     },
     FlagSpec {
+        name: "aur-pin",
+        description: "authorize an AUR package base at a full Git commit",
+        takes_value: true,
+        families: &[Family::S],
+    },
+    FlagSpec {
         name: "with",
         description:
             "repo package that joins the install transaction (stock consumer of a moved soname)",
@@ -572,6 +578,9 @@ pub enum Hidden {
     /// Validate a staged recipe catalog with the production topology resolver.
     CheckRecipeCatalog(String),
     ReadRecipeCatalog(String),
+    ReadExternalRecipe(Vec<String>),
+    ApproveExternalRecipe(Vec<String>),
+    DiffExternalRecipe(Vec<String>),
     StageRecipeCatalog,
 }
 
@@ -659,6 +668,8 @@ pub struct Invocation {
     /// an installed out-of-tree consumer of a moved soname can have. Names
     /// resolve to their current repo archives after the privilege gate.
     pub with: Vec<String>,
+    pub aur_pins: std::collections::BTreeMap<String, String>,
+    pub external_targets: Vec<String>,
     /// The staged workspace of a standalone-target run (docs/plans/plan-gsa-isolation.md
     /// W4). Set by `standalone::apply`, which also rewrites `targets` to the
     /// staged ids; `crate::resolve_workspace` prefers this root over
@@ -706,7 +717,7 @@ pub enum Parsed {
     Hidden(Hidden),
 }
 
-const HIDDEN_SEAMS: [&str; 17] = [
+const HIDDEN_SEAMS: [&str; 20] = [
     "--install-decide",
     "--lane-job",
     "--build-history-user",
@@ -723,6 +734,9 @@ const HIDDEN_SEAMS: [&str; 17] = [
     "--seam-roster",
     "--check-recipe-catalog",
     "--read-recipe-catalog",
+    "--read-external-recipe",
+    "--approve-external-recipe",
+    "--diff-external-recipe",
     "--stage-recipe-catalog",
 ];
 
@@ -825,6 +839,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                     Hidden::SeamRoster
                 }
                 "--complete" => Hidden::Complete(rest),
+                "--diff-external-recipe" => Hidden::DiffExternalRecipe(rest),
+                "--approve-external-recipe" => Hidden::ApproveExternalRecipe(rest),
+                "--read-external-recipe" => Hidden::ReadExternalRecipe(rest),
                 "--read-recipe-catalog" => match rest.as_slice() {
                     [url] => Hidden::ReadRecipeCatalog(url.clone()),
                     _ => return Err("--read-recipe-catalog takes one URL".into()),
@@ -954,6 +971,8 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
         show: None,
         pacman_args: None,
         with: Vec::new(),
+        aur_pins: Default::default(),
+        external_targets: Vec::new(),
         no_prefetch: false,
         prefetch_ahead: None,
         skip: false,
@@ -1106,7 +1125,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 }
                 "vcs-skip-tolerance" | "lanes" | "jobs" | "intensity" | "color" | "state-dir"
                 | "config" | "tail" | "keep" | "show" | "prefetch-ahead" | "build-dir"
-                | "toolchain" | "with" => {
+                | "toolchain" | "with" | "aur-pin" => {
                     let value = match value {
                         Some(v) => v,
                         None => {
@@ -1166,6 +1185,26 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                         // Repeatable, and `--with=a,b` is the same set: a
                         // set the operator has to repeat a flag for is a
                         // set they will mistype.
+                        "aur-pin" => {
+                            let Some((base, commit)) = value.split_once('=') else {
+                                return Err("--aur-pin requires PKGBASE=COMMIT".into());
+                            };
+                            if !crate::catalog::valid_id(base)
+                                || !crate::external::valid_commit(commit)
+                            {
+                                return Err(
+                                    "--aur-pin requires a valid package base and a full Git commit"
+                                        .into(),
+                                );
+                            }
+                            if inv
+                                .aur_pins
+                                .insert(base.to_owned(), commit.to_owned())
+                                .is_some()
+                            {
+                                return Err(format!("duplicate --aur-pin for {base}"));
+                            }
+                        }
                         "with" => {
                             for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                                 inv.with.push(name.to_string());
@@ -1460,12 +1499,17 @@ mod tests {
                 continue;
             }
             if spec.takes_value {
+                let value = if spec.name == "aur-pin" {
+                    "demo=0123456789abcdef0123456789abcdef01234567"
+                } else {
+                    "v"
+                };
                 assert!(
-                    parse(&["-Q".to_string(), flag.clone(), "v".to_string()]).is_ok(),
+                    parse(&["-Q".to_string(), flag.clone(), value.to_string()]).is_ok(),
                     "roster flag {flag} (takes_value) does not parse with a separate value"
                 );
                 assert!(
-                    parse(&["-Q".to_string(), format!("{flag}=v")]).is_ok(),
+                    parse(&["-Q".to_string(), format!("{flag}={value}")]).is_ok(),
                     "roster flag {flag} (takes_value) does not parse as --name=value"
                 );
             } else {

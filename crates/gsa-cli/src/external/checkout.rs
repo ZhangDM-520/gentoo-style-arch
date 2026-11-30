@@ -1,0 +1,303 @@
+//! Pinned packaging Git checkouts. All cache access runs as the build user.
+
+use std::fs;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Source {
+    Official,
+    Aur,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Aur => "aur",
+        }
+    }
+
+    fn url(self, base: &str) -> String {
+        match self {
+            Self::Official => {
+                format!("https://gitlab.archlinux.org/archlinux/packaging/packages/{base}.git")
+            }
+            Self::Aur => format!("https://aur.archlinux.org/{base}.git"),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Checkout {
+    pub source: Source,
+    pub base: String,
+    pub commit: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Resolved {
+    pub checkout: Checkout,
+    pub srcinfo: String,
+    pub approved: bool,
+}
+
+pub(crate) fn valid_commit(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn repo_path(cache: &Path, source: Source, base: &str) -> Result<PathBuf, String> {
+    if !crate::catalog::valid_id(base) || base.starts_with(['-', '.']) {
+        return Err(format!("invalid package base {base:?}"));
+    }
+    Ok(cache.join(source.name()).join(format!("{base}.git")))
+}
+
+fn git(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "0")
+        .arg("--git-dir")
+        .arg(repo);
+    command
+}
+
+pub(super) fn checked(command: &mut Command) -> Result<Output, String> {
+    let output = command.output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        if detail.trim().is_empty() {
+            Err(format!(
+                "{} exited {}",
+                command.get_program().to_string_lossy(),
+                output.status
+            ))
+        } else {
+            Err(detail.trim().to_owned())
+        }
+    }
+}
+
+pub(crate) fn resolve_for_build(
+    source: Source,
+    base: &str,
+    version: Option<&str>,
+) -> Result<Resolved, String> {
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = gsa_model::privilege::build_command(binary);
+    command.args(["--read-external-recipe", source.name(), base]);
+    if let Some(version) = version {
+        command.arg(version);
+    }
+    let output = checked(&mut command)?;
+    serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
+}
+
+pub(crate) fn read(args: &[String], out: &mut dyn std::io::Write) -> Result<(), String> {
+    crate::catalog::require_unprivileged()?;
+    let (source, base, reference) = match args {
+        [source, base, version] if source == "official" => {
+            if version.is_empty()
+                || !version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._+:-~".contains(&byte))
+            {
+                return Err(format!("invalid official release version {version:?}"));
+            }
+            (
+                Source::Official,
+                base,
+                format!("refs/tags/{}", version.replace(':', "-")),
+            )
+        }
+        [source, base] if source == "aur" => (Source::Aur, base, "HEAD".to_string()),
+        _ => return Err("expected official BASE VERSION or aur BASE".into()),
+    };
+    let cache = crate::catalog::cache_base()
+        .ok_or("cannot resolve recipe cache directory")?
+        .join("recipes");
+    let repo = repo_path(&cache, source, base)?;
+    fs::create_dir_all(repo.parent().expect("recipe cache parent"))
+        .map_err(|error| error.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(repo.with_extension("lock"))
+        .map_err(|error| error.to_string())?;
+    if !lock
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("recipe cache lock is not a regular file".into());
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == -1 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+
+    if !repo.join("HEAD").is_file() {
+        checked(git(&repo).args(["init", "--bare", "--quiet"]))?;
+        // Keep commit objects used by concurrent runs even after a ref moves.
+        checked(git(&repo).args(["config", "gc.auto", "0"]))?;
+    }
+    let pinned_ref = if matches!(source, Source::Official) {
+        reference.as_str()
+    } else {
+        "refs/gsa/latest"
+    };
+    let revision = format!("{pinned_ref}^{{commit}}");
+    if !matches!(source, Source::Official) || resolve_commit(&repo, &revision).is_err() {
+        checked(git(&repo).args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            &source.url(base),
+            &format!("+{reference}:{pinned_ref}"),
+        ]))?;
+    }
+    let commit = resolve_commit(&repo, &revision)?;
+    let srcinfo = checked(git(&repo).args(["show", &format!("{commit}:.SRCINFO")]))?;
+    if srcinfo.stdout.len() > 1024 * 1024 {
+        return Err(format!("{base}: .SRCINFO exceeds the size limit"));
+    }
+    let srcinfo = String::from_utf8(srcinfo.stdout).map_err(|error| error.to_string())?;
+    serde_json::to_writer(
+        out,
+        &Resolved {
+            checkout: Checkout {
+                source,
+                base: base.clone(),
+                commit: commit.clone(),
+            },
+            srcinfo,
+            approved: matches!(source, Source::Aur) && approved(base, &commit)?,
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn resolve_commit(repo: &Path, revision: &str) -> Result<String, String> {
+    let output = checked(git(repo).args(["rev-parse", "--verify", revision]))?;
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    valid_commit(&commit)
+        .then_some(commit)
+        .ok_or_else(|| "invalid recipe Git commit".into())
+}
+
+impl Checkout {
+    pub fn archive(&self, cache: &Path) -> Result<Vec<u8>, String> {
+        if !valid_commit(&self.commit) {
+            return Err("invalid recipe Git commit".into());
+        }
+        let repo = repo_path(cache, self.source, &self.base)?;
+        let mut child = git(&repo)
+            .args([
+                "archive",
+                "--format=tar",
+                &format!("{}^{{tree}}", self.commit),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let bytes = crate::catalog::bounded(
+            child.stdout.take().expect("piped archive"),
+            256 * 1024 * 1024,
+        );
+        let status = child.wait().map_err(|error| error.to_string())?;
+        bytes
+            .filter(|_| status.success())
+            .ok_or_else(|| "cannot read pinned Git archive within size limit".into())
+    }
+}
+
+fn approval_path(base: &str, commit: &str) -> Result<PathBuf, String> {
+    if !crate::catalog::valid_id(base) || !valid_commit(commit) {
+        return Err("invalid AUR approval identity".into());
+    }
+    let home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            gsa_model::config::build_user_home()
+                .ok()
+                .map(|home| home.join(".local/state"))
+        })
+        .ok_or("cannot resolve build user's state directory")?;
+    Ok(home.join("gsa/aur-approvals").join(base).join(commit))
+}
+
+fn approved(base: &str, commit: &str) -> Result<bool, String> {
+    let path = approval_path(base, commit)?;
+    Ok(
+        crate::catalog::read_regular(&path, 40)
+            .is_some_and(|(bytes, _)| bytes == commit.as_bytes()),
+    )
+}
+
+pub(crate) fn approve(args: &[String]) -> Result<(), String> {
+    crate::catalog::require_unprivileged()?;
+    let [base, commit] = args else {
+        return Err("expected an AUR package base and commit".into());
+    };
+    let path = approval_path(base, commit)?;
+    crate::catalog::save(&path, commit.as_bytes()).map_err(|error| error.to_string())?;
+    crate::catalog::save(&path.with_file_name("latest"), commit.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn review_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
+    crate::catalog::require_unprivileged()?;
+    let [base, commit] = args else {
+        return Err("expected an AUR package base and commit".into());
+    };
+    let path = approval_path(base, commit)?;
+    let previous = crate::catalog::read_regular(&path.with_file_name("latest"), 40)
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+        .filter(|value| valid_commit(value));
+    let cache = crate::catalog::cache_base()
+        .ok_or("cannot resolve recipe cache")?
+        .join("recipes");
+    let repo = repo_path(&cache, Source::Aur, base)?;
+    let previous = previous.filter(|value| resolve_commit(&repo, value).is_ok());
+    let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let diff = checked(git(&repo).args([
+        "-c",
+        "core.quotePath=true",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--binary",
+        previous.as_deref().unwrap_or(empty_tree),
+        commit,
+        "--",
+    ]))?;
+    let text = String::from_utf8_lossy(&diff.stdout);
+    for ch in text.chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            write!(out, "{}", ch.escape_default()).map_err(|error| error.to_string())?;
+        } else {
+            write!(out, "{ch}").map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}

@@ -16,6 +16,7 @@ mod catalog;
 mod complete;
 mod dashboard;
 mod exit;
+mod external;
 mod fetch;
 mod help;
 mod install;
@@ -510,6 +511,9 @@ fn classify(inv: &Invocation) -> Disposition {
     // from repo archives; `-U` already takes archives as targets and
     // `-Su`/`-Syu` compute their own stale set (a named member there would
     // resolve and then transact nothing — blind review 2026-11-20).
+    if !inv.aur_pins.is_empty() && !(inv.family == Family::S && inv.action.is_none()) {
+        return Disposition::Bad("--aur-pin applies only to -S and its dry run".into());
+    }
     if !inv.with.is_empty() && !matches!(command, Command::BuildInstall | Command::Plan) {
         return Disposition::Bad(
             "--with applies to a -S install (-S PKG…, or its --dry-run plan): -U takes archives as targets, -B builds without installing, and -Su/-Syu compute their own stale set"
@@ -738,6 +742,8 @@ fn execute(
         }
         return Ok(RC_OK);
     }
+    let external_plan =
+        command == Command::Plan && inv.family == Family::S && inv.standalone_root.is_none();
     let catalog = if inv.standalone_root.is_none()
         && matches!(
             command,
@@ -747,7 +753,8 @@ fn execute(
             .map_err(cmd_error)?
             .recipe_manifest_url
             .map(|url| {
-                if gsa_model::privilege::effective_uid() == 0
+                if external_plan
+                    || gsa_model::privilege::effective_uid() == 0
                     || std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some()
                 {
                     catalog::load_for_build(&url).map_err(cmd_error)
@@ -763,16 +770,44 @@ fn execute(
     let root = if catalog.is_some() {
         // Catalog-backed reports use metadata only.
         std::path::PathBuf::new()
+    } else if external_plan && external::can_start_without_store(inv) {
+        resolve_root_readonly().unwrap_or_default()
     } else {
         match &inv.standalone_root {
             Some(root) => root.clone(),
             None => find_root(inv.state_dir.as_deref()).map_err(|e| cmd_error(e.message()))?,
         }
     };
-    let project = match &catalog {
+    let mut project = match &catalog {
         Some(catalog) => catalog.project(&root).map_err(cmd_error)?,
+        None if root.as_os_str().is_empty() => external::empty_project(),
         None => load_project(&root).map_err(|e| cmd_error(e.to_string()))?,
     };
+    if external_plan {
+        let mut invocation = inv.clone();
+        let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
+        let external = external::plan_project(
+            &project,
+            &root,
+            catalog.as_ref(),
+            &user_sets,
+            &mut invocation,
+        )
+        .map_err(cmd_error)?;
+        external.topology(&mut project).map_err(cmd_error)?;
+        let graph = Graph::build(&project.topology.records)
+            .map_err(|error| cmd_error(error.to_string()))?;
+        let db = external
+            .recipe_db(&root, &graph, catalog.as_ref())
+            .map_err(cmd_error)?;
+        let ctx = Ctx {
+            project: &project,
+            graph: &graph,
+            db: &db,
+            user_sets,
+        };
+        return build::plan_only(&ctx, &invocation, &project, &root, &external, out, err);
+    }
     let graph = Graph::build(&project.topology.records)
         .map_err(|e| cmd_error(format!("config/topology.conf: {e}")))?;
 
@@ -940,7 +975,8 @@ fn execute(
             query::query_revdep(inv, out, err).map_err(cmd_error)?;
         }
         Command::Plan => {
-            return match build::plan_only(&ctx, inv, &project, &root, out, err) {
+            return match build::plan_only(&ctx, inv, &project, &root, &Default::default(), out, err)
+            {
                 Ok(rc) => Ok(rc),
                 Err(exit) => Ok(exit.render(err)),
             };
@@ -1165,6 +1201,24 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 }
             }
         }
+        Ok(Parsed::Hidden(Hidden::DiffExternalRecipe(args))) => exit::render(
+            external::review_diff(&args, out)
+                .map(|()| RC_OK)
+                .map_err(Exit::Usage),
+            err,
+        ),
+        Ok(Parsed::Hidden(Hidden::ApproveExternalRecipe(args))) => exit::render(
+            external::approve(&args)
+                .map(|()| RC_OK)
+                .map_err(Exit::Usage),
+            err,
+        ),
+        Ok(Parsed::Hidden(Hidden::ReadExternalRecipe(args))) => exit::render(
+            external::read(&args, out)
+                .map(|()| RC_OK)
+                .map_err(Exit::Usage),
+            err,
+        ),
         Ok(Parsed::Hidden(Hidden::ReadRecipeCatalog(url))) => exit::render(
             catalog::read_for_build(&url, out)
                 .map(|()| RC_OK)

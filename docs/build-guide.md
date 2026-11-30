@@ -1,5 +1,30 @@
 # Build guide
 
+## Build an Arch or AUR package from source
+
+`gsa -S` looks up an explicit package in the GSA catalog or workspace,
+then in enabled official Arch repositories, then in the AUR. For official
+packages it uses the release listed by the local pacman sync databases.
+Run `sudo gsa -Sy` separately when those databases need refreshing.
+
+```sh
+gsa -S --dry-run <package>
+sudo gsa -S <package>
+sudo gsa -S --aur-pin <package-base>=<full-git-commit> <package>
+gsa -Qd <installed-output>
+```
+
+The plan shows the source and revision. GSA builds missing dependencies
+from source and reuses installed packages that satisfy the declared version
+constraints. If a virtual dependency has multiple providers, name the
+desired provider alongside the target. AUR packages require review of
+every new recipe revision, including dependencies. For an unattended run,
+review the revision first and pass its exact package base and commit.
+GSA caches the source checkouts under the build user's cache and applies
+the regular ABI and install gates before recording ownership and dependency
+bindings.
+
+
 ## Prerequisites
 
 An Arch-based x86_64 system with `makepkg`, `pacman` and `base-devel`, plus

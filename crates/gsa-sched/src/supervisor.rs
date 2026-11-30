@@ -33,6 +33,7 @@ use gsa_fetch::window::{PkgFetchState, PrefetchWindow};
 /// One schedulable recipe as the supervisor sees it.
 #[derive(Clone, Debug)]
 pub struct SupNode {
+    pub dependencies: DependencyMode,
     pub id: RecipeId,
     pub recipe_dir: PathBuf,
     pub history_key: Option<resources::Key>,
@@ -47,6 +48,15 @@ pub struct SupNode {
     pub pre: Option<PreSettle>,
     /// A remediation-latent node (never dispatched unless activated).
     pub latent: bool,
+}
+
+/// Whether makepkg can install binary dependencies itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DependencyMode {
+    #[default]
+    Binary,
+    Planned,
+    PlannedWithChecks,
 }
 
 /// A pre-dispatch settlement for one node (contract §B.8).
@@ -726,6 +736,14 @@ fn spawn_lane(
         .args(&setup.lane_flags)
         .current_dir(&setup.root)
         .env("GSA_BUILD_JOBS", jobs.to_string())
+        .env(
+            "GSA_LANE_DEPENDENCIES",
+            match node.dependencies {
+                DependencyMode::Binary => "binary",
+                DependencyMode::Planned => "planned",
+                DependencyMode::PlannedWithChecks => "planned-with-checks",
+            },
+        )
         .env("GSA_STATE_DIR", &setup.state_dir)
         .env("GIT_CONFIG_COUNT", "0")
         .env_remove(resources::ACCOUNT_ENV)
@@ -2056,6 +2074,7 @@ mod tests {
             policy: Policy::ConeStop,
             lane_flags: Vec::new(),
             nodes: vec![SupNode {
+                dependencies: DependencyMode::Binary,
                 id: RecipeId::new("p1").expect("p1 is a valid id"),
                 recipe_dir: dir.join("root/packages/p1"),
                 history_key: None,
@@ -2300,6 +2319,7 @@ mod tests {
         setup.run_id = run_id;
         setup.budget.lanes = 2;
         setup.nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
             id: RecipeId::new("p2").expect("p2 is a valid id"),
             recipe_dir: dir.join("root/packages/p2"),
             history_key: None,
@@ -2389,6 +2409,7 @@ mod tests {
         setup.budget.lanes = 2;
         for id in &ids[1..] {
             setup.nodes.push(SupNode {
+                dependencies: DependencyMode::Binary,
                 id: id.clone(),
                 recipe_dir: dir.join("root/packages").join(id.as_str()),
                 history_key: None,
@@ -2463,6 +2484,7 @@ mod tests {
         setup.budget.lanes = 2;
         setup.nodes[0].batch = Some(0);
         setup.nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
             id: p2.clone(),
             recipe_dir: dir.join("root/packages/p2"),
             history_key: None,
@@ -2543,6 +2565,7 @@ mod tests {
         });
         let p2 = RecipeId::new("p2").unwrap();
         setup.nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
             id: p2,
             recipe_dir: dir.join("root/packages/p2"),
             history_key: None,

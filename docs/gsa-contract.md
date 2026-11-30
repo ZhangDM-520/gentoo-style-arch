@@ -2449,3 +2449,42 @@ sidecars into ownership when an install lands. Weekly snapshot checks use
 the existing Monday-boundary resolver. Once accepted, rebuilds run through
 `-S` with the catalog already selected. A dry run skips the stock transaction
 and weekly snapshot materialization.
+
+*Amendment (2026-11-30, external source builds).* An explicit package target
+of `-S` resolves against the configured GSA catalog or local workspace first,
+then enabled official Arch sync databases, then AUR. Official downloads use
+the Arch packaging release tag matching the sync version. An exact name
+takes precedence over virtual providers within a source. An explicitly
+selected provider resolves an ambiguity within that source. A failed lookup
+or a failed fetch refuses the plan. Groups, sets and range anchors keep the
+GSA selection rules. Explicit package targets can run without a local GSA
+store.
+
+Official and AUR Git caches are keyed by source and package base under the
+build user's `$XDG_CACHE_HOME/gsa/recipes` (default `~/.cache/gsa/recipes`).
+A build uses a separate staged copy of the pinned tree. Resolution requires
+committed `.SRCINFO` and reads it without evaluating the PKGBUILD. The
+resolver takes architecture and split outputs into account, uses installed
+satisfying providers, and resolves missing runtime and build dependencies
+recursively as source lanes. Official and AUR lanes enable checks and
+resolve their check dependencies. `--leaf` still adds the required source
+lanes. These lanes build without makepkg's automatic binary dependency
+installation. External lanes build from the selected revision even when
+`--skip` or `--skip-built` is used for other lanes.
+
+Before external source preparation, show the source, package base, commit
+and inferred dependency bindings. AUR execution requires approval of the
+exact revision after displaying its files or its diff from the last approved
+revision. Persist interactive approvals in the build user's
+`$XDG_STATE_HOME/gsa/aur-approvals` (default `~/.local/state/gsa/aur-approvals`).
+For unattended use, repeat `--aur-pin PKGBASE=COMMIT` for each new AUR
+revision. The full Git commit must match the resolution. A dry run can fetch
+metadata and populate Git caches, and skips recipe execution and package
+transactions.
+
+The normal archive and ABI gates apply to external builds before pacman
+installs their selected split outputs. When a tracked transaction lands,
+record recipe provenance and planned dependency bindings in GSA ownership.
+`-Qd` exposes them with the installed runtime dependency graph. This
+amendment adds external resolution to `-S` and its dry run. Completion and
+`-Su/-Syu` keep their existing discovery and upgrade scopes.

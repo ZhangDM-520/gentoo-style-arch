@@ -28,7 +28,9 @@ use gsa_recipe::RecipeDb;
 use gsa_sched::budget::{self, Baselines, Budget, Override};
 use gsa_sched::lock;
 use gsa_sched::machine::Policy;
-use gsa_sched::supervisor::{self, InstallStep, PreSettle, PrefetchSetup, RunSetup, SupNode};
+use gsa_sched::supervisor::{
+    self, DependencyMode, InstallStep, PreSettle, PrefetchSetup, RunSetup, SupNode,
+};
 use gsa_topo::ProjectConfig;
 
 use crate::args::Invocation;
@@ -55,7 +57,7 @@ pub const REAL_BUILD_FLAGS: [&str; 10] = [
 
 /// What a `-S` build+install run additionally accepts (§B.8): the dynamic
 /// IgnorePkg registration switch and the target pacman.conf.
-pub const REAL_INSTALL_FLAGS: [&str; 13] = [
+pub const REAL_INSTALL_FLAGS: [&str; 14] = [
     "--fail-fast",
     "--lanes",
     "--jobs",
@@ -69,6 +71,7 @@ pub const REAL_INSTALL_FLAGS: [&str; 13] = [
     "--config",
     "--toolchain",
     "--with",
+    "--aur-pin",
 ];
 
 /// `gsa -B <targets…> [ranges…]` — run the selection build-only. Returns the
@@ -138,6 +141,10 @@ fn run_build_with(
             "a pinned build requires recipe_manifest_url".into(),
         ));
     }
+    let allow_external = install.is_some()
+        && inv.action.is_none()
+        && inv.standalone_root.is_none()
+        && locked_catalog.is_none();
     let mut draft: Option<select::SelectionDraft> = None;
     let probe = if catalog_url.is_some() {
         Err(crate::RootFailure::NeedsRoot)
@@ -162,10 +169,12 @@ fn run_build_with(
                 user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
             };
             // ── usage preflight: resolve the selection (§G.1 rc 2 class) ─
-            let resolved = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
-                .map_err(|error| error.into_exit())?;
-            crate::write_notes(err, resolved.notes());
-            draft = Some(resolved);
+            if !allow_external || !crate::external::has_missing_targets(&ctx, inv) {
+                let resolved = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
+                    .map_err(|error| error.into_exit())?;
+                crate::write_notes(err, resolved.notes());
+                draft = Some(resolved);
+            }
             let _ = resolve_budget(inv, &project, 0).map_err(Exit::Usage)?;
         }
         Err(crate::RootFailure::Usage(message)) => return Err(Exit::Usage(message)),
@@ -198,25 +207,35 @@ fn run_build_with(
     }
     let root = if catalog.is_some() {
         std::path::PathBuf::new()
+    } else if allow_external && crate::external::can_start_without_store(inv) {
+        crate::resolve_root_readonly().unwrap_or_default()
     } else {
         crate::resolve_workspace(inv, err)?
     };
-    let project = match &catalog {
+    let mut project = match &catalog {
         Some(catalog) => catalog.project(&root).map_err(Exit::Usage)?,
+        None if root.as_os_str().is_empty() => crate::external::empty_project(),
         None => gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?,
     };
+    let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
+    let external = if allow_external {
+        crate::external::plan_project(&project, &root, catalog.as_ref(), &user_sets, inv)
+            .map_err(Exit::Usage)?
+    } else {
+        crate::external::ExternalPlan::default()
+    };
+    external.topology(&mut project).map_err(Exit::Usage)?;
+    cfg.external.extend(external.recipes.keys().cloned());
     let graph = Graph::build(&project.topology.records)
         .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-    let db = match &catalog {
-        Some(catalog) => catalog.recipe_db(&root, graph.records()),
-        None => RecipeDb::load(&root, graph.records()),
-    }
-    .map_err(|error| Exit::Usage(error.to_string()))?;
+    let db = external
+        .recipe_db(&root, &graph, catalog.as_ref())
+        .map_err(Exit::Usage)?;
     let ctx = Ctx {
         project: &project,
         graph: &graph,
         db: &db,
-        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        user_sets,
     };
     // The draft resolved against the probe stands: the probe already reached
     // this root (a fetch only happens when the probe found none), so the
@@ -345,6 +364,8 @@ fn run_build_with(
         }
     }
 
+    external.add_prerequisites(&mut selection, &graph);
+
     // ── the pre-dispatch ABI wave check (docs/plans/plan-native-pm.md §4.3, §E.3) ──
     // A provider whose registered token already moved (newest binpkg index
     // row ≠ what its consumers recorded at install) drags its consumer
@@ -404,6 +425,19 @@ fn run_build_with(
             out,
             err,
             RefusalClass::AbiConsumerUncovered,
+        ));
+    }
+    external.describe(&selection, err);
+    if let Err(message) = external.authorize(&selection, inv, err) {
+        let _ = writeln!(err, "gsa: {message}");
+        return Err(refuse_before_dispatch(
+            inv,
+            &selection,
+            &budget,
+            &state_dir,
+            out,
+            err,
+            RefusalClass::StartupRefused,
         ));
     }
     // Install preflight (contract §K.3): an install run whose installs
@@ -473,15 +507,18 @@ fn run_build_with(
     // Startup orphan sweep (§K.3): dead runs' lane jobs and stale artifacts.
     lock::sweep_orphans(&state_dir, &run_id, err);
 
-    let staged = catalog
-        .as_ref()
-        .map(|catalog| {
-            catalog.stage(
-                selection.listed.iter().map(|(_, id)| id.to_string()),
-                &project.topology,
-            )
-        })
-        .transpose();
+    let staged = if catalog.is_some() || !external.recipes.is_empty() {
+        crate::catalog::stage(
+            catalog.as_ref(),
+            selection.listed.iter().map(|(_, id)| id.to_string()),
+            &project.topology,
+            &external,
+            (catalog.is_none() && !root.as_os_str().is_empty()).then_some(root.as_path()),
+        )
+        .map(Some)
+    } else {
+        Ok(None)
+    };
     let staged = match staged {
         Ok(staged) => staged,
         Err(message) => {
@@ -685,6 +722,7 @@ fn run_build_with(
     if install.is_some() {
         for id in std::iter::once("rust-git".to_string()).chain(core_members.iter().cloned()) {
             if catalog.is_none()
+                && external.recipes.is_empty()
                 && graph.index_of(id.as_str()).is_some()
                 && !selection.listed.iter().any(|(_, sel)| sel.as_str() == id)
                 && !latents.contains(&id)
@@ -695,7 +733,15 @@ fn run_build_with(
     }
 
     // ── dispatch nodes: the selection in canonical build order ────────────
-    let nodes = build_nodes(&root, &graph, &selection, &pre, &latents, err);
+    let mut nodes = build_nodes(&root, &graph, &selection, &pre, &latents, err);
+    for node in &mut nodes {
+        let id = node.id.as_str();
+        if external.recipes.contains_key(id) {
+            node.dependencies = DependencyMode::PlannedWithChecks;
+        } else if external.source_lane(id) {
+            node.dependencies = DependencyMode::Planned;
+        }
+    }
     let batches = build_batches(&graph, &selection);
 
     let _ = writeln!(out, "{}", render::parallelism_line(&budget));
@@ -732,6 +778,8 @@ fn run_build_with(
             let conf = inv.config.as_ref().map(PathBuf::from);
             let pacman_args = inv.pacman_args.clone().unwrap_or_default();
             let register_ignorepkg = !inv.no_register_ignorepkg;
+            let origins = external.origins();
+            let outputs = external.outputs.clone();
             let order = build_order_ids(&graph, &ids);
             // Settled-lane ledger for `later_after_settled`: the hook fires
             // per settled lane, so this is the run's landed set.
@@ -754,6 +802,8 @@ fn run_build_with(
                     // `lane_force_install=1`): never the same-version skip.
                     let mode = if forced { DecideMode::Force } else { mode };
                     let run = InstallRun {
+                        origin: origins.get(pkg).cloned(),
+                        outputs: outputs.get(pkg).cloned(),
                         run_id: run_id.clone(),
                         recipe_id: pkg.to_string(),
                         mode,
@@ -1225,6 +1275,7 @@ pub(crate) fn plan_only(
     inv: &Invocation,
     project: &ProjectConfig,
     root: &std::path::Path,
+    external: &crate::external::ExternalPlan,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, Exit> {
@@ -1329,6 +1380,8 @@ pub(crate) fn plan_only(
     // unreadable wave input makes the real run refuse (rc 3), and the plan's
     // `rc` scalar reports that predicted class rather than a false 0.
     let mut wave_refused = false;
+    external.add_prerequisites(&mut selection, ctx.graph);
+    external.describe(&selection, err);
     let recipe_of_name = crate::install::workspace_recipe_of_name(ctx.db);
     let wave = match wave_check(
         out,
@@ -1678,7 +1731,15 @@ fn run_update_inner(
     }
     if resolved_inv.dry_run {
         // The dry run's typed exit owns its rc (a declined prompt is rc 3).
-        return plan_only(&ctx, &update_inv, &project, &root, out, err);
+        return plan_only(
+            &ctx,
+            &update_inv,
+            &project,
+            &root,
+            &Default::default(),
+            out,
+            err,
+        );
     }
     let mode = if resolved_inv.modifiers.contains(&'f') {
         DecideMode::Force
@@ -1750,7 +1811,7 @@ fn run_catalog_update(
     build.targets = targets;
     build.ranges.clear();
     if inv.dry_run {
-        return plan_only(&ctx, &build, &project, root, out, err);
+        return plan_only(&ctx, &build, &project, root, &Default::default(), out, err);
     }
     if crate::prompt::interactive(inv.machine_requested())
         && !crate::prompt::confirm(
@@ -1995,6 +2056,7 @@ fn build_nodes(
             .filter_map(|p| node_of.get(&p).copied())
             .collect();
         nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
             id: id.clone(),
             recipe_dir: root.join(&record.path),
             history_key: history_key(id.as_str(), record, root, err),
@@ -2018,6 +2080,7 @@ fn build_nodes(
             .filter_map(|p| node_of.get(&p).or_else(|| latent_of.get(&p)).copied())
             .collect();
         nodes.push(SupNode {
+            dependencies: DependencyMode::Binary,
             id: RecipeId::new(id).expect("latents come from the topology"),
             recipe_dir: root.join(&record.path),
             history_key: history_key(id.as_str(), record, root, err),
@@ -2727,6 +2790,8 @@ mod tests {
             allow_broken_rustc: false,
             standalone_root: None,
             standalone_tokens: Vec::new(),
+            aur_pins: Default::default(),
+            external_targets: Vec::new(),
         }
     }
 

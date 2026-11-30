@@ -49,6 +49,15 @@ struct Snapshot {
     graph: Graph,
 }
 
+/// The upstream packaging revision used by an external build.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecipeOrigin {
+    pub source: String,
+    pub base: String,
+    pub commit: String,
+    pub dependencies: BTreeMap<String, String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Owner {
     version: String,
@@ -60,6 +69,8 @@ struct Owner {
     vcs_revisions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<RecipeOrigin>,
 }
 
 pub struct Incoming {
@@ -70,6 +81,7 @@ pub struct Incoming {
     archive_sha256: String,
     vcs_revisions: BTreeMap<String, String>,
     snapshot_commit: Option<String>,
+    origin: Option<RecipeOrigin>,
 }
 
 impl Incoming {
@@ -86,6 +98,7 @@ impl Incoming {
             archive_sha256,
             vcs_revisions,
             snapshot_commit: None,
+            origin: None,
         })
     }
 }
@@ -152,6 +165,7 @@ pub struct CurrentOwner {
     pub version: String,
     pub vcs_revisions: BTreeMap<String, String>,
     pub snapshot_commit: Option<String>,
+    pub origin: Option<RecipeOrigin>,
 }
 
 /// Read ownership against the live pacman database after the stock transaction.
@@ -172,6 +186,7 @@ pub fn current(state: &Path, root: &Path) -> Result<Vec<CurrentOwner>, String> {
                     recipe: recipe.clone(),
                     vcs_revisions: owner.vcs_revisions.clone(),
                     snapshot_commit: owner.snapshot_commit.clone(),
+                    origin: owner.origin.clone(),
                 });
             }
         }
@@ -387,6 +402,7 @@ pub fn refresh(
                 archive_sha256: item.archive_sha256,
                 vcs_revisions: item.vcs_revisions,
                 snapshot_commit: item.snapshot_commit,
+                origin: item.origin,
                 run_id: run_id.into(),
                 identity,
             },
@@ -499,6 +515,15 @@ pub fn report(state: &Path, root: &Path, targets: &[String]) -> Result<Vec<Strin
                 owner.run_id,
                 owner.archive_sha256
             ));
+            if let Some(origin) = &owner.origin {
+                rows.push(format!(
+                    "origin {name} {} {} {}",
+                    origin.source, origin.base, origin.commit
+                ));
+                for (requirement, provider) in &origin.dependencies {
+                    rows.push(format!("build-dependency {name} {requirement} {provider}"));
+                }
+            }
         }
     }
     for target in targets {
@@ -532,6 +557,12 @@ pub fn record_landed(
             err,
             "gsa: install landed; ownership bookkeeping incomplete: {error}"
         );
+    }
+}
+
+pub(crate) fn attach_origin(incoming: &mut [Incoming], origin: Option<&RecipeOrigin>) {
+    for item in incoming {
+        item.origin = origin.cloned();
     }
 }
 

@@ -153,7 +153,12 @@ pub fn makepkg_command_in(
     // Build-domain command: under a privileged run makepkg is dropped to the
     // build user (makepkg refuses root; docs/plans/plan-gsa-isolation.md W1).
     let mut cmd = gsa_model::privilege::build_command("makepkg");
-    cmd.args(MAKEPKG_BASE_ARGS)
+    let args: &[&str] = match std::env::var("GSA_LANE_DEPENDENCIES").as_deref() {
+        Ok("planned") => &["-f", "--noconfirm"],
+        Ok("planned-with-checks") => &["-f", "--noconfirm", "--check"],
+        _ => &MAKEPKG_BASE_ARGS,
+    };
+    cmd.args(args)
         .args(payload_flags)
         .current_dir(recipe_dir)
         // makepkg restores incoming PACKAGER after sourcing its config.

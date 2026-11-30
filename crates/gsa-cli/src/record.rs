@@ -276,7 +276,12 @@ pub(crate) fn set_run_started_for_test(at: i64) {
 /// list would pick a different package.
 fn selection_argv(inv: &Invocation, subjects: &[RecipeId]) -> String {
     let mut out = String::new();
-    if inv.standalone_tokens.is_empty() {
+    if !inv.external_targets.is_empty() {
+        for token in &inv.external_targets {
+            out.push(' ');
+            out.push_str(&shell_quote(token));
+        }
+    } else if inv.standalone_tokens.is_empty() {
         if inv.ranges.is_empty() {
             for id in subjects {
                 out.push(' ');
@@ -334,6 +339,9 @@ pub(crate) fn argv_seams(inv: &Invocation) -> String {
     // `--with` members are the transaction's composition (§L.1): a replay
     // that drops them rebuilds the same provider and then REFUSES on the
     // stock consumer it was healing, so the continuation must carry them.
+    for (base, commit) in &inv.aur_pins {
+        out.push_str(&format!(" --aur-pin {base}={commit}"));
+    }
     for name in &inv.with {
         out.push_str(&format!(" --with {}", shell_quote(name)));
     }
@@ -1032,6 +1040,8 @@ mod tests {
             allow_broken_rustc: false,
             standalone_root: None,
             standalone_tokens: Vec::new(),
+            aur_pins: Default::default(),
+            external_targets: Vec::new(),
         };
         let record = build_plan_record(
             &inv,
@@ -1106,6 +1116,8 @@ mod tests {
             allow_broken_rustc: false,
             standalone_root: None,
             standalone_tokens: Vec::new(),
+            aur_pins: Default::default(),
+            external_targets: Vec::new(),
         };
         let record = build_plan_record(
             &inv,
@@ -1161,6 +1173,8 @@ mod tests {
             allow_broken_rustc: false,
             standalone_root: None,
             standalone_tokens: Vec::new(),
+            aur_pins: Default::default(),
+            external_targets: Vec::new(),
         };
         let outcomes = vec![
             OutcomeRow {
@@ -1299,6 +1313,8 @@ mod tests {
             allow_broken_rustc: false,
             standalone_root: None,
             standalone_tokens: Vec::new(),
+            aur_pins: Default::default(),
+            external_targets: Vec::new(),
         }
     }
 

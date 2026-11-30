@@ -1446,7 +1446,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
     // (a build of 1.3 installed 9.9 — blind-review finding, 2026-11-11).
     // Newest-mtime is the same rank the post-build registration uses, so the
     // installed archive and the recorded instance are the same bytes.
-    let discovered = discover_recipe_ranked(recipe_dir, Rank::Mtime)?;
+    let mut discovered = discover_recipe_ranked(recipe_dir, Rank::Mtime)?;
 
     // Discovery damage owns the plan: a shrunken set is never installed
     // silently (rule 11; fish `install_plan`'s `_GSA_DISCOVER_REFUSALS`).
@@ -1500,6 +1500,30 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
             txn: None,
             announcements: Vec::new(),
         });
+    }
+
+    if let Some(outputs) = &run.outputs {
+        let mut selected = Vec::new();
+        let mut actual = std::collections::BTreeSet::new();
+        for candidate in discovered.candidates {
+            let info = read_pkginfo(&candidate.archive).map_err(|error| error.to_string())?;
+            if outputs.contains(&info.pkgname) {
+                actual.insert(info.pkgname);
+                selected.push(candidate);
+            }
+        }
+        if &actual != outputs {
+            return Err(format!(
+                "{}: missing planned outputs {}",
+                run.recipe_id,
+                outputs
+                    .difference(&actual)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        discovered.candidates = selected;
     }
 
     let ctx = DecisionContext {
@@ -1727,6 +1751,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
     );
     if let Ok(incoming) = &mut ownership {
         managed::attach_snapshot_commit(incoming, recipe_dir);
+        managed::attach_origin(incoming, run.origin.as_ref());
     }
     // The `--with` archives the ABI gate needed ride the SAME invocation
     // (§E.3 2026-11-20 amendment): stock consumers of a moved soname have
@@ -1905,6 +1930,8 @@ pub fn record_subscriptions(
 /// The transaction-side inputs of one `-S`/`-U` run (contract §B.4/§B.6).
 #[derive(Clone, Debug)]
 pub struct InstallRun {
+    pub origin: Option<managed::RecipeOrigin>,
+    pub outputs: Option<std::collections::BTreeSet<String>>,
     pub run_id: String,
     pub recipe_id: String,
     pub mode: DecideMode,

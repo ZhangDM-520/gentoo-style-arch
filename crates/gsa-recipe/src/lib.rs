@@ -959,7 +959,18 @@ impl RecipeDb {
     /// `.SRCINFO` falls back to the strict scan; a recipe whose read path can
     /// answer nothing at all is refused by name.
     pub fn load(root: &Path, records: &[TopologyRecord]) -> Result<RecipeDb, RecipeError> {
+        Self::load_overlay(root, records, |_| None)
+    }
+
+    pub fn load_overlay(
+        root: &Path,
+        records: &[TopologyRecord],
+        mut overlay: impl FnMut(&TopologyRecord) -> Option<String>,
+    ) -> Result<RecipeDb, RecipeError> {
         Self::load_with(root, records, |record| {
+            if let Some(text) = overlay(record) {
+                return Ok(Some(text));
+            }
             let path = root.join(&record.path).join(".SRCINFO");
             if path.is_file() {
                 std::fs::read_to_string(&path).map(Some).map_err(|error| {

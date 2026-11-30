@@ -102,7 +102,7 @@ run as the build user, and -Mm requires the build user (§B.10).",
     Section {
         head: "Command surface — build + install (-S …):",
         blocks: &[
-            ("gsa -S <targets…> [ranges…]", "build and install each package before its consumers build"),
+            ("gsa -S <targets…> [ranges…]", "build and install before consumers build (GSA → Arch → AUR)"),
             ("gsa -Sf …", "force install, bypassing the already-current check"),
             ("gsa -Sc …", "prune build trees and archives, then build + install"),
             ("gsa -S --dry-run <targets…> [ranges…]", "build-order plan without building"),
@@ -189,13 +189,14 @@ Long modifiers (contract §B.8). A build run accepts:",
     Section {
         head: "--skip and --skip-built are different claims and cannot combine. The side-car queries (-Qb/-Qp) accept --state-dir PATH.
 
-Install modifiers (-S and -U, with --with available only for -S):",
+Install modifiers (-S and -U):",
         blocks: &[
             (
                 "--config PATH",
                 "the target pacman.conf — its DBPath is the database every gate reads and the transaction writes",
             ),
             ("--no-register-ignorepkg", "skip the dynamic IgnorePkg registration, loudly"),
+            ("--aur-pin BASE=COMMIT", "approve an exact AUR revision for -S (repeatable)"),
             (
                 "--with PKG",
                 "add a repo package to the -S install step that needs it for ABI compatibility (repeatable or comma-separated)",

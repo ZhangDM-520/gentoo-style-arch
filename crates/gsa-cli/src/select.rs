@@ -396,7 +396,9 @@ pub fn resolve_ref(
                 .records()
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.groups.contains(&group))
+                .filter(|(_, r)| {
+                    r.groups.contains(&group) && !crate::external::is_external_record(r)
+                })
                 .map(|(i, _)| i)
                 .collect();
             return Ok((members, notes));

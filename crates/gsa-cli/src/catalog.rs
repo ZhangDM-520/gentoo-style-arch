@@ -86,11 +86,11 @@ fn decode(data: &[u8]) -> Option<Catalog> {
     Some(catalog)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !matches!(id, "." | "..") && RecipeId::new(id).is_ok()
 }
 
-fn cache_base() -> Option<PathBuf> {
+pub(crate) fn cache_base() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -120,7 +120,7 @@ fn limited(reader: impl Read) -> Option<Vec<u8>> {
     bounded(reader, LIMIT)
 }
 
-fn bounded(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn bounded(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
@@ -160,7 +160,7 @@ fn fetch(url: &str, seconds: &str, limit: u64) -> Option<Vec<u8>> {
     bytes.filter(|_| status.success())
 }
 
-fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(path.parent().expect("catalog cache path has a parent"))?;
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -280,10 +280,31 @@ impl Catalog {
         })
     }
 
+    pub fn source_metadata(&self, id: &str) -> Option<(String, bool)> {
+        self.recipes
+            .iter()
+            .find(|entry| entry.metadata.id == id)
+            .map(|entry| {
+                (
+                    entry.metadata.srcinfo.render(),
+                    entry.metadata.checks_enabled(),
+                )
+            })
+    }
+
     pub fn recipe_db(
         &self,
         root: &Path,
         records: &[gsa_model::TopologyRecord],
+    ) -> Result<gsa_recipe::RecipeDb, gsa_recipe::RecipeError> {
+        self.recipe_db_with(root, records, &Default::default())
+    }
+
+    pub fn recipe_db_with(
+        &self,
+        root: &Path,
+        records: &[gsa_model::TopologyRecord],
+        external: &crate::external::ExternalPlan,
     ) -> Result<gsa_recipe::RecipeDb, gsa_recipe::RecipeError> {
         let source = self
             .recipes
@@ -291,9 +312,11 @@ impl Catalog {
             .map(|entry| (entry.metadata.id.as_str(), &entry.metadata.srcinfo))
             .collect::<BTreeMap<_, _>>();
         gsa_recipe::RecipeDb::load_with(root, records, |record| {
-            Ok(source
-                .get(record.id.as_str())
-                .map(|srcinfo| srcinfo.render()))
+            Ok(external.srcinfo(record).map(str::to_owned).or_else(|| {
+                source
+                    .get(record.id.as_str())
+                    .map(|srcinfo| srcinfo.render())
+            }))
         })
     }
 }
@@ -301,6 +324,12 @@ impl Catalog {
 #[derive(Deserialize, Serialize)]
 struct StageRequest {
     bundles: BTreeMap<String, Bundle>,
+    #[serde(default)]
+    external: BTreeMap<String, crate::external::Checkout>,
+    #[serde(default)]
+    local: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    local_root: Option<PathBuf>,
     topology: String,
     shared: BTreeMap<String, String>,
 }
@@ -373,65 +402,84 @@ impl Catalog {
         ids: impl Iterator<Item = String>,
         topology: &gsa_topo::Topology,
     ) -> Result<Staged, String> {
-        let entries = self
-            .recipes
-            .iter()
-            .map(|entry| (entry.metadata.id.as_str(), &entry.bundle))
-            .collect::<BTreeMap<_, _>>();
-        let bundles = ids
-            .map(|id| {
-                let bundle = entries
-                    .get(id.as_str())
-                    .ok_or_else(|| format!("recipe {id} is absent from the locked catalog"))?;
-                Ok((id, (*bundle).clone()))
-            })
-            .collect::<Result<_, String>>()?;
-        let bundles: BTreeMap<_, _> = bundles;
-        let mut selected_topology = String::new();
-        use std::fmt::Write as _;
-        for record in &topology.records {
-            if bundles.contains_key(record.id.as_str()) {
-                let mut record = record.clone();
-                record
-                    .edges
-                    .retain(|edge| bundles.contains_key(edge.as_str()));
-                let _ = writeln!(selected_topology, "{}", record.wire());
-            }
-        }
-        let request = StageRequest {
-            bundles,
-            topology: selected_topology,
-            shared: self.shared.clone(),
-        };
-        let binary = std::env::current_exe().map_err(|error| error.to_string())?;
-        let mut child = gsa_model::privilege::build_command(binary)
-            .arg("--stage-recipe-catalog")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
-        let sent = serde_json::to_writer(child.stdin.take().expect("piped stdin"), &request);
-        let output = child
-            .wait_with_output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-        }
-        sent.map_err(|error| error.to_string())?;
-        let path = PathBuf::from(
-            String::from_utf8(output.stdout)
-                .map_err(|error| error.to_string())?
-                .trim(),
-        );
-        if !path.is_absolute() {
-            return Err("recipe staging returned an invalid path".into());
-        }
-        Ok(Staged(path))
+        stage(Some(self), ids, topology, &Default::default(), None)
     }
 }
 
-fn require_unprivileged() -> Result<(), String> {
+pub(crate) fn stage(
+    catalog: Option<&Catalog>,
+    ids: impl Iterator<Item = String>,
+    topology: &gsa_topo::Topology,
+    external: &crate::external::ExternalPlan,
+    local_root: Option<&Path>,
+) -> Result<Staged, String> {
+    let entries = catalog
+        .into_iter()
+        .flat_map(|catalog| &catalog.recipes)
+        .map(|entry| (entry.metadata.id.as_str(), &entry.bundle))
+        .collect::<BTreeMap<_, _>>();
+    let ids = ids.collect::<BTreeSet<_>>();
+    let mut bundles = BTreeMap::new();
+    let mut external_checkouts = BTreeMap::new();
+    let mut local = BTreeMap::new();
+    let mut selected_topology = String::new();
+    use std::fmt::Write as _;
+    for record in &topology.records {
+        let id = record.id.as_str();
+        if !ids.contains(id) {
+            continue;
+        }
+        if let Some(recipe) = external.recipes.get(id) {
+            external_checkouts.insert(id.to_owned(), recipe.checkout.clone());
+        } else if let Some(bundle) = entries.get(id) {
+            bundles.insert(id.to_owned(), (*bundle).clone());
+        } else if let Some(root) = local_root {
+            local.insert(record.path.clone(), root.join(&record.path));
+        } else {
+            return Err(format!("recipe {id} is absent from the locked catalog"));
+        }
+        let mut record = record.clone();
+        record.edges.retain(|edge| ids.contains(edge.as_str()));
+        let _ = writeln!(selected_topology, "{}", record.wire());
+    }
+    let request = StageRequest {
+        bundles,
+        external: external_checkouts,
+        local,
+        local_root: local_root.map(Path::to_path_buf),
+        topology: selected_topology,
+        shared: catalog
+            .map(|catalog| catalog.shared.clone())
+            .unwrap_or_default(),
+    };
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut child = gsa_model::privilege::build_command(binary)
+        .arg("--stage-recipe-catalog")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let sent = serde_json::to_writer(child.stdin.take().expect("piped stdin"), &request);
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    sent.map_err(|error| error.to_string())?;
+    let path = PathBuf::from(
+        String::from_utf8(output.stdout)
+            .map_err(|error| error.to_string())?
+            .trim(),
+    );
+    if !path.is_absolute() {
+        return Err("recipe staging returned an invalid path".into());
+    }
+    Ok(Staged(path))
+}
+
+pub(crate) fn require_unprivileged() -> Result<(), String> {
     if gsa_model::privilege::effective_uid() == 0 {
         Err("recipe catalog I/O requires an unprivileged build user".into())
     } else {
@@ -468,7 +516,7 @@ pub(crate) fn stage_from_stdin(out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-fn read_regular(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Metadata)> {
+pub(crate) fn read_regular(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Metadata)> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -501,8 +549,51 @@ fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), Strin
         }
     }
     fs::create_dir_all(root.join("config")).map_err(|error| error.to_string())?;
+    if !root.join("config/build-defaults.conf").exists() && request.local_root.is_none() {
+        fs::write(root.join("config/build-defaults.conf"), "")
+            .map_err(|error| error.to_string())?;
+    }
     fs::write(root.join("config/topology.conf"), request.topology)
         .map_err(|error| error.to_string())?;
+    if let Some(local_root) = request.local_root {
+        use std::os::unix::fs::symlink;
+        let defaults = local_root.join("config/build-defaults.conf");
+        if defaults.is_file() {
+            fs::copy(defaults, root.join("config/build-defaults.conf"))
+                .map_err(|error| error.to_string())?;
+        }
+        let library = local_root.join("lib");
+        if library.is_dir() {
+            symlink(library, root.join("lib")).map_err(|error| error.to_string())?;
+        }
+        for (relative, source) in request.local {
+            let relative = Path::new(&relative);
+            if !source.is_absolute()
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                || source != local_root.join(relative)
+            {
+                return Err("invalid local recipe staging path".into());
+            }
+            let target = root.join(relative);
+            fs::create_dir_all(target.parent().ok_or("invalid recipe path")?)
+                .map_err(|error| error.to_string())?;
+            symlink(source, target).map_err(|error| error.to_string())?;
+        }
+    }
+    for (id, recipe) in request.external {
+        if !valid_id(&id) || id != recipe.base {
+            return Err(format!("invalid external recipe ID {id:?}"));
+        }
+        let bytes = recipe.archive(base)?;
+        unpack_tar(
+            &root.join(".gsa-external").join(&id),
+            &bytes,
+            &["PKGBUILD", ".SRCINFO"],
+        )
+        .map_err(|error| format!("{id}: {error}"))?;
+    }
     for (id, bundle) in request.bundles {
         if !valid_id(&id) || !valid_bundle(&bundle) {
             return Err(format!("invalid recipe bundle record for {id:?}"));
@@ -552,9 +643,6 @@ fn bundle_bytes(base: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {
 }
 
 fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::Component;
-
     let mut gzip = Command::new("gzip")
         .arg("-dc")
         .stdin(Stdio::piped())
@@ -574,8 +662,14 @@ fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let (_, decoded) = decoded
         .filter(|_| status.success())
         .ok_or("invalid gzip or expanded size limit exceeded")?;
+    unpack_tar(root, &decoded, &["PKGBUILD", ".SRCINFO", "gsa.toml"])
+}
+
+fn unpack_tar(root: &Path, decoded: &[u8], required: &[&str]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
     fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let mut archive = tar::Archive::new(decoded.as_slice());
+    let mut archive = tar::Archive::new(decoded);
     for entry in archive.entries().map_err(|error| error.to_string())? {
         let mut entry = entry.map_err(|error| error.to_string())?;
         let name = entry.path().map_err(|error| error.to_string())?;
@@ -604,7 +698,7 @@ fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
     }
-    for file in ["PKGBUILD", ".SRCINFO", "gsa.toml"] {
+    for file in required {
         if !root.join(file).is_file() {
             return Err(format!("recipe archive is missing {file}"));
         }
@@ -631,7 +725,7 @@ impl Catalog {
         let mut stock = BTreeMap::new();
         let mut revisions = BTreeMap::new();
         let mut snapshots = BTreeMap::new();
-        for owner in owners {
+        for owner in owners.into_iter().filter(|owner| owner.origin.is_none()) {
             let Some(entry) = entries.get(owner.recipe.as_str()) else {
                 let _ = writeln!(
                     err,

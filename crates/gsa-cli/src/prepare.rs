@@ -137,6 +137,7 @@ pub struct PassConfig {
     pub srcdest: Option<PathBuf>,
     pub catalog: std::collections::BTreeMap<String, crate::catalog::RecipePolicy>,
     pub pacman_conf: Option<PathBuf>,
+    pub external: std::collections::BTreeSet<String>,
 }
 
 /// Resolve the pass configuration from an invocation; `Err` is a usage-class
@@ -166,6 +167,7 @@ pub fn pass_config(inv: &Invocation) -> Result<PassConfig, String> {
         notes: resolution.warning.into_iter().collect(),
         srcdest: gsa_model::config::resolve_srcdest(),
         catalog: Default::default(),
+        external: Default::default(),
         pacman_conf: inv.config.as_deref().map(PathBuf::from),
     })
 }
@@ -583,14 +585,19 @@ pub fn missing_prerequisite_ids(
 /// prerequisite precedes its consumer instead of trailing the plan. Anchors
 /// are renumbered consecutively — they render the plan's row indices, and a
 /// range was already resolved against the listing before this point.
-fn merge_prerequisites(selection: &mut Selection, additions: &[String], graph: &Graph<'_>) {
+pub(crate) fn merge_prerequisites(
+    selection: &mut Selection,
+    additions: &[String],
+    graph: &Graph<'_>,
+) {
     if additions.is_empty() {
         return;
     }
-    selection.prerequisites_added = additions
-        .iter()
-        .map(|id| RecipeId::new(id).expect("additions come from the topology"))
-        .collect();
+    selection.prerequisites_added.extend(
+        additions
+            .iter()
+            .map(|id| RecipeId::new(id).expect("additions come from the topology")),
+    );
     for id in additions {
         selection.listed.push((
             0,
@@ -824,7 +831,8 @@ fn prepare_one(
 ) -> PackagePrep {
     let name = id.as_str();
     let mut log: Vec<String> = Vec::new();
-    let mut skip_allowed = true;
+    let external = cfg.external.contains(name);
+    let mut skip_allowed = !external;
 
     // ── 1. compiler toolchain drift gate (docs/build-guide.md "Skip and
     //       resume"; the identity folds in the engine's config bytes, rule 6) ─
@@ -874,7 +882,7 @@ fn prepare_one(
     }
     let identity_state = toolchain::check_identity(state_dir, name, &identity);
     let drifted = identity_state.forces_clean_rebuild();
-    if drifted && cfg.skip_mode.is_some() {
+    if drifted && cfg.skip_mode.is_some() && !external {
         // The ordering hard rule: resolve the selected refs BEFORE the drift
         // clean destroys the archive and its baseline — act on the deferral
         // only; a skip verdict falls through to the clean + rebuild.
@@ -908,7 +916,7 @@ fn prepare_one(
 
     // ── 2. version-sync ───────────────────────────────────────────
     let catalog = cfg.catalog.get(name);
-    if !cfg.no_sync || catalog.is_some() {
+    if (!cfg.no_sync || catalog.is_some()) && !external {
         let report = sync_recipe(
             recipe_dir,
             root,
@@ -1486,6 +1494,7 @@ mod tests {
             notes: Vec::new(),
             srcdest: None,
             catalog: Default::default(),
+            external: Default::default(),
             pacman_conf: None,
         };
         let mut log = Vec::new();
