@@ -186,6 +186,39 @@ fn key_is_wellformed(key: &str) -> bool {
 /// class the committed file exists to prevent).
 pub fn parse_srcinfo(content: &str, origin: &str) -> Result<Srcinfo, RecipeError> {
     let mut info = Srcinfo::default();
+    visit_srcinfo(content, origin, |key, value, line, line_no| {
+        validate_srcinfo_identity(key, value, line, line_no, origin)?;
+        if key == "pkgname" {
+            info.push_multi(key, value.to_string());
+        } else if matches!(
+            key,
+            "arch"
+                | "license"
+                | "groups"
+                | "depends"
+                | "makedepends"
+                | "checkdepends"
+                | "optdepends"
+                | "provides"
+                | "conflicts"
+                | "replaces"
+                | "source"
+                | "validpgpkeys"
+        ) {
+            info.push_multi(key, value.to_string());
+        } else {
+            info.set_single(key, value.to_string());
+        }
+        Ok(())
+    })?;
+    Ok(info)
+}
+
+fn visit_srcinfo<'a>(
+    content: &'a str,
+    origin: &str,
+    mut visit: impl FnMut(&'a str, &'a str, &'a str, usize) -> Result<(), RecipeError>,
+) -> Result<(), RecipeError> {
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -208,42 +241,73 @@ pub fn parse_srcinfo(content: &str, origin: &str) -> Result<Srcinfo, RecipeError
                 format!("malformed .SRCINFO key '{key}' (expected [a-z0-9_-]+): {line}"),
             ));
         }
-        // An IDENTITY key with no value names nothing: `pkgname = ` used to
-        // enter the expected-output set as an empty string, so discovery
-        // matched no archive, `-Ua` read "no candidates" as "not eligible"
-        // and reported `noop empty-list` rc 0 while the archive sat on disk
-        // (blind review, 2026-11-11). `provides = ` on a split output stays
-        // legal (metadata that names nothing is a lint, not a refusal).
-        if matches!(key, "pkgname" | "pkgbase") && value.is_empty() {
-            return Err(RecipeError::at(
-                origin,
-                line_no,
-                format!("empty {key} value in .SRCINFO: {line}"),
-            ));
-        }
-        if key == "pkgname" {
-            info.push_multi(key, value.to_string());
-        } else if matches!(
-            key,
-            "arch"
-                | "license"
-                | "groups"
-                | "depends"
-                | "makedepends"
-                | "checkdepends"
-                | "optdepends"
-                | "provides"
-                | "conflicts"
-                | "replaces"
-                | "source"
-                | "validpgpkeys"
-        ) {
-            info.push_multi(key, value.to_string());
-        } else {
-            info.set_single(key, value.to_string());
-        }
+        visit(key, value, line, line_no)?;
     }
-    Ok(info)
+    Ok(())
+}
+
+fn validate_srcinfo_identity(
+    key: &str,
+    value: &str,
+    line: &str,
+    line_no: usize,
+    origin: &str,
+) -> Result<(), RecipeError> {
+    // An IDENTITY key with no value names nothing: `pkgname = ` used to
+    // enter the expected-output set as an empty string, so discovery
+    // matched no archive, `-Ua` read "no candidates" as "not eligible"
+    // and reported `noop empty-list` rc 0 while the archive sat on disk
+    // (blind review, 2026-11-11). `provides = ` on a split output stays
+    // legal (metadata that names nothing is a lint, not a refusal).
+    if matches!(key, "pkgname" | "pkgbase") && value.is_empty() {
+        return Err(RecipeError::at(
+            origin,
+            line_no,
+            format!("empty {key} value in .SRCINFO: {line}"),
+        ));
+    }
+    Ok(())
+}
+
+pub type SrcinfoFields<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+
+/// Fields grouped by package base and by output, in declaration order.
+#[derive(Default)]
+pub struct SrcinfoSections<'a> {
+    pub base: SrcinfoFields<'a>,
+    pub outputs: Vec<(&'a str, SrcinfoFields<'a>)>,
+}
+
+impl SrcinfoSections<'_> {
+    pub fn full_version(&self) -> Option<String> {
+        let first = |key| self.base.get(key)?.first().copied();
+        Some(format!(
+            "{}-{}",
+            format_epoch_pkgver(first("epoch"), first("pkgver")?),
+            first("pkgrel")?
+        ))
+    }
+}
+
+pub fn parse_srcinfo_sections<'a>(
+    content: &'a str,
+    origin: &str,
+) -> Result<SrcinfoSections<'a>, RecipeError> {
+    let mut sections = SrcinfoSections::default();
+    visit_srcinfo(content, origin, |key, value, line, line_no| {
+        validate_srcinfo_identity(key, value, line, line_no, origin)?;
+        if key == "pkgname" {
+            sections.outputs.push((value, BTreeMap::new()));
+        } else {
+            let fields = sections
+                .outputs
+                .last_mut()
+                .map_or(&mut sections.base, |(_, fields)| fields);
+            fields.entry(key).or_default().push(value);
+        }
+        Ok(())
+    })?;
+    Ok(sections)
 }
 
 /// Byte-oriented entry point: `.SRCINFO` is read lossily, so arbitrary bytes
@@ -329,28 +393,7 @@ impl SrcinfoRows {
 pub fn parse_srcinfo_rows(content: &str, origin: &str) -> Result<SrcinfoRows, RecipeError> {
     let mut rows = SrcinfoRows::default();
     let mut handle = String::new();
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(RecipeError::at(
-                origin,
-                line_no,
-                format!("malformed .SRCINFO line (expected 'key = value'): {line}"),
-            ));
-        };
-        let key = key.trim();
-        let value = value.trim();
-        if !key_is_wellformed(key) {
-            return Err(RecipeError::at(
-                origin,
-                line_no,
-                format!("malformed .SRCINFO key '{key}' (expected [a-z0-9_-]+): {line}"),
-            ));
-        }
+    visit_srcinfo(content, origin, |key, value, _, _| {
         match key {
             "pkgbase" => {
                 if rows.pkgbase.is_none() {
@@ -369,7 +412,8 @@ pub fn parse_srcinfo_rows(content: &str, origin: &str) -> Result<SrcinfoRows, Re
             }
             _ => {}
         }
-    }
+        Ok(())
+    })?;
     Ok(rows)
 }
 

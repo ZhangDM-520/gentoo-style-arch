@@ -876,12 +876,23 @@ pub fn absolute_for_child(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+pub const RECIPE_STORE_MARKER: &str = "recipe-store.toml";
+
+pub fn is_recipe_store(root: &Path) -> bool {
+    let config = root.join("config");
+    // Let the loader diagnose broken markers instead of walking past them.
+    !matches!(
+        std::fs::symlink_metadata(config.join(RECIPE_STORE_MARKER)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+    ) || config.join("topology.conf").is_file()
+}
+
 /// Find the recipe repository root by walking upward from `start` until
-/// `config/topology.conf` exists.
+/// a recipe-store marker or legacy topology file is found.
 pub fn find_root(start: &Path) -> Option<PathBuf> {
     let mut dir = start.to_path_buf();
     loop {
-        if dir.join("config").join("topology.conf").is_file() {
+        if is_recipe_store(&dir) {
             return Some(dir);
         }
         if !dir.pop() {
@@ -893,6 +904,19 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_search_skips_regular_config_file() {
+        let root = std::env::temp_dir().join(format!("gsa-find-root-{}", std::process::id()));
+        let nested = root.join("nested");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("config/recipe-store.toml"), "version = 1\n").unwrap();
+        std::fs::write(nested.join("config"), "").unwrap();
+        let found = find_root(&nested);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(root));
+    }
 
     fn home() -> PathBuf {
         PathBuf::from("/home/u")

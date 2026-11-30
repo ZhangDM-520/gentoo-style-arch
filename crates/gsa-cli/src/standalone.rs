@@ -287,7 +287,7 @@ fn workspace_answers(
 }
 
 /// The staged workspace skeleton (the fixture-proven `make_workspace` shape,
-/// one record per staged target: `name|packages/misc/name|misc|`). When a
+/// one manifest per staged target in `packages/misc/name/`). When a
 /// source workspace root is discoverable, its `lib/` (the shared-gate
 /// library: `pgo.sh`, `cups-config`) is staged alongside — every documented
 /// PGO family sources the shared gate by a repo-relative path
@@ -305,10 +305,6 @@ fn stage(
         .map_err(|e| format!("cannot create the staging area {}: {e}", root.display()))?;
 
     let mut ids: Vec<String> = Vec::new();
-    let mut records = String::from(
-        "# One record per package: id|path|groups|edges[|tags]\n\
-         # (a lone id|path|groups| is a deliberate no-edge record)\n",
-    );
     for (token, kind) in entries {
         let mut name = derived_name(token, *kind);
         let mut n = 2;
@@ -336,29 +332,37 @@ fn stage(
                 })?;
             }
         }
+        // Never inherit a source recipe's workspace identity or policy.
+        std::fs::write(
+            recipe.join("gsa.toml"),
+            format!("id = \"{name}\"\ngroups = [\"misc\"]\n"),
+        )
+        .map_err(|e| format!("cannot write the manifest for {name}: {e}"))?;
         // The recipe tree is a build-domain path (makepkg's $startdir): an
         // engine-side write into one is handed to the build user (W1's
         // `own_to_build_user`), so build-side commands may write there.
         gsa_model::privilege::own_to_build_user(&recipe)?;
-        records.push_str(&format!("{name}|packages/misc/{name}|misc|\n"));
         ids.push(name);
     }
 
-    std::fs::write(config.join("topology.conf"), records)
-        .and_then(|_| {
-            std::fs::write(
-                config.join("build-defaults.conf"),
-                "lanes=auto\njobs=2\nintensity=low\nmemory_per_job_gib=1\n\
+    std::fs::write(
+        config.join(gsa_model::config::RECIPE_STORE_MARKER),
+        "version = 1\nstandalone = true\n",
+    )
+    .and_then(|_| {
+        std::fs::write(
+            config.join("build-defaults.conf"),
+            "lanes=auto\njobs=2\nintensity=low\nmemory_per_job_gib=1\n\
                  core_memory_per_job_gib=1\nreserved_memory_gib=1\n",
-            )
-        })
-        .and_then(|_| {
-            std::fs::write(
-                config.join("abi-exclusions.conf"),
-                "# ABI-guard exception registry: id|reason|review-by (empty registry)\n",
-            )
-        })
-        .map_err(|e| format!("cannot write the staged workspace config: {e}"))?;
+        )
+    })
+    .and_then(|_| {
+        std::fs::write(
+            config.join("abi-exclusions.conf"),
+            "# ABI-guard exception registry: id|reason|review-by (empty registry)\n",
+        )
+    })
+    .map_err(|e| format!("cannot write the staged workspace config: {e}"))?;
     if let Some(src) = shared_root.map(|r| r.join("lib")).filter(|p| p.is_dir()) {
         let dst = root.join("lib");
         copy_entry(&src, &dst).map_err(|e| {
@@ -382,7 +386,7 @@ fn copy_recipe_tree(src: &Path, dst: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| format!("{src:?}: {e}"))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if matches!(name_str.as_ref(), "src" | "pkg" | "build") {
+        if matches!(name_str.as_ref(), "src" | "pkg" | "build" | "gsa.toml") {
             continue;
         }
         if name_str.ends_with(".pkg.tar.zst") {
@@ -596,8 +600,11 @@ mod tests {
             "archives are not staged"
         );
 
-        let topology = std::fs::read_to_string(root.join("config").join("topology.conf")).unwrap();
-        assert!(topology.contains("neat-pkg|packages/misc/neat-pkg|misc|"));
+        let project = gsa_topo::load_project(&root).unwrap();
+        let record = project.topology.get("neat-pkg").unwrap();
+        assert_eq!(record.path, "packages/misc/neat-pkg");
+        assert_eq!(record.groups, vec![gsa_model::Group::Misc]);
+        assert!(record.edges.is_empty());
         let defaults =
             std::fs::read_to_string(root.join("config").join("build-defaults.conf")).unwrap();
         gsa_topo::parse_build_defaults(&defaults, "staged").expect("the staged defaults parse");

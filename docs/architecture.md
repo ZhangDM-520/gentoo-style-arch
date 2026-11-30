@@ -26,8 +26,13 @@ that repository's `AGENTS.md`, `docs/package-policy.md` and
 treats a recipe directory as data: it parses `.SRCINFO`/`PKGBUILD`, reads
 local assets, and never writes to the recipe tree.
 
-**Topology** is one declarative file, `config/topology.conf`: one record per
-recipe, `id|path|groups|edges[|tags]`.
+**Topology** can come from recipe-local `gsa.toml` manifests and
+committed `.SRCINFO`. `gsa-topo` discovers manifests in a marked store,
+resolves package requirements, and hands the same records to `gsa-graph`.
+See the workspace discovery contract for provider precedence and overrides.
+
+A legacy store supplies records in `config/topology.conf` as
+`id|path|groups|edges[|tags]`.
 
 - `id|path` binds the recipe ID to its recipe path — the only place that
   binding exists.

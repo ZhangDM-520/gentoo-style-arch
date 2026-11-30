@@ -58,7 +58,7 @@ gsa_recipe_root() {
     local value=${GSA_RECIPE_CHECKOUT:-}
     if [[ -n ${value//[[:space:]]/} ]]; then
         printf '%s\n' "$value"
-    elif [[ -f $gsa_repo_root/config/topology.conf ]]; then
+    elif [[ -f $gsa_repo_root/config/recipe-store.toml || -f $gsa_repo_root/config/topology.conf ]]; then
         printf '%s\n' "$gsa_repo_root"
     fi
     return 0

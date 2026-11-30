@@ -239,8 +239,10 @@ if [ -z "$only" ] || [ "$only" = d ]; then
         grep -rq 'solo-recipe' "$state/index" 2>/dev/null ||
             fail "d: the binpkg index must record the staged id: $(ls -R "$state" 2>&1)"
         # Persistent staging is the recipe work area: it stays after the run.
-        [ -f "$state/standalone/config/topology.conf" ] ||
+        [ -f "$state/standalone/config/recipe-store.toml" ] ||
             fail "d: the staged workspace must persist under <state>/standalone"
+        [ -f "$state/standalone/packages/misc/solo-recipe/gsa.toml" ] ||
+            fail "d: the staged recipe manifest must persist"
         [ -f "$state/standalone/packages/misc/solo-recipe/PKGBUILD" ] ||
             fail "d: the staged recipe must persist"
         [ ! -e "$state/standalone/packages/misc/solo-recipe/src" ] ||

@@ -141,11 +141,7 @@ pub(crate) fn resolve_root_readonly() -> Option<PathBuf> {
         return Some(root);
     }
     let store = gsa_state::recipes::store_dir().ok()?;
-    store
-        .join("config")
-        .join("topology.conf")
-        .is_file()
-        .then_some(store)
+    gsa_model::config::is_recipe_store(&store).then_some(store)
 }
 
 /// Why workspace discovery failed.
@@ -170,7 +166,7 @@ impl RootFailure {
         match self {
             RootFailure::Usage(message) | RootFailure::NotFound(message) => message,
             RootFailure::NeedsRoot => format!(
-                "cannot find a recipe workspace: {} (missing config/topology.conf)",
+                "cannot find a recipe workspace: {} (missing config/recipe-store.toml or config/topology.conf)",
                 gsa_model::config::WORKSPACE_HINT
             ),
         }
@@ -212,7 +208,7 @@ pub(crate) fn resolve_root(fetch: bool, state_flag: Option<&str>) -> Result<Path
     if let Some(note) = note {
         eprintln!("gsa: note: {note}");
     }
-    if store.join("config").join("topology.conf").is_file() {
+    if gsa_model::config::is_recipe_store(&store) {
         return Ok(store);
     }
     if fetch {
@@ -225,23 +221,15 @@ pub(crate) fn resolve_root(fetch: bool, state_flag: Option<&str>) -> Result<Path
         return Ok(store);
     }
     Err(RootFailure::NotFound(format!(
-        "cannot find a recipe workspace: {} (missing config/topology.conf)",
+        "cannot find a recipe workspace: {} (missing config/recipe-store.toml or config/topology.conf)",
         gsa_model::config::WORKSPACE_HINT
     )))
 }
 
 /// The pre-W3 discovery: walk up from the current directory until
-/// `config/topology.conf` is found (the strict loader's home).
+/// a recipe-store marker or legacy topology file is found.
 fn cwd_workspace() -> Option<PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("config").join("topology.conf").is_file() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
+    gsa_model::config::find_root(&std::env::current_dir().ok()?)
 }
 
 /// The workspace a run operates on: the staged standalone workspace when
@@ -271,7 +259,7 @@ pub(crate) fn resolve_workspace(inv: &Invocation, err: &mut dyn Write) -> Result
         )
         .unwrap_or_else(|| {
             Exit::Usage(format!(
-                "cannot find a recipe workspace: {} (missing config/topology.conf)",
+                "cannot find a recipe workspace: {} (missing config/recipe-store.toml or config/topology.conf)",
                 gsa_model::config::WORKSPACE_HINT
             ))
         })),

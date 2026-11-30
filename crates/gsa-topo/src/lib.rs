@@ -13,6 +13,8 @@
 //! memory and fuzz-safe: arbitrary bytes produce a structured error, never a
 //! panic.
 
+mod distributed;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -661,38 +663,59 @@ fn read_file(path: &Path) -> Result<String, TopologyError> {
     })
 }
 
+/// Migration diagnostics for a distributed store. An inspection with blockers
+/// is provisional and must not be used by the scheduler.
+pub struct TopologyInspection {
+    pub topology: Topology,
+    pub blockers: Vec<TopologyError>,
+    pub decisions: Vec<String>,
+}
+
+pub fn inspect_distributed(root: &Path) -> Result<TopologyInspection, TopologyError> {
+    let marker = root
+        .join("config")
+        .join(gsa_model::config::RECIPE_STORE_MARKER);
+    distributed::inspect(root, &marker, &read_file(&marker)?)
+}
+
 /// Load the whole `config/` directory with strict-loader semantics: one
 /// malformed record anywhere breaks every command. `abi-exclusions.conf` and
 /// `config/sets/` may be absent (empty registry / no sets); the two required
 /// files must parse.
 pub fn load_project(root: &Path) -> Result<ProjectConfig, TopologyError> {
     let config_dir = root.join("config");
-    let topology_path = config_dir.join("topology.conf");
-    let topology_text = match gsa_model::read::load(&topology_path) {
-        gsa_model::read::Loaded::Present(text) => text,
-        gsa_model::read::Loaded::Absent => {
-            return Err(TopologyError::whole(
-                topology_path.to_string_lossy().as_ref(),
-                format!(
-                    "topology file not found ({})",
-                    gsa_model::config::WORKSPACE_HINT
-                ),
-            ));
-        }
-        gsa_model::read::Loaded::Broken(reason) => {
-            return Err(TopologyError::whole(
-                topology_path.to_string_lossy().as_ref(),
-                reason,
-            ));
+    let marker = config_dir.join(gsa_model::config::RECIPE_STORE_MARKER);
+    let marker_text = gsa_model::read::optional(&marker)
+        .map_err(|reason| TopologyError::whole(&marker.to_string_lossy(), reason))?;
+    let (distributed, topology_text) = match marker_text {
+        Some(text) => (true, text),
+        None => {
+            let path = config_dir.join("topology.conf");
+            let text = gsa_model::read::optional(&path)
+                .map_err(|reason| TopologyError::whole(&path.to_string_lossy(), reason))?
+                .ok_or_else(|| {
+                    TopologyError::whole(
+                        &path.to_string_lossy(),
+                        format!("topology file not found ({})", gsa_model::config::WORKSPACE_HINT),
+                    )
+                })?;
+            (false, text)
         }
     };
+
+    // Check store compatibility before parsing topology records.
     let defaults_path = config_dir.join("build-defaults.conf");
-    // The store-compatibility gate speaks FIRST: defaults are parsed before a
-    // single topology record, so a store written for a newer engine is named as
-    // such instead of being reported through whatever record shape it changed.
     let defaults = parse_build_defaults(&read_file(&defaults_path)?, "config/build-defaults.conf")?;
 
-    let topology = parse_topology(&topology_text, "config/topology.conf", &FsProbe { root })?;
+    let topology = if distributed {
+        let inspection = distributed::inspect(root, &marker, &topology_text)?;
+        if let Some(error) = inspection.blockers.into_iter().next() {
+            return Err(error);
+        }
+        inspection.topology
+    } else {
+        parse_topology(&topology_text, "config/topology.conf", &FsProbe { root })?
+    };
 
     let exclusions_path = config_dir.join("abi-exclusions.conf");
     let abi_exclusions = match gsa_model::read::optional(&exclusions_path) {
@@ -1044,6 +1067,14 @@ delta|packages/app/delta|app|beta|app-cluster=qt5,version-sync=nvchecker
             .unwrap_err()
             .to_string()
             .contains("collides with a group name"));
+    }
+
+    #[test]
+    fn missing_workspace_reports_topology_discovery_before_defaults() {
+        let dir = std::env::temp_dir().join(format!("gsa-topo-absent-{}", std::process::id()));
+        let err = load_project(&dir).unwrap_err();
+        assert!(err.file.ends_with("config/topology.conf"));
+        assert!(err.message.contains(gsa_model::config::WORKSPACE_HINT));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use gsa_recipe::RecipeDb;
 use gsa_topo::load_project;
 
 fn is_recipe_tree(path: &Path) -> bool {
-    path.join("config").join("topology.conf").is_file()
+    gsa_model::config::is_recipe_store(path)
 }
 
 /// The checkout to exercise: `GSA_RECIPE_CHECKOUT` first (taken as given — a
@@ -29,7 +29,7 @@ fn recipe_root() -> Option<PathBuf> {
 }
 
 /// The pure decision: the environment answer wins; the in-repo fallback only
-/// counts when `config/topology.conf` is really there, so an engine-only
+/// counts when a workspace marker or legacy topology is present, so an engine-only
 /// checkout yields `None` (the skip) instead of a guaranteed failure.
 fn pick(env: Option<PathBuf>, in_repo: &Path) -> Option<PathBuf> {
     env.or_else(|| is_recipe_tree(in_repo).then(|| in_repo.to_path_buf()))

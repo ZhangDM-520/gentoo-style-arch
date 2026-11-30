@@ -547,7 +547,7 @@ points this section was silent on, resolved as the code behaves:
 
 1. **Workspace discovery (G11):** `gsa` locates the workspace from the
    current directory upward, stopping at the directory holding
-   `config/topology.conf`; nothing else selects a workspace (`gsa-cli::find_root`,
+   `config/recipe-store.toml` or the legacy `config/topology.conf` (`gsa-cli::find_root`,
    `gsa-build::find_root`). A run outside a workspace is a usage error (rc 2)
    that names the search. The frozen fish oracle under `tests/assets/` is the
    one exception: it resolves its workspace from its own location (historical
@@ -579,6 +579,33 @@ points this section was silent on, resolved as the code behaves:
    §H.2's (non-default values only), and the advisory run log is
    `$STATE/prefetch.log` with the `prefetch-warnings` extension scalar (§H.2
    permits extension scalars without a format bump).
+
+*Amendment (2026-11-30, recipe-local topology).* A workspace marker at `config/recipe-store.toml`
+with `version = 1` selects recipe-local topology. The engine discovers
+`gsa.toml` in immediate recipe directories under `packages/core`,
+`packages/git` and `packages/stable`. Each manifest requires `id` and
+`groups` and may supply `tags`, `provides`, `depends`, `external` and a
+`[provider_overrides]` table. Set `checks = true` for a recipe whose
+build enables makepkg checks. Paths come from discovery. IDs, groups and tags
+follow the existing topology policy. A malformed or unreadable marker or
+manifest is a workspace error. With no marker, the engine uses the legacy
+central topology.
+
+The resolver reads committed `.SRCINFO` and applies generic and x86_64
+dependency and capability fields by output. It considers runtime and build
+requirements, plus manifest additions. Check dependencies create edges when
+the manifest opts in. The default follows the engine's `BUILDENV=… !check`
+policy. Optional dependencies do not create edges. For each requirement it uses a satisfying override, a
+satisfying exact output name, or a unique satisfying virtual provider, in
+that order. Version constraints use pacman `vercmp`. Requirements without
+local candidates stay with makepkg and pacman. Listing a capability in
+`external` delegates that requirement even when the store has candidates.
+An unresolved override, ambiguous provider, unsatisfied local version or
+cycle refuses the load. Same-recipe requirements create no edge. Resolved
+edges feed the existing graph, selection order and ABI batch calculation.
+The resolver does not source recipes, inspect installed packages or read
+cached archives.
+
 
 *Amendment (2026-10-17, `--quiet`/`--verbose` disposition).* The table
 previously listed `--quiet`/`--verbose` among live "pacman-familiar globals"
@@ -838,9 +865,10 @@ Pinned by `tests/store-retarget.sh`.
 
 **Standalone staging** (docs/plans/plan-gsa-isolation.md W4, target shapes in §C.1): a
 run of standalone targets stages each as `packages/misc/<id>/` in its own
-one-node workspace under `<state-dir>/standalone/` (`config/topology.conf`
-record `<id>|packages/misc/<id>|misc|`, the build-defaults skeleton, no
-edges), rewritten wholesale on every run (delete first). A `--dry-run` and a
+workspace under `<state-dir>/standalone/` (a marker with
+`standalone = true`, one `gsa.toml` per target, the build-defaults skeleton,
+and no edges). Standalone staging accepts recipes before metadata exists.
+The engine recreates the staged workspace on every run. A `--dry-run` and a
 run the privilege gate will refuse stage **ephemerally** under the temp dir
 and clean up after dispatch — a dry run writes nothing (§B.10) and a refused
 run leaves no state. The staged ids replace the run's targets and the entry
