@@ -1351,3 +1351,13 @@ architecture, toolchain family, workers, peak bytes, CPU microseconds and
 elapsed microseconds. The export contains the user's samples. See
 [portability](portability.md#adaptive-worker-assignment) for how the
 scheduler applies them.
+
+### Inspecting GSA-managed installations
+
+Use `gsa -Qd` to list tracked installed outputs, or `gsa -Qd <pkgname>` to
+compare stored and live dependency chains. After external pacman changes,
+use `sudo gsa -Md --refresh-ownership` to reconcile the snapshot. Pass the
+same `--config` and `--state-dir` used for a custom install target. Tracking
+starts with a successful GSA install that uses IgnorePkg registration.
+When a checked install already considers an output current, a deliberate
+`-Uf` reinstall from the intended archive can establish ownership.

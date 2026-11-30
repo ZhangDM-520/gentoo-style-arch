@@ -46,7 +46,7 @@ impl Family {
     /// Lowercase action letters of the family (none = the default action).
     fn actions(self) -> &'static str {
         match self {
-            Family::Q => "islopbautrg",
+            Family::Q => "dislopbautrg",
             Family::S => "silgwyu",
             Family::B => "l",
             Family::U => "",
@@ -208,6 +208,12 @@ pub const FLAGS: &[FlagSpec] = &[
         families: ALL,
     },
     FlagSpec {
+        name: "refresh-ownership",
+        description: "reconcile tracked installations with pacman (-Md)",
+        takes_value: false,
+        families: &[Family::M],
+    },
+    FlagSpec {
         name: "fix",
         description: "apply the named side-car repairs (-Md)",
         takes_value: false,
@@ -352,6 +358,12 @@ pub struct ActionSpec {
 }
 
 pub const ACTIONS: &[ActionSpec] = &[
+    ActionSpec {
+        family: Family::Q,
+        letter: 'd',
+        terminal: true,
+        description: "GSA-owned packages and their dependency chains",
+    },
     ActionSpec {
         family: Family::Q,
         letter: 'i',
@@ -1048,8 +1060,8 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                     inv.no_register_ignorepkg = true;
                     inv.deferred_flags.push(format!("--{name}"));
                 }
-                "noconfirm" | "quiet" | "verbose" | "fix" | "prune" | "backfill" | "add"
-                | "remove" | "register-ignorepkg" => {
+                "noconfirm" | "quiet" | "verbose" | "fix" | "refresh-ownership" | "prune"
+                | "backfill" | "add" | "remove" | "register-ignorepkg" => {
                     if value.is_some() {
                         return Err(format!("flag '--{name}' takes no value"));
                     }

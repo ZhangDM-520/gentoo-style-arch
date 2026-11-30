@@ -87,6 +87,7 @@ want() { [ -z "${GSA_INSTALL_V2_ONLY:-}" ] || [ "${GSA_INSTALL_V2_ONLY}" = "$1" 
 
 # ─── Stub-knob vocabulary (§D.2: declared here in the change that adds them) ─
 rr2_stub_knob GSA_FAKE_PACMAN_SLEEP "gsa-install-v2 pacman stub: stall inside one transaction (interrupt and overlap probes)"
+rr2_stub_knob GSA_FAKE_OWNERSHIP_DB "gsa-install-v2 pacman stub: write landed archive metadata to the fixture database"
 rr2_stub_knob GSA_FAKE_PACMAN_FAIL_AT "gsa-install-v2 pacman stub: fail the Nth pacman -U transaction of the log (failed-wave rollback probes)"
 rr2_stub_knob GSA_FAKE_ELF_PACKAGE "gsa-install-v2 makepkg stub: package id whose archive ships the DT_NEEDED probe ELF"
 rr2_stub_knob GSA_FAKE_ELF_SRC "gsa-install-v2 makepkg stub: path of the probe ELF copied into the archive"
@@ -278,6 +279,33 @@ sleep "${GSA_FAKE_PACMAN_SLEEP:-0}"
 printf 'TXN-END %s\n' "$(date +%s%N)" >>"${GSA_FAKE_PACMAN_LOG:?}"
 if [ "$nth" != 0 ] && [ "$nth" = "${GSA_FAKE_PACMAN_FAIL_AT:-}" ]; then
     exit 1
+fi
+if [ "$nth" != 0 ] && [ -n "${GSA_FAKE_OWNERSHIP_DB:-}" ]; then
+    for archive in "$@"; do
+        case $archive in
+        *.pkg.tar.zst) ;;
+        *) continue ;;
+        esac
+        info=$(tar --zstd -xOf "$archive" .PKGINFO) || exit 1
+        name=$(sed -n 's/^pkgname = //p' <<<"$info")
+        version=$(sed -n 's/^pkgver = //p' <<<"$info")
+        epoch=$(sed -n 's/^epoch = //p' <<<"$info")
+        case $version in
+        *:*) ;;
+        *) version="${epoch:-0}:$version" ;;
+        esac
+        entry="$GSA_FAKE_OWNERSHIP_DB/local/$name-$version"
+        rm -rf "$entry"
+        mkdir -p "$entry" || exit 1
+        printf '%%NAME%%\n%s\n\n%%VERSION%%\n%s\n' "$name" "$version" >"$entry/desc"
+        depends=$(sed -n 's/^depend = //p' <<<"$info")
+        if [ -n "$depends" ]; then
+            printf '\n%%DEPENDS%%\n%s\n' "$depends" >>"$entry/desc"
+        fi
+        if [ -n "${SUDO_UID:-}" ]; then
+            chown -R "${SUDO_UID}:${SUDO_GID}" "$entry"
+        fi
+    done
 fi
 exit 0
 EOF
@@ -706,6 +734,7 @@ if want b; then
         make_workspace "$ws" 2 auto low
         install_ws "$ws" "$db"
         mkdir -p "$db"
+        export GSA_FAKE_OWNERSHIP_DB="$db"
         add_package "$ws" lib "$gsa_meta_any" git
         add_package "$ws" app "$gsa_meta_any" git
         add_package "$ws" tool "$gsa_meta_any" git
@@ -720,6 +749,10 @@ if want b; then
         : >"$GSA_FAKE_SPAWN_LOG"
         : >"$GSA_FAKE_PACMAN_LOG"
 
+        export GSA_CONF_DIR="$fixture/b/.rr2-conf"
+        export GSA_BUILD_DIR="$fixture/b/.rr2-build"
+        mkdir -p "$GSA_CONF_DIR"
+        printf "PACKAGER='site override'\n" >"$GSA_CONF_DIR/gcc-makepkg.conf"
         run_engine "$ws" -S --state-dir "$fixture/b/state" --config "$ws/pacman.conf" lib app tool solo
         {
             echo "$FIXTURE_OUTPUT"
@@ -728,6 +761,43 @@ if want b; then
         rr2_body <<<"$FIXTURE_OUTPUT" >/dev/null \
             || fail "the -S run emitted no complete run record:" "$fixture/b/output.txt"
         [ "$FIXTURE_RC" = 0 ] || fail "-S install run rc=$FIXTURE_RC, want 0 (§G.1):" "$fixture/b/output.txt"
+        build_capture=$FIXTURE_OUTPUT
+        run_engine "$ws" -Qd --state-dir "$fixture/b/state" --config "$ws/pacman.conf"
+        for name in lib app tool solo; do
+            grep -F "ownership owner $name 0:1.0.0-1 current recipe=$name " <<<"$FIXTURE_OUTPUT" >/dev/null \
+                || fail "b: missing ownership record for $name: $FIXTURE_OUTPUT"
+        done
+        # Use the lane's generated config with real makepkg for a tiny
+        # split recipe. No dependencies or packages are installed.
+        composite="$fixture/b/.rr2-build/lane-makepkg-gcc.conf"
+        smoke="$fixture/b/packager-smoke"
+        mkdir -p "$smoke"
+        (
+            cd "$smoke"
+            cat >PKGBUILD <<'EOF'
+pkgbase=gsa-packager-smoke
+pkgname=(gsa-packager-smoke gsa-packager-smoke-docs)
+pkgver=1
+pkgrel=1
+arch=(any)
+package_gsa-packager-smoke() {
+    install -Dm644 /dev/null "$pkgdir/usr/share/gsa-packager-smoke/data"
+}
+package_gsa-packager-smoke-docs() {
+    install -Dm644 /dev/null "$pkgdir/usr/share/doc/gsa-packager-smoke/data"
+}
+EOF
+            env -u PACKAGER PATH=/usr/bin HOME="$smoke" XDG_CONFIG_HOME="$smoke" \
+                PKGDEST="$smoke" BUILDDIR="$smoke" \
+                /usr/bin/makepkg --config "$composite" --nodeps --nosign >"$smoke/build.log" 2>&1
+        ) || fail "b: real makepkg packager fixture failed:" "$smoke/build.log"
+        for name in gsa-packager-smoke gsa-packager-smoke-docs; do
+            tar --zstd -xOf "$smoke/$name-1-1-any.pkg.tar.zst" .PKGINFO \
+                | grep -Fx 'packager = gsa' >/dev/null \
+                || fail "b: archive $name lacks packager = gsa"
+        done
+        FIXTURE_OUTPUT=$build_capture
+
         [ "$FIXTURE_RC" = "$(rr2_scalar rc <<<"$FIXTURE_OUTPUT")" ] \
             || fail "the record's rc scalar disagrees with the process exit code:" "$fixture/b/output.txt"
         [ "$(rr2_scalar outcome <<<"$FIXTURE_OUTPUT")" = "success" ] \
@@ -887,6 +957,7 @@ if want d; then
         make_workspace "$ws" 1 auto low
         install_ws "$ws" "$db"
         mkdir -p "$db"
+        export GSA_FAKE_OWNERSHIP_DB="$db"
         ver="1.2.3-4"
         canon="7:$ver"
         add_package "$ws" pkg "$gsa_meta_any" git
@@ -924,6 +995,14 @@ if want d; then
         [ "$(txn_count "$GSA_FAKE_PACMAN_LOG")" = 0 ] \
             || fail "a skipped package must not transact:" "$GSA_FAKE_PACMAN_LOG"
 
+        [ ! -e "$fixture/d/state/ownership.json" ] || fail "d: a checked skip must not claim ownership"
+
+        run_engine "$ws" -Uf --no-register-ignorepkg --state-dir "$fixture/d/state" --config "$ws/pacman.conf" "$archive"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: registration opt-out failed: $FIXTURE_OUTPUT"
+        run_engine "$ws" -Qd --state-dir "$fixture/d/state" --config "$ws/pacman.conf"
+        grep -Fx "ownership empty no tracked installations" <<<"$FIXTURE_OUTPUT" >/dev/null \
+            || fail "d: registration opt-out claimed ownership: $FIXTURE_OUTPUT"
+
         : >"$GSA_FAKE_PACMAN_LOG"
         run_engine "$ws" -Uf --state-dir "$fixture/d/state" --config "$ws/pacman.conf" "$archive"
         {
@@ -936,6 +1015,94 @@ if want d; then
             || fail "force must run exactly one pacman -U, got $(txn_count "$GSA_FAKE_PACMAN_LOG"):" "$GSA_FAKE_PACMAN_LOG"
         txn_argv "$GSA_FAKE_PACMAN_LOG" | grep -F -- "$archive" >/dev/null \
             || fail "the forced transaction must name the archive:" "$GSA_FAKE_PACMAN_LOG"
+        # Two outputs from one recipe share the transaction but get separate
+        # ownership rows. The dependency path crosses an unowned package.
+        stock=$(db_install "$db" stock 0:1-1)
+        printf '\n%%DEPENDS%%\nvirtual@abi>=2\nmissing>=5\n' >>"$stock/desc"
+        provider=$(db_install "$db" provider 0:1-1 'virtual@abi=2')
+        printf '\n%%DEPENDS%%\nstock\n' >>"$provider/desc"
+        alternative=$(db_install "$db" alternative 0:1-1 'virtual@abi=3')
+        db_install "$db" too-old 0:1-1 'virtual@abi=1' >/dev/null
+        stage_pkginfo "$stage" pkg pkg "$ver" 7 'depend = stock'
+        make_archive "$archive" "$stage"
+        stage_pkginfo "$stage" pkg pkg-docs "$ver" 7 'depend = pkg'
+        docs="$ws/packages/pkg/pkg-docs-$ver-any.pkg.tar.zst"
+        make_archive "$docs" "$stage"
+        printf 'pkgbase = pkg\npkgname = pkg\npkgname = pkg-docs\n' >"$ws/packages/pkg/.SRCINFO"
+        run_engine "$ws" -Uf --state-dir "$fixture/d/state" --config "$ws/pacman.conf" "$archive" "$docs"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: split transaction failed: $FIXTURE_OUTPUT"
+        state="$fixture/d/state"
+        snapshot=$(sha256sum "$state/ownership.json")
+        db_before=$(find "$db/local" -name desc -exec sha256sum {} + | sort)
+        run_engine "$ws" -Qd --state-dir "$state" --config "$ws/pacman.conf" pkg-docs provider
+        for expected in \
+            "ownership owner pkg-docs $canon current" \
+            'ownership live depends pkg-docs pkg pkg' \
+            'ownership live depends pkg stock stock' \
+            'ownership live depends stock virtual@abi>=2 provider' \
+            'ownership live depends stock virtual@abi>=2 alternative' \
+            'ownership live depends stock missing>=5 unresolved' \
+            'ownership live required-by provider stock virtual@abi>=2'; do
+            grep -F "$expected" <<<"$FIXTURE_OUTPUT" >/dev/null || fail "d: missing $expected: $FIXTURE_OUTPUT"
+        done
+        if grep -F 'too-old' <<<"$FIXTURE_OUTPUT"; then fail "d: old virtual provider passed constraint"; fi
+        [ "$(sha256sum "$state/ownership.json")" = "$snapshot" ] || fail "d: query wrote state"
+        [ "$(find "$db/local" -name desc -exec sha256sum {} + | sort)" = "$db_before" ] || fail "d: query wrote pacman DB"
+
+        rm -r "$alternative"
+        mkdir "$db/local/unreadable"
+        run_engine "$ws" -Qd --state-dir "$state" --config "$ws/pacman.conf" pkg-docs
+        grep -F 'ownership live unknown' <<<"$FIXTURE_OUTPUT" >/dev/null || fail "d: partial DB must be unknown"
+        grep -F 'ownership stored depends stock virtual@abi>=2 alternative' <<<"$FIXTURE_OUTPUT" >/dev/null \
+            || fail "d: partial DB lost stored chain"
+        run_engine "$ws" -Md --refresh-ownership --state-dir "$state" --config "$ws/pacman.conf"
+        [ "$FIXTURE_RC" = 3 ] || fail "d: partial DB must refuse refresh: $FIXTURE_OUTPUT"
+        [ "$(sha256sum "$state/ownership.json")" = "$snapshot" ] || fail "d: partial refresh replaced snapshot"
+        rmdir "$db/local/unreadable"
+
+        run_engine "$ws" -Qd --state-dir "$state" --config "$ws/pacman.conf" pkg-docs
+        grep -Fx 'ownership removed stock virtual@abi>=2 alternative' <<<"$FIXTURE_OUTPUT" >/dev/null \
+            || fail "d: provider drift missing: $FIXTURE_OUTPUT"
+        db_before=$(find "$db/local" -name desc -exec sha256sum {} + | sort)
+        run_engine_user "$ws" -Md --refresh-ownership --dry-run --state-dir "$state" --config "$ws/pacman.conf"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: refresh dry-run failed: $FIXTURE_OUTPUT"
+        [ "$(sha256sum "$state/ownership.json")" = "$snapshot" ] || fail "d: dry-run wrote ownership state"
+        run_engine_user "$ws" -Md --refresh-ownership --state-dir "$state" --config "$ws/pacman.conf"
+        [ "$FIXTURE_RC" = 3 ] || fail "d: unprivileged refresh must refuse: $FIXTURE_OUTPUT"
+        run_engine "$ws" -Md --refresh-ownership --state-dir "$state" --config "$ws/pacman.conf"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: provider refresh failed: $FIXTURE_OUTPUT"
+        [ "$(find "$db/local" -name desc -exec sha256sum {} + | sort)" = "$db_before" ] || fail "d: refresh wrote pacman DB"
+        snapshot=$(sha256sum "$state/ownership.json")
+
+        # Block temp creation without touching the existing snapshot.
+        wrap="$fixture/d/gsa-wrap"
+        cat >"$wrap" <<EOF
+#!/usr/bin/env bash
+set -e
+mkdir "$state/ownership.tmp.\$\$"
+exec "$GSA_TEST_GSA_BIN" "\$@"
+EOF
+        chmod +x "$wrap"
+        GSA_TEST_GSA_BIN="$wrap" run_engine "$ws" -Uf --state-dir "$state" --config "$ws/pacman.conf" "$archive" "$docs"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: state write failure changed the transaction result: $FIXTURE_OUTPUT"
+        grep -F 'install landed; ownership bookkeeping incomplete' <<<"$FIXTURE_OUTPUT" >/dev/null \
+            || fail "d: state write failure was silent: $FIXTURE_OUTPUT"
+        [ "$(sha256sum "$state/ownership.json")" = "$snapshot" ] || fail "d: failed write replaced snapshot"
+        run_engine "$ws" -Uf --state-dir "$state" --config "$ws/pacman.conf" "$archive" "$docs"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: reinstall after state write failure failed: $FIXTURE_OUTPUT"
+
+        rm -r "$pkgdir"
+        db_install "$db" pkg "$canon" >/dev/null
+        run_engine "$ws" -Qd --state-dir "$state" --config "$ws/pacman.conf" pkg
+        grep -F "ownership owner pkg $canon replaced" <<<"$FIXTURE_OUTPUT" >/dev/null \
+            || fail "d: same-version replacement was missed: $FIXTURE_OUTPUT"
+        run_engine "$ws" -Md --refresh-ownership --state-dir "$state" --config "$ws/pacman.conf"
+        [ "$FIXTURE_RC" = 0 ] || fail "d: refresh failed: $FIXTURE_OUTPUT"
+        grep -F 'retire pkg replaced' <<<"$FIXTURE_OUTPUT" >/dev/null || fail "d: refresh did not retire replaced owner"
+        run_engine "$ws" -Qd --state-dir "$state" --config "$ws/pacman.conf"
+        owners=$(awk '$1 == "ownership" && $2 == "owner" {print $3}' <<<"$FIXTURE_OUTPUT")
+        [ "$owners" = pkg-docs ] || fail "d: refresh adopted an untracked package: $FIXTURE_OUTPUT"
+
     )
 fi
 
@@ -1177,6 +1344,7 @@ if want h; then
         make_workspace "$ws" 1 auto low
         install_ws "$ws" "$db"
         mkdir -p "$db"
+        export GSA_FAKE_OWNERSHIP_DB="$db"
         ver="1.0.0-1"
 
         # Two disjoint swap waves (lib1←app1, lib2←app2 — the stale `:=`
@@ -1255,6 +1423,10 @@ if want h; then
         leaked=$(comm -12 "$fixture/h/gone" "$closure" | tr '\n' ' ' | sed 's/ $//')
         [ -z "$leaked" ] \
             || fail "h: the failed wave and the held leftover must roll their IgnorePkg registrations back (leaked: $leaked):" "$ws/pacman.conf"
+        run_engine "$ws" -Qd --state-dir "$state" --config "$ws/pacman.conf"
+        owners=$(awk '$1 == "ownership" && $2 == "owner" {print $3}' <<<"$FIXTURE_OUTPUT")
+        [ "$owners" = $'app1\nlib1' ] || fail "h: only the landed wave may own packages: $FIXTURE_OUTPUT"
+
     )
 fi
 

@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use gsa_model::{RecipeId, TopologyRecord};
 
+pub mod dependency;
 pub mod elf;
 pub mod freshness;
 pub mod pkginfo;

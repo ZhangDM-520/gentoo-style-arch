@@ -67,6 +67,7 @@ enum Command {
     QueryProbe,
     QueryAbi,
     QueryRevdep,
+    QueryDependencies,
     Plan,
     Build,
     BuildInstall,
@@ -340,6 +341,8 @@ fn classify(inv: &Invocation) -> Disposition {
     } else if is_sync_pass {
         // The sync pass reads the state root and nothing else.
         vec!["--state-dir"]
+    } else if inv.family == Family::Q && inv.action == Some('d') {
+        vec!["--state-dir", "--config"]
     } else if is_state_query {
         vec!["--state-dir"]
     } else if is_maint {
@@ -437,6 +440,7 @@ fn classify(inv: &Invocation) -> Disposition {
         (Family::Q, Some('p')) => Command::QueryProbe,
         (Family::Q, Some('a')) => Command::QueryAbi,
         (Family::Q, Some('r')) => Command::QueryRevdep,
+        (Family::Q, Some('d')) => Command::QueryDependencies,
         (Family::Q, Some('t')) => Command::Topology,
         (Family::S, None) if inv.dry_run => Command::Plan,
         (Family::S, Some('l')) => Command::List,
@@ -537,6 +541,7 @@ pub(crate) fn command_privilege(command: &Command) -> Privilege {
         | Command::QueryProbe
         | Command::QueryAbi
         | Command::QueryRevdep
+        | Command::QueryDependencies
         | Command::Plan => Privilege::ReadOnly,
         Command::Build
         | Command::BuildInstall
@@ -690,6 +695,16 @@ fn execute(
         };
         return query::pacman_delegate(action, inv, out, err).map_err(Exit::Usage);
     }
+    if command == Command::QueryDependencies {
+        no_ranges(inv)?;
+        let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+        let conf = inv.config.as_deref().map(std::path::Path::new);
+        let root = gsa_install::pacman_db_root_for(conf).map_err(cmd_error)?;
+        for row in gsa_install::managed::report(&state, &root, &inv.targets).map_err(cmd_error)? {
+            let _ = writeln!(out, "ownership {row}");
+        }
+        return Ok(RC_OK);
+    }
     let root = match &inv.standalone_root {
         // A standalone-target run staged its own workspace (plan W4); the
         // report verbs' own discovery never fetches (read-only, §B.10).
@@ -723,6 +738,7 @@ fn execute(
         Command::Topology
         | Command::QueryFiles
         | Command::QueryOwner
+        | Command::QueryDependencies
         | Command::Build
         | Command::BuildInstall
         | Command::Fetch

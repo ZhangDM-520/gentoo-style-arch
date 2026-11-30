@@ -83,6 +83,7 @@ pub const NOT_MIRRORED: &[&str] = &[
     "-Mh",
     // The -M sub-flags (§B.7): one-shot action modifiers, never replayed.
     "--fix",
+    "--refresh-ownership",
     "--prune",
     "--backfill",
     "--tail",
@@ -1966,6 +1967,7 @@ mod tests {
             "-Mw",
             "-Mh",
             "--fix",
+            "--refresh-ownership",
             "--prune",
             "--backfill",
             "--tail",

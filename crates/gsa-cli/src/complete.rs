@@ -305,13 +305,21 @@ pub fn answer(words: &[String], names: impl FnOnce() -> Names) -> Answer {
     }
 
     if partial.starts_with('-') {
+        let action = action_in(preceding);
         let mut out: Vec<(String, String)> = Vec::new();
         out.extend(
             FLAGS
                 .iter()
                 .filter(|spec| family.is_none_or(|f| spec.applies_to(f)))
+                .filter(|spec| spec.name != "refresh-ownership" || action == Some('d'))
                 .map(|spec| (format!("--{}", spec.name), spec.description.to_string())),
         );
+        if matches!(
+            (family, action),
+            (Some(Family::M), Some('d' | 'i')) | (Some(Family::Q), Some('d'))
+        ) {
+            out.push(("--config".into(), "target pacman configuration".into()));
+        }
         out.push((
             "--".to_string(),
             "forward the rest to pacman verbatim".to_string(),

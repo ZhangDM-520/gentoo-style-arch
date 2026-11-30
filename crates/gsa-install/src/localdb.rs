@@ -7,6 +7,7 @@
 //! "Install Date").
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -29,9 +30,19 @@ pub struct InstalledPackage {
     pub install_date: Option<SystemTime>,
 }
 
+/// Identity of a pacman package entry across local database reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct EntryIdentity {
+    device: u64,
+    inode: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+}
+
 /// The parsed installed DB, memoized for one decision.
 #[derive(Clone, Debug, Default)]
 pub struct LocalDb {
+    identities: BTreeMap<String, EntryIdentity>,
     packages: BTreeMap<String, InstalledPackage>,
     /// basename -> the owned paths carrying it (class + liveness filtering
     /// needs the paths, not just the names). This is the ONE file index:
@@ -110,6 +121,10 @@ fn normalize_path(path: &str) -> &str {
 }
 
 impl LocalDb {
+    pub(crate) fn entry_identity(&self, name: &str) -> Option<EntryIdentity> {
+        self.identities.get(name).copied()
+    }
+
     /// Read `<db-root>/local/*`. A missing/unreadable entry directory is
     /// skipped loudly (doubt installs — rule 11), never guessed. A db root
     /// without a `local/` directory is an empty DB (synthetic workspaces).
@@ -142,7 +157,14 @@ impl LocalDb {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(db),
             Err(e) => return Err(format!("cannot read {}: {e}", local.display())),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    db.unreadable.push(format!("{}: {error}", local.display()));
+                    continue;
+                }
+            };
             let dir = entry.path();
             if !dir.is_dir() {
                 continue;
@@ -194,7 +216,19 @@ impl LocalDb {
                         .push(path.to_string());
                 }
             }
-            let install_date = std::fs::metadata(&dir).ok().and_then(|m| m.modified().ok());
+            let metadata = std::fs::metadata(&dir).ok();
+            let install_date = metadata.as_ref().and_then(|m| m.modified().ok());
+            if let Some(m) = metadata {
+                db.identities.insert(
+                    name.clone(),
+                    EntryIdentity {
+                        device: m.dev(),
+                        inode: m.ino(),
+                        modified_seconds: m.mtime(),
+                        modified_nanoseconds: m.mtime_nsec(),
+                    },
+                );
+            }
             db.packages.insert(
                 name.clone(),
                 InstalledPackage {

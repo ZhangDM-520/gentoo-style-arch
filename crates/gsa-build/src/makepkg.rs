@@ -156,6 +156,8 @@ pub fn makepkg_command_in(
     cmd.args(MAKEPKG_BASE_ARGS)
         .args(payload_flags)
         .current_dir(recipe_dir)
+        // makepkg restores incoming PACKAGER after sourcing its config.
+        .env("PACKAGER", gsa_model::makepkg_conf::PACKAGER)
         .env("GSA_BUILD_JOBS", jobs.to_string())
         .env("GIT_CONFIG_COUNT", "0");
     for var in ["MAKEFLAGS", "NINJAFLAGS"] {
@@ -351,7 +353,10 @@ mod tests {
             body.rfind("GSA_LANE_").unwrap() > body.find("gsa gcc makepkg settings").unwrap(),
             "the re-assertion must come after the compiler body"
         );
-        // The values ride the env: the lane's job count, nothing else.
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "PACKAGER" && value == Some(std::ffi::OsStr::new("gsa"))));
+        // The job budget rides the environment.
         let env = cmd
             .get_envs()
             .find(|(k, _)| k.to_string_lossy() == "GSA_LANE_NINJAFLAGS")

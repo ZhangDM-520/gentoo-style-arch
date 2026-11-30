@@ -660,6 +660,7 @@ fn run_build_with(
     // tail (rule 25(d) in-run repair coverage).
     let install_hook: Option<Box<dyn FnMut(&str, &std::path::Path, bool) -> InstallStep + Send>> =
         install.map(|mode| {
+            let run_id = run_id.clone();
             let state_dir = state_dir.clone();
             let conf = inv.config.as_ref().map(PathBuf::from);
             let pacman_args = inv.pacman_args.clone().unwrap_or_default();
@@ -686,6 +687,8 @@ fn run_build_with(
                     // `lane_force_install=1`): never the same-version skip.
                     let mode = if forced { DecideMode::Force } else { mode };
                     let run = InstallRun {
+                        run_id: run_id.clone(),
+                        recipe_id: pkg.to_string(),
                         mode,
                         state_dir: state_dir.clone(),
                         conf: conf.clone(),

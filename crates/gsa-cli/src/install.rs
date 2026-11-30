@@ -1319,6 +1319,17 @@ fn run_upgrade_inner(
             // An earlier group failed: this one never starts (§H.3).
             GroupFate::Held
         } else {
+            let ownership = gsa_install::managed::capture(
+                &db_root,
+                group.iter().filter(|_| register).map(|(id, archive)| {
+                    let recipe = graph
+                        .records()
+                        .iter()
+                        .find(|record| record.id.as_str() == id)
+                        .map(|record| record.id.as_str().to_string());
+                    (archive, recipe)
+                }),
+            );
             let request = TxnRequest {
                 state_dir: state_dir.clone(),
                 conf: Some(conf.clone()),
@@ -1334,7 +1345,9 @@ fn run_upgrade_inner(
                 break;
             }
             let fate = txn_reason(&txn);
-            if !matches!(fate, GroupFate::Landed) {
+            if matches!(fate, GroupFate::Landed) {
+                gsa_install::managed::record_landed(&state_dir, &db_root, ownership, &run_id, err);
+            } else {
                 halted = true;
             }
             fate

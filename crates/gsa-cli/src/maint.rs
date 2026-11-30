@@ -75,7 +75,7 @@ pub fn accepted_flags(verb: MaintVerb) -> Vec<&'static str> {
     let mut flags = vec!["--state-dir"];
     match verb {
         MaintVerb::Audit => {}
-        MaintVerb::Doctor => flags.push("--fix"),
+        MaintVerb::Doctor => flags.extend(["--fix", "--refresh-ownership", "--config"]),
         MaintVerb::IgnorePkg => flags.extend(["--prune", "--backfill", "--config"]),
         MaintVerb::Logs => flags.extend(["--tail", "--keep"]),
         MaintVerb::Mirrors => flags.push("--noconfirm"),
@@ -113,6 +113,7 @@ pub(crate) fn privilege(inv: &Invocation) -> super::Privilege {
         return ReadOnly;
     };
     let mutates = has_flag(inv, "--fix")
+        || has_flag(inv, "--refresh-ownership")
         || has_flag(inv, "--prune")
         || has_flag(inv, "--backfill")
         || has_flag(inv, "--add")
@@ -246,7 +247,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
             if !inv.targets.is_empty() =>
         {
             return Err(Exit::Usage(format!(
-                "{} takes no targets (its arguments are flags: --fix / --prune --backfill / --show)",
+                "{} takes no targets (its arguments are flags: --fix / --refresh-ownership / --prune --backfill / --show)",
                 inv.spelling()
             )));
         }
@@ -284,6 +285,42 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         ));
     }
     preflight_syntax(verb, inv)?;
+
+    if verb == MaintVerb::Doctor && has_flag(inv, "--refresh-ownership") {
+        if has_flag(inv, "--fix") {
+            return Err(Exit::Usage(
+                "--fix and --refresh-ownership are alternatives".into(),
+            ));
+        }
+        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
+            return Err(exit);
+        }
+        let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+        let conf = inv.config.as_deref().map(std::path::Path::new);
+        let root = gsa_install::pacman_db_root_for(conf).map_err(cmd_error)?;
+        let result = mutating_rows(&state, inv, out, err, "ownership", |apply| {
+            let changes = gsa_install::managed::refresh(&state, &root, Vec::new(), "", apply)?;
+            let rows = if changes.is_empty() {
+                vec![Row::new(
+                    "ownership",
+                    "clean",
+                    "no dependency or ownership drift",
+                )]
+            } else {
+                changes
+                    .into_iter()
+                    .map(|change| Row::new("ownership", "change", change))
+                    .collect()
+            };
+            Ok((rows, RC_OK))
+        });
+        return finish(result, out);
+    }
+    if verb == MaintVerb::Doctor && inv.config.is_some() {
+        return Err(Exit::Usage(
+            "-Md --config requires --refresh-ownership".into(),
+        ));
+    }
 
     // A REPORT-ONLY maintain verb never fetches the recipe store: `gsa -Sy`
     // is the one refresh, and a first-run `-Ma` used to clone the whole

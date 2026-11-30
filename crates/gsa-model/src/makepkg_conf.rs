@@ -252,6 +252,9 @@ pub fn lane_conf_name(toolchain: Toolchain) -> String {
     format!("lane-makepkg-{toolchain}.conf")
 }
 
+/// Packager identity stamped into new GSA build outputs.
+pub const PACKAGER: &str = "gsa";
+
 /// Render the composite makepkg is handed via `--config` (contract §B.11).
 ///
 /// Order, lowest precedence first:
@@ -301,6 +304,7 @@ pub fn render_with(
             path = shell_single_quote(&source.display().to_string())
         ));
     }
+    body.push_str(&format!("PACKAGER='{PACKAGER}'\n"));
     body.push_str(
         "\
 # engine-owned, re-asserted AFTER any site file:
@@ -432,7 +436,7 @@ mod render_tests {
     }
 
     #[test]
-    fn a_site_file_cannot_change_the_archive_extension() {
+    fn a_site_file_cannot_change_the_archive_extension_or_packager() {
         // Discovery, the binpkg index and prune read `.pkg.tar.zst`; a site
         // body that set another PKGEXT must not outlive the re-assertion.
         let site = std::path::PathBuf::from("/etc/gsa/gcc-makepkg.conf");
@@ -444,6 +448,9 @@ mod render_tests {
             .find("PKGEXT='.pkg.tar.zst'\nMAKEFLAGS=")
             .expect("the engine re-asserts PKGEXT after every site file");
         assert!(path < owned, "{body}");
+        assert!(body
+            .find("PACKAGER='gsa'")
+            .is_some_and(|packager| packager > path));
     }
 
     #[test]

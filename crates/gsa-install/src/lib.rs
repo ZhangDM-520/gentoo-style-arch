@@ -15,6 +15,7 @@
 pub mod exec;
 pub mod gates;
 pub mod localdb;
+pub mod managed;
 pub mod register;
 
 use std::path::{Path, PathBuf};
@@ -1717,6 +1718,13 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
         .filter(|group| group.rows.iter().any(|r| r.decision == Decision::Install))
         .map(|group| group.candidate.archive.clone())
         .collect();
+    let ownership = managed::capture(
+        &db_root,
+        install_archives
+            .iter()
+            .filter(|_| run.register_ignorepkg)
+            .map(|archive| (archive, Some(run.recipe_id.clone()))),
+    );
     // The `--with` archives the ABI gate needed ride the SAME invocation
     // (§E.3 2026-11-20 amendment): stock consumers of a moved soname have
     // no other coverage class, and a second `pacman -U` would leave a dead
@@ -1780,6 +1788,13 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
     // failure is loud but never aborts a landed transaction: the wave
     // planner fails toward whole-closure on missing records (never under).
     if outcome == TxnOutcome::Ok {
+        managed::record_landed(
+            &run.state_dir,
+            &db_root,
+            ownership,
+            &run.run_id,
+            &mut std::io::stderr(),
+        );
         for group in &plan.candidates {
             if !group.rows.iter().any(|r| r.decision == Decision::Install) {
                 continue;
@@ -1887,6 +1902,8 @@ pub fn record_subscriptions(
 /// The transaction-side inputs of one `-S`/`-U` run (contract §B.4/§B.6).
 #[derive(Clone, Debug)]
 pub struct InstallRun {
+    pub run_id: String,
+    pub recipe_id: String,
     pub mode: DecideMode,
     /// State root (the transaction mutex lives under `<state>/locks/`).
     pub state_dir: PathBuf,

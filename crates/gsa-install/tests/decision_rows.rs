@@ -1084,6 +1084,8 @@ fn install_built_package_refuses_an_incomplete_output_set_pacman_free() {
         &[(".PKGINFO", &pkginfo_body("foo", "1.0-1", &[]))],
     );
     let run = InstallRun {
+        run_id: "fixture".into(),
+        recipe_id: "fixture".into(),
         mode: DecideMode::Checked,
         state_dir: dir.join("state"),
         conf: Some(dir.join("pacman.conf")),
@@ -1127,6 +1129,8 @@ fn install_built_package_refuses_a_mixed_version_set() {
         &[(".PKGINFO", &pkginfo_body("foo-docs", "2.0-1", &[]))],
     );
     let run = InstallRun {
+        run_id: "fixture".into(),
+        recipe_id: "fixture".into(),
         mode: DecideMode::Force,
         state_dir: dir.join("state"),
         conf: Some(dir.join("pacman.conf")),
@@ -1182,6 +1186,8 @@ fn corrupt_committed_metadata_fails_discovery_instead_of_widening_the_set() {
     // The `-S` install entry propagates the same error (the caller renders
     // its `refuse discover-failed` row); nothing reaches pacman.
     let run = InstallRun {
+        run_id: "fixture".into(),
+        recipe_id: "fixture".into(),
         mode: DecideMode::Checked,
         state_dir: dir.join("state"),
         conf: Some(dir.join("pacman.conf")),
@@ -1720,6 +1726,8 @@ fn install_built_package_force_mode_refuses_unreadable_pkginfo() {
     // Corrupt gzip/zstd archive named after our expected package.
     std::fs::write(recipe.join("foo-1.0-1-x86_64.pkg.tar.zst"), b"not-zstd").unwrap();
     let run = InstallRun {
+        run_id: "fixture".into(),
+        recipe_id: "fixture".into(),
         mode: DecideMode::Force,
         state_dir: dir.join("state"),
         conf: Some(conf),

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gsa_model::RecipeId;
+use gsa_recipe::dependency::{atom, satisfies, Atom, CmpOp};
 use serde::Deserialize;
 
 use super::{FsProbe, Topology, TopologyError, parse_topology, read_file};
@@ -187,88 +188,10 @@ fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, Topolo
     })
 }
 
-#[derive(Clone, Copy)]
-enum CmpOp {
-    Eq,
-    Lt,
-    Gt,
-    Le,
-    Ge,
-}
-
-struct Atom<'a> {
-    name: &'a str,
-    constraint: Option<(CmpOp, &'a str)>,
-}
-
-fn atom(value: &str) -> Option<Atom<'_>> {
-    let (name, tail) = value.split_at(value.find(['=', '<', '>']).unwrap_or(value.len()));
-    RecipeId::new(name).ok()?;
-    if tail.is_empty() {
-        return Some(Atom {
-            name,
-            constraint: None,
-        });
-    }
-    let (prefix, op) = [
-        ("<=", CmpOp::Le),
-        (">=", CmpOp::Ge),
-        ("=", CmpOp::Eq),
-        ("<", CmpOp::Lt),
-        (">", CmpOp::Gt),
-    ]
-    .into_iter()
-    .find(|(prefix, _)| tail.starts_with(prefix))?;
-    let version = &tail[prefix.len()..];
-    if version.is_empty()
-        || version.contains(['=', '<', '>'])
-        || version.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    Some(Atom {
-        name,
-        constraint: Some((op, version)),
-    })
-}
-
 struct Candidate<'a> {
     id: &'a str,
     version: &'a str,
     exact: bool,
-}
-
-fn satisfies(
-    version: &str,
-    constraint: Option<(CmpOp, &str)>,
-    comparisons: &mut BTreeMap<(String, String), i32>,
-) -> Option<bool> {
-    let Some((op, wanted)) = constraint else {
-        return Some(true);
-    };
-    if version.is_empty() {
-        return Some(false);
-    }
-    let key = (version.to_string(), wanted.to_string());
-    let cmp = match comparisons.get(&key) {
-        Some(&cmp) => cmp,
-        None => {
-            let cmp = if version == wanted {
-                0
-            } else {
-                gsa_recipe::sync::vercmp(version, wanted)?
-            };
-            comparisons.insert(key, cmp);
-            cmp
-        }
-    };
-    Some(match op {
-        CmpOp::Eq => cmp == 0,
-        CmpOp::Lt => cmp < 0,
-        CmpOp::Gt => cmp > 0,
-        CmpOp::Le => cmp <= 0,
-        CmpOp::Ge => cmp >= 0,
-    })
 }
 
 fn provider<'a>(

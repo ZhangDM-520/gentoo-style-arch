@@ -2389,3 +2389,23 @@ rationale each.
 | G7 phase mapping | **no action needed**: the phases were the migration plan's, not the contract's; the inventory assigned them and all five have landed | the fixture inventory, now archived in git history |
 | G9 v2 prose spec | **deferred**: prose wording is pinned in exactly one rendering test only (§L.5); a normative prose spec is a design task, not a cutover fix | §L.5 |
 | selection-source grammar (G2 half) | **fixed by documentation**: `sets=<…> leaf=<yes\|no> range=<…>` | §H.2 amendment |
+
+*Amendment (2026-11-30, §B.3, §B.7, §B.11 and §J.1 package ownership).*
+GSA-generated makepkg configuration sets `PACKAGER='gsa'` after site
+configuration. Pacman owns the installed database, install reasons and
+transactions. With dynamic IgnorePkg registration enabled (rule 9), each
+successful install transaction records verified outputs in the versioned
+`ownership.json` under the state root, keyed by canonical pacman DB path.
+A checked skip or registration opt-out creates no claim. Legacy protection
+entries and archive metadata alone establish no ownership.
+
+`gsa -Qd [<pkgname>…]` reports ownership or shows stored and live required
+runtime dependency chains and reverse edges in the tracked graph. Edges
+include version-compatible installed providers of virtual capabilities.
+Multiple providers are alternatives. An unsatisfied requirement is
+unresolved. `gsa -Md --refresh-ownership` refreshes the snapshot under the
+run lock and retires removed or replaced entries. Both commands accept
+`--config` and `--state-dir`. Refresh supports `--dry-run` and is independent
+of `-Md --fix`. An incomplete local DB read prevents reconciliation. A
+post-transaction bookkeeping failure is reported without changing the
+landed transaction's outcome or replacing the prior snapshot.

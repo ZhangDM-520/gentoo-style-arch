@@ -185,6 +185,9 @@ dependencies = [
  "gsa-qa",
  "gsa-recipe",
  "gsa-state",
+ "libc",
+ "serde",
+ "serde_json",
  "tar",
  "zstd",
 ]

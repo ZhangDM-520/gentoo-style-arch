@@ -11,6 +11,9 @@ gsa-abi = { workspace = true }
 gsa-state = { workspace = true }
 gsa-build = { workspace = true }
 gsa-qa = { workspace = true }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tar = { workspace = true }
