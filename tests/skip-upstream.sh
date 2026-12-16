@@ -150,6 +150,7 @@ pkginfo_archive() {
     local out=$1 name=$2 marker=${3:-}
     local stage=$fixture/.mk-archive.$$
     mkdir -p "$stage"
+    mkdir -p "$(dirname "$out")"
     printf 'pkgbase = %s\npkgname = %s\npkgver = 1.0.0\npkgrel = 1\narch = any\n' \
         "$name" "$name" >"$stage/.PKGINFO"
     if [ -n "$marker" ]; then
@@ -204,7 +205,7 @@ stage_marker() {
 # the PKGBUILD-mtime pin (2000 ≪ the archive, so the mtime gate stays quiet).
 stage_vcs_set() {
     local ws=$1 entry=$2 protocol=$3 revision=$4
-    local pkg=$ws/packages/p1 archive=$ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+    local pkg=$ws/packages/p1 archive=$ws/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
     pkginfo_archive "$archive" p1
     vcs_manifest "$archive" "$entry" "$protocol" "$revision"
     stage_marker "$ws"
@@ -349,7 +350,7 @@ emit_archives() {
     for n in "${names[@]}"; do
         printf 'pkgbase = %s\npkgname = %s\npkgver = 1.0.0\npkgrel = 1\narch = any\n' \
             "$id" "$n" >"$stage/.PKGINFO"
-        tar --zstd -cf "$PWD/$n-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+        tar --zstd -cf "$PKGDEST/$n-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
     done
     rm -rf "$stage"
 }
@@ -392,7 +393,7 @@ file://*) ;;
 esac
 
 if [[ ${GSA_FAKE_EXPECT_CLEAN:-0} == 1 &&
-    -e "$PWD/$id-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions" ]]; then
+    -e "$PKGDEST/$id-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions" ]]; then
     printf 'fake makepkg: clean left a stale VCS revision record\n' >&2
     exit 1
 fi
@@ -472,7 +473,7 @@ stage="$PWD/.pkginfo-stage"
 mkdir -p "$stage"
 printf 'pkgbase = %s\npkgname = %s\npkgver = 1.0.0\npkgrel = 1\narch = any\n' \
     "$id" "$id" >"$stage/.PKGINFO"
-tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+tar --zstd -cf "$PKGDEST/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf "$stage"
 EOF
     chmod +x "$dir/bin/makepkg"
@@ -577,6 +578,7 @@ run_case() { # $1 = workspace; then ENGINE argv: FAMILY+MODS… -- TARGETS…
         GSA_FAKE_VCS_REMOTE_REV="${GSA_FAKE_VCS_REMOTE_REV:-}" \
         GSA_FAKE_VCS_BUILT_REV="${GSA_FAKE_VCS_BUILT_REV:-}" \
         GSA_STATE_DIR="$dir/state" \
+        GSA_BUILD_DIR="$dir/build-cache" \
         GSA_CPU_THREADS=8 \
         GSA_MEMORY_GIB=16 \
         run_engine "$dir" "${mods[@]}" "${fixed[@]}" "${targets[@]}"
@@ -657,7 +659,7 @@ make_vcs_workspace "$branch_dir/ws-roundtrip" "$branch_remote" branch main
 run_case "$branch_dir/ws-roundtrip" -B -- p1
 expect_built p1 'initial branch build'
 assert_makepkg_count "$branch_dir/ws-roundtrip" 1 'initial branch build'
-[[ -f $branch_dir/ws-roundtrip/packages/p1/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions ]] ||
+[[ -f $branch_dir/ws-roundtrip/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions ]] ||
     fail 'the build did not record its VCS baseline'
 run_case "$branch_dir/ws-roundtrip" -B --skip -- p1
 expect_claim p1 'unchanged selected branch' ok
@@ -767,7 +769,7 @@ legacy_remote=$legacy_dir/repository/remote.git
 legacy_entry="upstream::git+file://$legacy_remote#branch=main"
 legacy_rev=$(git_fixture -C "$legacy_dir/repository/work" rev-parse HEAD)
 make_vcs_workspace "$legacy_dir/workspace" "$legacy_remote" branch main
-archive=$legacy_dir/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+archive=$legacy_dir/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
 pkginfo_archive "$archive" p1
 touch -d '2000-01-01 00:00:00 UTC' "$legacy_dir/workspace/packages/p1/PKGBUILD"
 run_case "$legacy_dir/workspace" -B --skip -- p1
@@ -788,7 +790,7 @@ assert_makepkg_count "$legacy_dir/workspace" 1 'legacy archive subsequent skip'
 malformed_dir=$fixture/malformed-baseline
 init_git_remote "$malformed_dir/repository"
 make_vcs_workspace "$malformed_dir/workspace" "$malformed_dir/repository/remote.git" branch main
-archive=$malformed_dir/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+archive=$malformed_dir/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
 pkginfo_archive "$archive" p1
 printf 'malformed VCS baseline\n' >"$archive.gsa-vcs-revisions"
 touch -d '2000-01-01 00:00:00 UTC' "$malformed_dir/workspace/packages/p1/PKGBUILD"
@@ -1212,12 +1214,12 @@ abi_base_dir=$fixture/abi-missing-baseline
 init_git_remote "$abi_base_dir/repository"
 make_vcs_workspace "$abi_base_dir/workspace" "$abi_base_dir/repository/remote.git" branch main
 printf 'fixture rationale: matched ABI provider\n' >"$abi_base_dir/workspace/packages/p1/.gsa-abi-provider"
-pkginfo_archive "$abi_base_dir/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" p1
+pkginfo_archive "$abi_base_dir/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst" p1
 touch -d '2000-01-01 00:00:00 UTC' "$abi_base_dir/workspace/packages/p1/PKGBUILD"
 run_case "$abi_base_dir/workspace" -B --skip -- p1
 expect_built p1 'marked recipe rebuilds once on a missing baseline'
 assert_makepkg_count "$abi_base_dir/workspace" 1 'marked missing-baseline rebuild (baseline class intact)'
-[[ -f $abi_base_dir/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions ]] ||
+[[ -f $abi_base_dir/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions ]] ||
     fail 'the marked rebuild did not record its VCS baseline'
 
 # ─── The other VCS adapters use fixture-side command stubs ──────────────────
@@ -1284,14 +1286,14 @@ stage_vcs_set "$clean_dir/ws-prune" "$clean_entry" git "$clean_rev"
 mkdir -p "$clean_dir/ws-prune/packages/p1/src/upstream"
 run_case "$clean_dir/ws-prune" -Mc -- p1
 expect_success 'clean removes the prior VCS baseline'
-[[ ! -e $clean_dir/ws-prune/packages/p1/p1-1.0.0-1-any.pkg.tar.zst &&
-    ! -e $clean_dir/ws-prune/packages/p1/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions ]] ||
+[[ ! -e $clean_dir/ws-prune/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst &&
+    ! -e $clean_dir/ws-prune/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions ]] ||
     fail 'clean left an archive or its VCS revision record'
 
 # strength 1 first, then build (`-Bc`): the rebuild must see NO stale VCS
 # record (the stub refuses one) and record a fresh baseline.
 make_vcs_workspace "$clean_dir/ws-rebuild" "$clean_dir/repository/remote.git" branch main
-archive=$clean_dir/ws-rebuild/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+archive=$clean_dir/ws-rebuild/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
 pkginfo_archive "$archive" p1
 printf 'stale record the clean must remove\n' >"$archive.gsa-vcs-revisions"
 GSA_FAKE_EXPECT_CLEAN=1 run_case "$clean_dir/ws-rebuild" -Bc -- p1
@@ -1346,11 +1348,12 @@ done
 advance_main "$src_layout_work" 'advanced selected branch' 5
 rev2=$(git_fixture -C "$src_layout_work" rev-parse HEAD)
 
+capture_recipe_stage "$src_layout/workspace"
 GSA_FAKE_VCS_LAYOUT=srcdir run_case "$src_layout/workspace" -B -- p1
 expect_built p1 'srcdir-layout build'
 assert_makepkg_count "$src_layout/workspace" 1 'srcdir-layout build'
-src_layout_pkg=$src_layout/workspace/packages/p1
-src_layout_archive=$src_layout_pkg/p1-1.0.0-1-any.pkg.tar.zst
+src_layout_pkg=$src_layout/workspace/prepared/p1
+src_layout_archive=$src_layout/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
 src_layout_manifest=$src_layout_archive.gsa-vcs-revisions
 [[ -f $src_layout_manifest ]] ||
     fail 'srcdir-layout build did not record its VCS baseline'
@@ -1373,14 +1376,15 @@ src_suffix=$fixture/srcdir-git-suffix
 init_git_remote "$src_suffix/repository"
 make_vcs_workspace "$src_suffix/workspace" "$src_suffix/repository/remote.git" branch main basename
 
+capture_recipe_stage "$src_suffix/workspace"
 GSA_FAKE_VCS_LAYOUT=srcdir run_case "$src_suffix/workspace" -B -- p1
 expect_built p1 'srcdir basename-style build'
 assert_makepkg_count "$src_suffix/workspace" 1 'srcdir basename-style build'
-src_suffix_manifest=$src_suffix/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions
+src_suffix_manifest=$src_suffix/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions
 [[ -f $src_suffix_manifest ]] ||
     fail 'basename-style build did not record its VCS baseline'
 recorded=$(awk -F '\t' 'NR > 2 { print $3 }' "$src_suffix_manifest")
-src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_suffix/workspace/packages/p1/src/remote" rev-parse HEAD)
+src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_suffix/workspace/prepared/p1/src/remote" rev-parse HEAD)
 [[ $recorded == "$src_rev" ]] ||
     fail "basename-style recorded $recorded; src/ checkout is $src_rev"
 
@@ -1395,14 +1399,15 @@ src_slash=$fixture/srcdir-trailing-slash
 init_git_remote "$src_slash/repository"
 make_vcs_workspace "$src_slash/workspace" "$src_slash/repository/remote.git/" branch main basename
 
+capture_recipe_stage "$src_slash/workspace"
 GSA_FAKE_VCS_LAYOUT=srcdir run_case "$src_slash/workspace" -B -- p1
 expect_built p1 'srcdir trailing-slash build'
 assert_makepkg_count "$src_slash/workspace" 1 'srcdir trailing-slash build'
-src_slash_manifest=$src_slash/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions
+src_slash_manifest=$src_slash/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions
 [[ -f $src_slash_manifest ]] ||
     fail 'trailing-slash build did not record its VCS baseline'
 recorded=$(awk -F '\t' 'NR > 2 { print $3 }' "$src_slash_manifest")
-src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/packages/p1/src/remote" rev-parse HEAD)
+src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/prepared/p1/src/remote" rev-parse HEAD)
 [[ $recorded == "$src_rev" ]] ||
     fail "trailing-slash recorded $recorded; src/ checkout is $src_rev"
 
@@ -1422,7 +1427,8 @@ src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/packages/p1/src/remote
     mkdir -p "$split_ws/packages/p1"
     printf '%s\n' 'pkgname=(p1 p1-extra)' 'pkgver=1.0.0' 'pkgrel=1' 'arch=(any)' \
         >"$split_ws/packages/p1/PKGBUILD"
-    printf 'p1|packages/p1|git|\n' >>"$split_ws/config/topology.conf"
+    set_topology_record "$split_ws" p1 git
+    printf 'pkgbase = p1\npkgver = 1.0.0\npkgrel = 1\npkgname = p1\npkgname = p1-extra\n' >"$split_ws/packages/p1/.SRCINFO"
     touch -d '2000-01-01 00:00:00 UTC' "$split_ws/packages/p1/PKGBUILD"
     stage_plain_set "$split_ws" p1 p1-extra
     rm -f "$split_ws/packages/p1/p1-extra-1.0.0-1-any.pkg.tar.zst"
@@ -1446,7 +1452,7 @@ src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/packages/p1/src/remote
     trunc_ws=$trunc_dir/workspace
     make_workspace_common "$trunc_ws"
     add_package "$trunc_ws" p1 "$gsa_meta_any"
-    trunc_archive=$trunc_ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+    trunc_archive=$trunc_ws/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
     pkginfo_archive "$trunc_archive" p1
     touch -d '2000-01-01 00:00:00 UTC' "$trunc_ws/packages/p1/PKGBUILD"
     half=$(($(stat -c %s "$trunc_archive") / 2))
@@ -1499,7 +1505,7 @@ src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/packages/p1/src/remote
     ident_rev=$(git_fixture -C "$ident_dir/repository/work" rev-parse HEAD)
     make_workspace_common "$ident_dir/ws-mismatch"
     add_package "$ident_dir/ws-mismatch" p1 "$gsa_meta_any"$'\n'"source=(\"$ident_entry\")"$'\n'"sha256sums=('SKIP')"
-    ident_archive=$ident_dir/ws-mismatch/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+    ident_archive=$ident_dir/ws-mismatch/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
     pkginfo_archive "$ident_archive" p1
     vcs_manifest "$ident_archive" "$ident_entry" git "$ident_rev"
     stage_marker "$ident_dir/ws-mismatch"
@@ -1634,7 +1640,8 @@ src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/packages/p1/src/remote
     mkdir -p "$sbi_ws/packages/p1"
     printf '%s\n' 'pkgname=(p1 p1-extra)' 'pkgver=1.0.0' 'pkgrel=1' 'arch=(any)' \
         >"$sbi_ws/packages/p1/PKGBUILD"
-    printf 'p1|packages/p1|git|\n' >>"$sbi_ws/config/topology.conf"
+    set_topology_record "$sbi_ws" p1 git
+    printf 'pkgbase = p1\npkgver = 1.0.0\npkgrel = 1\npkgname = p1\npkgname = p1-extra\n' >"$sbi_ws/packages/p1/.SRCINFO"
     touch -d '2000-01-01 00:00:00 UTC' "$sbi_ws/packages/p1/PKGBUILD"
     pkginfo_archive "$sbi_ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" p1
     stage_marker "$sbi_ws"
@@ -1847,7 +1854,7 @@ src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/packages/p1/src/remote
     run_case "$durable_dir/workspace" -B --skip -- p1
     expect_claim p1 'durability: first claim' ok
     assert_makepkg_count "$durable_dir/workspace" 1 'durability: first claim'
-    archive=$durable_dir/workspace/packages/p1/p1-1.0.0-1-any.pkg.tar.zst
+    archive=$durable_dir/workspace/build-cache/pkgs/p1-1.0.0-1-any.pkg.tar.zst
     [[ -f $archive && -f $archive.gsa-vcs-revisions ]] ||
         fail 'durability: the claim consumed its own evidence (archive or VCS baseline gone)'
 

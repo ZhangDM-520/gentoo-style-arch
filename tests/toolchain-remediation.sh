@@ -227,7 +227,7 @@ mkdir -p "$stage"
     printf 'arch = any\n'
 } >"$stage/.PKGINFO"
 printf 'build-stamp %s\n' "$(wc -l <"${GSA_FAKE_SPAWN_LOG:?}")" >"$stage/.build-stamp"
-tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO .build-stamp
+tar --zstd -cf "${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO .build-stamp
 rm -rf -- "$stage"
 exit 0
 EOF
@@ -427,7 +427,7 @@ REFUSAL_BLOCK_LINE='  The selection must rebuild rust-git in the same pass befor
     require_msgs "$out_b" B \
         'remediation by rust-git was insufficient — the tool-clang/llvm consumer chain is still broken' \
         '  Escalating to a full core-group force-build (owner rule 2026-10-02).' \
-        'toolchain remediation (phase core): force-building llvm-git, tc1, c2' \
+        'toolchain remediation (phase core): force-building c2, llvm-git, tc1' \
         'toolchain remediation reconciled'
 
     # The narrow attempt is made once and NOT repeated inside the core phase;
@@ -440,8 +440,8 @@ REFUSAL_BLOCK_LINE='  The selection must rebuild rust-git in the same pass befor
     if [[ $llvm_builds != 2 ]]; then
         fail "B: llvm-git was built $llvm_builds times (expected initial + core escalation): $(cat "$dir_b/spawn.log")" "$out_b"
     fi
-    assert_builds "$dir_b/spawn.log" llvm-git rust-git llvm-git tc1 c2 p2
-    if [[ $(rr2_scalar order <<<"$FIXTURE_OUTPUT") != 'llvm-git p2 rust-git tc1 c2' ]]; then
+    assert_builds "$dir_b/spawn.log" llvm-git rust-git c2 llvm-git tc1 p2
+    if [[ $(rr2_scalar order <<<"$FIXTURE_OUTPUT") != 'llvm-git p2 rust-git c2 tc1' ]]; then
         fail "B: unexpected run-record order '$(rr2_scalar order <<<"$FIXTURE_OUTPUT")'" "$out_b"
     fi
 )
@@ -570,13 +570,13 @@ REFUSAL_BLOCK_LINE='  The selection must rebuild rust-git in the same pass befor
     assert_record "$out_e"
     require_msgs "$out_e" E \
         'remediation by rust-git was insufficient — the tool-clang/llvm consumer chain is still broken' \
-        'toolchain remediation (phase core): force-building llvm-git, tc1, c2' \
-        'core-group remediation rebuilt rust-git, llvm-git, tc1, c2 and the sanity probe still fails — refusing to continue' \
+        'toolchain remediation (phase core): force-building c2, llvm-git, tc1' \
+        'core-group remediation rebuilt rust-git, c2, llvm-git, tc1 and the sanity probe still fails — refusing to continue' \
         "$REFUSAL_BLOCK_LINE"
     if grep -Fq 'BUILD p2' "$dir_e/spawn.log" 2>/dev/null; then
         fail "E: p2 was dispatched although the chain never reconciled: $(cat "$dir_e/spawn.log")" "$out_e"
     fi
-    assert_builds "$dir_e/spawn.log" llvm-git rust-git llvm-git tc1 c2
+    assert_builds "$dir_e/spawn.log" llvm-git rust-git c2 llvm-git tc1
     if [[ $(rr2_outcome p2 status <<<"$FIXTURE_OUTPUT") != never-started ]]; then
         fail "E: p2 must be never-started after the refusal" "$out_e"
     fi

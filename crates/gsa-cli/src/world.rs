@@ -1,14 +1,11 @@
 //! The installed world, as the two expansion seams read it: consumer
 //! expansion in `select` and the ABI rebuild wave in `gsa-abi`.
 //!
-//! The one predicate (`AGENTS.md` rule 76): a recipe is in the installed
-//! world when ANY of its output names is recorded in the local pacman DB.
-//! A recipe installed nowhere owns no files, links through no soname and
-//! can be rebuilt by nothing, so it can neither break nor be covered; it
-//! must not join a consumer expansion, seed a wave, or have its build
-//! prerequisites installed as a side effect.
+//! Managed selection joins only reconciled recipe owners. ABI checks retain
+//! a view of live package names, including stock packages.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use gsa_graph::Graph;
 use gsa_install::localdb::LocalDb;
@@ -35,16 +32,6 @@ pub(crate) fn output_names(db: &RecipeDb, record: &gsa_model::TopologyRecord) ->
     names
 }
 
-/// Parse the DB the transaction will read (`--config`'s DBPath). `Err` is
-/// the DB itself being unreadable; unreadable ENTRIES are reported by
-/// [`completeness_error`], because a listing may still answer from what it
-/// could read while a build must not.
-pub(crate) fn load_local(inv: &Invocation) -> Result<LocalDb, String> {
-    let conf = inv.config.as_deref().map(std::path::Path::new);
-    let db_root = gsa_install::localdb::pacman_db_root_for(conf)?;
-    LocalDb::load(&db_root)
-}
-
 /// The unreadable-entry refusal for a seam that DECIDES on the world: a
 /// consumer could be hidden in the part that could not be read, and
 /// dropping it would build past a real consumer (rule 71 — unreadable is
@@ -62,6 +49,7 @@ pub(crate) fn completeness_error(local: &LocalDb) -> Option<String> {
 /// every seam in that verb reads this one answer.
 pub(crate) struct InstalledWorld {
     recipes: BTreeSet<String>,
+    managed_recipes: BTreeSet<String>,
 }
 
 impl InstalledWorld {
@@ -72,11 +60,33 @@ impl InstalledWorld {
         graph: &Graph<'_>,
         db: &RecipeDb,
     ) -> Result<(Self, LocalDb), String> {
-        let local = load_local(inv)?;
+        let (db_root, local) = Self::load_local(inv)?;
+        let world = Self::from_local(inv, graph, db, &db_root, &local)?;
+        Ok((world, local))
+    }
+
+    pub(crate) fn load_local(inv: &Invocation) -> Result<(PathBuf, LocalDb), String> {
+        let conf = inv.config.as_deref().map(Path::new);
+        let db_root = gsa_install::localdb::pacman_db_root_for(conf)?;
+        let local = LocalDb::load(&db_root)?;
         if let Some(message) = completeness_error(&local) {
             return Err(message);
         }
-        Ok((Self::from_db(graph, db, &local), local))
+        Ok((db_root, local))
+    }
+
+    pub(crate) fn from_local(
+        inv: &Invocation,
+        graph: &Graph<'_>,
+        db: &RecipeDb,
+        db_root: &Path,
+        local: &LocalDb,
+    ) -> Result<Self, String> {
+        let mut world = Self::from_db(graph, db, local);
+        let state = gsa_model::config::resolve_state_dir(inv.state_dir.as_deref())?;
+        let owners = gsa_install::managed::current_from_db(&state, db_root, local)?;
+        world.managed_recipes = owners.into_iter().map(|owner| owner.recipe).collect();
+        Ok(world)
     }
 
     /// The derivation both seams share, for a caller that already parsed the
@@ -92,11 +102,28 @@ impl InstalledWorld {
             })
             .map(|record| record.id.as_str().to_string())
             .collect();
-        Self { recipes }
+        Self {
+            recipes,
+            managed_recipes: BTreeSet::new(),
+        }
+    }
+
+    /// Inferred edges can introduce extra ABI participants after selection.
+    /// Keep the ownership snapshot that determined consumer membership.
+    pub(crate) fn with_final_graph(
+        self,
+        graph: &Graph<'_>,
+        db: &RecipeDb,
+        local: &LocalDb,
+    ) -> Self {
+        Self {
+            managed_recipes: self.managed_recipes,
+            ..Self::from_db(graph, db, local)
+        }
     }
 
     pub(crate) fn contains(&self, recipe_id: &str) -> bool {
-        self.recipes.contains(recipe_id)
+        self.managed_recipes.contains(recipe_id)
     }
 
     /// The recipe-id view the ABI planner takes: its seeds and closure name

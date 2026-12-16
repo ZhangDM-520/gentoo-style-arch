@@ -34,6 +34,8 @@ fn run_fetch_only_inner(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, Exit> {
+    let mut invocation = inv.clone();
+    let inv = &mut invocation;
     // ── selection is mandatory (contract §B.1) ───────────────────────────
     if inv.targets.is_empty() {
         return Err(Exit::usage(
@@ -49,37 +51,38 @@ fn run_fetch_only_inner(
     // A host with no workspace yet preflights nothing, so the gate answers
     // rc 3 instead of an unprivileged state write (round-2 audit,
     // F-R2-C-01).
-    let mut draft: Option<select::SelectionDraft> = None;
-    let probe = match &inv.standalone_root {
-        Some(root) => Ok(root.clone()),
-        None => crate::resolve_root(false, inv.state_dir.as_deref()),
+    let catalog_url = if inv.standalone_root.is_none() {
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
+    } else {
+        None
     };
-    match probe {
-        Ok(root) => {
-            let project = load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-            let graph = Graph::build(&project.topology.records)
-                .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-            let db = RecipeDb::load(&root, graph.records())
-                .map_err(|error| Exit::Usage(error.to_string()))?;
-            let ctx = Ctx {
-                project: &project,
-                graph: &graph,
-                db: &db,
-                user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
-            };
-            // Reference resolution only: the installed world is read after
-            // the gate, and the expansion is finished there (§C.3 amendment
-            // 2026-11-20).
-            // Notes are printed from the FINISHED selection below: a range
-            // clamp is an answer, and the pre-finish draft has not computed
-            // it yet (§C.3).
-            draft = Some(
-                select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
-                    .map_err(|error| error.into_exit())?,
-            );
-        }
-        Err(crate::RootFailure::Usage(message)) => return Err(Exit::Usage(message)),
-        Err(crate::RootFailure::NotFound(_) | crate::RootFailure::NeedsRoot) => {}
+    if catalog_url.is_none() && std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some() {
+        return Err(Exit::usage("a pinned fetch requires recipe_manifest_url"));
+    }
+    let mut draft: Option<select::SelectionDraft> = None;
+    if catalog_url.is_none() {
+        let root = crate::resolve_workspace(inv)?;
+        let project = load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
+        let graph = Graph::build(&project.topology.records)
+            .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))?;
+        let db = RecipeDb::load(&root, graph.records())
+            .map_err(|error| Exit::Usage(error.to_string()))?;
+        let ctx = Ctx {
+            project: &project,
+            graph: &graph,
+            db: &db,
+            user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        };
+        // Reference resolution only: the installed world is read after
+        // the gate, and the expansion is finished there (§C.3 amendment
+        // 2026-11-20).
+        // Notes are printed from the FINISHED selection below: a range
+        // clamp is an answer, and the pre-finish draft has not computed
+        // it yet (§C.3).
+        draft = Some(
+            select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
+                .map_err(|error| error.into_exit())?,
+        );
     }
     // ── privilege gate (contract §B.10; after every usage preflight) ─────
     if let Some(exit) = crate::privilege_gate(
@@ -92,17 +95,48 @@ fn run_fetch_only_inner(
     }
 
     // ── the run's workspace: a mutating run may fetch the store ──────────
-    let root = crate::resolve_workspace_for_run(inv, err)?;
-    let project = load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-    let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-    let db =
-        RecipeDb::load(&root, graph.records()).map_err(|error| Exit::Usage(error.to_string()))?;
+    let catalog = catalog_url
+        .as_deref()
+        .map(crate::catalog::load_for_build)
+        .transpose()
+        .map_err(Exit::Usage)?;
+    let root = if catalog.is_some() {
+        std::path::PathBuf::new()
+    } else {
+        crate::resolve_workspace(inv)?
+    };
+    let mut project = match &catalog {
+        Some(catalog) => catalog.project(&root).map_err(Exit::Usage)?,
+        None => load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?,
+    };
+    let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
+    let mut external = if catalog.is_some()
+        || (inv.standalone_root.is_none() && gsa_model::config::is_flat_recipe_store(&root))
+    {
+        crate::external::plan_project(
+            &project,
+            &root,
+            catalog.as_ref(),
+            &user_sets,
+            inv,
+            &Default::default(),
+            err,
+        )
+        .map_err(|error| error.0)?
+    } else {
+        Default::default()
+    };
+    external.topology(&mut project).map_err(Exit::Usage)?;
+    let graph =
+        Graph::build(&project.topology.records).map_err(|error| Exit::Usage(error.to_string()))?;
+    let db = external
+        .recipe_db(&root, &graph, catalog.as_ref())
+        .map_err(Exit::Usage)?;
     let ctx = Ctx {
         project: &project,
         graph: &graph,
         db: &db,
-        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        user_sets,
     };
     // ── the installed world (§C.3 amendment 2026-11-20) ─────────────────
     // The expansion is intersected with it; an unreadable DB is UNKNOWN
@@ -111,7 +145,7 @@ fn run_fetch_only_inner(
     let (world, installed) = if inv.leaf {
         (None, gsa_install::LocalDb::default())
     } else {
-        match crate::world::InstalledWorld::load(inv, &graph, &db) {
+        match external.installed_world(inv, &graph, &db) {
             Ok((world, local)) => (Some(world), local),
             Err(message) => {
                 return Err(Exit::Refuse(Refusal::noted(
@@ -121,11 +155,12 @@ fn run_fetch_only_inner(
             }
         }
     };
-    let mut selection = match draft {
-        Some(draft) => draft
+    let mut selection = match (&external.catalog_selection, draft) {
+        (Some(selection), _) => selection.clone(),
+        (_, Some(draft)) => draft
             .finish(&ctx, None, world.as_ref())
             .map_err(|error| error.into_exit())?,
-        None => select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
+        (_, None) => select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
             .map_err(|error| error.into_exit())?
             .finish(&ctx, None, world.as_ref())
             .map_err(|error| error.into_exit())?,
@@ -155,6 +190,28 @@ fn run_fetch_only_inner(
         )));
     }
 
+    external.add_prerequisites(&mut selection, &graph);
+    let staged = if (catalog.is_some() || !external.recipes.is_empty()) && !inv.dry_run {
+        external
+            .authorize(&selection, inv, err)
+            .map_err(fetch_startup_refusal)?;
+        Some(
+            crate::catalog::stage(
+                catalog.as_ref(),
+                selection.listed.iter().map(|(_, id)| id.to_string()),
+                &project.topology,
+                &external,
+                (catalog.is_none() && !root.as_os_str().is_empty()).then_some(root.as_path()),
+            )
+            .map_err(fetch_startup_refusal)?,
+        )
+    } else {
+        None
+    };
+    let root = staged
+        .as_ref()
+        .map_or(root.as_path(), |staged| staged.path());
+
     // ── plan rows: `fetch` for candidates, `skip <reason>` for the rest ──
     // Candidacy is the gsa-recipe source classification (owner decision 3:
     // never grep), decided before anything fetches — so a pure-VCS recipe
@@ -170,11 +227,16 @@ fn run_fetch_only_inner(
         let recipe_dir = graph
             .index_of(id.as_str())
             .map(|idx| root.join(&graph.record(idx).path))
-            .unwrap_or_else(|| root.clone());
+            .unwrap_or_else(|| root.to_path_buf());
         let floor_paused =
             gsa_fetch::engine::floor_pause_for(cache.as_deref(), &recipe_dir).is_some();
         let (action, reason) = match db.get(id.as_str()) {
-            Some(meta) => plan_row_for(&meta, &recipe_dir, floor_paused),
+            Some(meta) => plan_row_for(
+                &meta,
+                &recipe_dir,
+                floor_paused,
+                inv.dry_run && (catalog.is_some() || external.recipes.contains_key(id.as_str())),
+            ),
             // No metadata: nothing can be fetched, and the engine will say
             // why (`eval-failed`) — the plan names the same class.
             None => (PlanAction::Skip, "not-a-candidate".to_string()),
@@ -205,7 +267,7 @@ fn run_fetch_only_inner(
             outcome: "planned",
             rc: 0,
         };
-        let record = record::build_fetch_record(
+        let mut record = record::build_fetch_record(
             inv,
             &selection,
             &inv.targets,
@@ -220,6 +282,7 @@ fn run_fetch_only_inner(
             selection.listed.len()
         );
         // A dry-run record mutates nothing: emit renders it, never stores it.
+        record::pin_recipe_replay(&mut record, inv, catalog.as_ref(), &external);
         let rec_state = crate::install::record_state_dir(inv, err);
         record::emit_machine_record(out, &record, &rec_state, err);
         return Ok(outcome.rc);
@@ -228,7 +291,7 @@ fn run_fetch_only_inner(
     // ── the fetches, one verdict row per package in plan order ───────────
     let mut results: Vec<FetchResult> = Vec::new();
     for (_, id) in &selection.listed {
-        let result = gsa_fetch::engine::fetch_recipe(id.as_str(), &root, err);
+        let result = gsa_fetch::engine::fetch_recipe(id.as_str(), root, err);
         // H6: the per-package message — the fetch voice on the human
         // surface, the §D.1 verdict row (byte-stable) in machine mode.
         let _ = write!(
@@ -261,7 +324,7 @@ fn run_fetch_only_inner(
     // §G.1 from the rows: a `failed` fetch row is a run failure (the
     // advisory rule governs BUILD runs — a fetch run's rows ARE its work).
     let outcome = RunOutcome::compute(&outcomes, false, false, false);
-    let record = record::build_fetch_record(
+    let mut record = record::build_fetch_record(
         inv,
         &selection,
         &inv.targets,
@@ -270,6 +333,7 @@ fn run_fetch_only_inner(
         outcomes,
         &outcome,
     );
+    record::pin_recipe_replay(&mut record, inv, catalog.as_ref(), &external);
     let named: Vec<RecipeId> = selection
         .listed
         .iter()
@@ -291,6 +355,13 @@ fn run_fetch_only_inner(
     Ok(outcome.rc)
 }
 
+fn fetch_startup_refusal(message: String) -> Exit {
+    Exit::Refuse(Refusal::noted(
+        RefusalClass::StartupRefused,
+        vec![format!("gsa: {message}")],
+    ))
+}
+
 /// The plan row of one recipe: `skip <reason>` for a non-candidate
 /// (`vcs-only`, `not-a-candidate`), `fetch ok` for a candidate, and
 /// `fetch local-source-missing` when a declared local source is absent —
@@ -309,8 +380,9 @@ fn plan_row_for(
     meta: &gsa_recipe::RecipeMeta,
     recipe_dir: &std::path::Path,
     floor_paused: bool,
+    metadata_only: bool,
 ) -> (PlanAction, String) {
-    if !meta.missing_local_sources(recipe_dir).is_empty() {
+    if !metadata_only && !meta.missing_local_sources(recipe_dir).is_empty() {
         return (
             PlanAction::Fetch,
             verdict::REASON_LOCAL_SOURCE_MISSING.to_string(),

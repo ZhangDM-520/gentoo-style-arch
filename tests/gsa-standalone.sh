@@ -281,7 +281,7 @@ if [ -z "$only" ] || [ "$only" = f ]; then
         mkdir -p "$ws" "$repo/lib" "$repo/config"
         printf '#!/usr/bin/env bash\n# fixture shared PGO gate\n' >"$repo/lib/pgo.sh"
         printf '#!/bin/sh\n# fixture cups-config shim\n' >"$repo/lib/cups-config"
-        : >"$repo/config/topology.conf"
+        printf 'version = 1\n' >"$repo/config/recipe-store.toml"
         conf_f="$fixture/f/gsa.conf"
         printf 'project=%s\n' "$repo" >"$conf_f"
         make_recipe "$fixture/f/shared/solo-recipe" solo-recipe

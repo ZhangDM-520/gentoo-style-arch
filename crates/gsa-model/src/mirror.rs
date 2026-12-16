@@ -54,7 +54,7 @@ pub fn mirror_state(path: &Path) -> MirrorState {
         // identity: the mirrors are build-user data and the pass runs as
         // root, so git's `dubious ownership` guard refuses them — EXCEPT when
         // `SUDO_UID` is set and matches the owner (measured 2026-11-15).
-        // Without this, `sudo -i gsa -Sy` and `sudo -i gsa -Md --fix` would
+        // Without this, `sudo -i gsa -Syu` and `sudo -i gsa -Md --fix` would
         // report EVERY healthy mirror unusable and then "repair" them all.
         // The flag is scoped to this one read-only invocation.
         .arg("-c")

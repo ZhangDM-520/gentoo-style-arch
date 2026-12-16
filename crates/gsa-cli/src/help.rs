@@ -35,7 +35,6 @@ pub(crate) const ENV_INPUTS: &[(&str, &str)] = &[
     ("GSA_CONF_DIR", "use one directory for gsa.conf and per-compiler makepkg config"),
     ("GSA_STATE_DIR", "default for --state-dir"),
     ("GSA_BUILD_DIR", "default for --build-dir; also suppresses its prompt"),
-    ("GSA_RECIPES_DIR", "redirects the canonical recipe store (gsa.conf `recipe_dir`; default: the build user's ~/.local/share/gsa/recipes — never below the state root)"),
     ("GSA_RECIPE_CHECKOUT", "the recipe repository checkout the real-tree checks read (absolute or ~/… path; unset on an engine-only checkout, where those checks skip loudly)"),
     ("GSA_LANES", "default for --lanes (the flag beats it)"),
     ("GSA_JOBS", "default for --jobs (the flag beats it)"),
@@ -47,6 +46,8 @@ pub(crate) const ENV_INPUTS: &[(&str, &str)] = &[
         "GSA_TARGET_CPU",
         "CPU tuning passed through to recipes (the engine reads nothing; a resume preserves it)",
     ),
+    ("GSA_RECIPE_CATALOG_SHA256", "replay the recorded catalog digest"),
+    ("GSA_OFFICIAL_RECIPE_PINS", "replay official package bases at recorded Git commits"),
     ("GSA_VCS_SKIP_TOLERANCE", "the --skip waive threshold (the flag beats it)"),
     ("NO_COLOR", "disable colour when non-empty; explicit --color takes precedence"),
     ("CI", "suppress prompts when non-empty and set to a value other than 0 or false"),
@@ -90,7 +91,7 @@ run as the build user, and -Mm requires the build user (§B.10).",
             ("gsa -Qg [name…]", "groups/sets and their members (all with counts by default)"),
             ("gsa -Ql <ref…>", "list package files (pacman -Ql)"),
             ("gsa -Qo <path…>", "find the package owning a file (pacman -Qo)"),
-            ("gsa -Qu", "stale set: recipes whose tracked version moved past what is installed (or newest built instance if uninstalled)"),
+            ("gsa -Qu", "list updates for installed GSA-owned packages"),
             ("gsa -Qb [ref…]", "list retained archives from the binpkg index"),
             ("gsa -Qp <archive…>", "check package metadata, hash and size against the binpkg index"),
             ("gsa -Qd [<pkgname>…]", "show GSA ownership and runtime dependency chains"),
@@ -107,10 +108,10 @@ run as the build user, and -Mm requires the build user (§B.10).",
             ("gsa -Sc …", "prune build trees and archives, then build + install"),
             ("gsa -S --dry-run <targets…> [ranges…]", "build-order plan without building"),
             ("gsa -Sl [targets…] [ranges…]", "list the selection in build order with range indices (-Bl also works)"),
-            ("gsa -Sw <targets…> [ranges…]", "fetch and verify sources only (accepts --state-dir PATH and --toolchain gcc|clang)"),
+            ("gsa -Sw <targets…> [ranges…]", "fetch and verify sources only"),
             ("gsa -Sy [--config PATH]", "refresh pacman sync databases"),
             ("gsa -Su [targets…] [ranges…]", "check and rebuild stale GSA recipes without refreshing pacman"),
-            ("gsa -Syu [targets…] [ranges…]", "upgrade Arch, then check GSA rebuilds when using a recipe catalog"),
+            ("gsa -Syu [targets…] [ranges…]", "upgrade Arch, then check managed rebuilds"),
         ],
     },
     Section {
@@ -152,7 +153,7 @@ run as the build user, and -Mm requires the build user (§B.10).",
         head: "Selection targets (contract §C; exact lookup only — a typo is never auto-corrected):",
         blocks: &[
             ("recipe id", "mesa-git"),
-            ("recipe path", "packages/git/mesa-git"),
+            ("recipe path", "packages/mesa-git"),
             ("case-variant id", "Mesa-Git (matched and announced)"),
             ("snapshot alias", "<id>-snapshot for a recipe whose primary VCS source is commit-pinned"),
             ("pacman pkgname", "zen-browser (split outputs included; announced)"),
@@ -162,7 +163,7 @@ run as the build user, and -Mm requires the build user (§B.10).",
         ],
     },
     Section {
-        head: "Selection includes transitive consumers with installed outputs. -Sl reports skipped consumers.
+        head: "Selection includes transitive consumers with current GSA ownership. -Sl reports skipped consumers.
 
 Long modifiers (contract §B.8). A build run accepts:",
         blocks: &[
@@ -196,7 +197,7 @@ Install modifiers (-S and -U):",
                 "the target pacman.conf — its DBPath is the database every gate reads and the transaction writes",
             ),
             ("--no-register-ignorepkg", "skip the dynamic IgnorePkg registration, loudly"),
-            ("--aur-pin BASE=COMMIT", "approve an exact AUR revision for -S (repeatable)"),
+            ("--aur-pin BASE=COMMIT", "approve an exact AUR revision for -S or -Sw (repeatable)"),
             (
                 "--with PKG",
                 "add a repo package to the -S install step that needs it for ABI compatibility (repeatable or comma-separated)",
@@ -432,7 +433,6 @@ mod tests {
             "GSA_CONF_DIR",
             "GSA_STATE_DIR",
             "GSA_BUILD_DIR",
-            "GSA_RECIPES_DIR",
             "GSA_RECIPE_CHECKOUT",
             "GSA_LANES",
             "GSA_JOBS",
@@ -441,6 +441,8 @@ mod tests {
             "GSA_CPU_THREADS",
             "GSA_MEMORY_GIB",
             "GSA_TARGET_CPU",
+            "GSA_RECIPE_CATALOG_SHA256",
+            "GSA_OFFICIAL_RECIPE_PINS",
             "GSA_VCS_SKIP_TOLERANCE",
             "NO_COLOR",
             "CI",
@@ -512,7 +514,7 @@ mod tests {
         );
         assert!(
             rendered.contains("installed") && rendered.contains("-Qu"),
-            "-Qu must describe installed-first stale semantics"
+            "-Qu must describe managed updates"
         );
     }
 }

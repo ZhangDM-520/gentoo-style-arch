@@ -30,16 +30,14 @@ set -euo pipefail
 #      for llvm-git re-runs check_rustc_sanity BEFORE anything else dispatches;
 #      a failing probe with no remediation chain stops dispatch, drains
 #      in-flight lanes, exits non-zero.
-#   D. Repo policy: config/topology.conf declares mold-git's rust-git edge and
+#   D. Repo policy: the resolved topology declares mold-git's rust-git edge and
 #      the llvm-git / rust-git abi=must batch tags, read through the engine's
 #      `gsa -Qt` data channel (§B.3), and a bare-name selection orders the
 #      anchor before its consumer (record `order` scalar, §H.2).
 #   E. Non-ABI tags: app-cluster/version-sync-only records keep the ABI
 #      severity result at `none` at the real-build gate (the -S run succeeds).
 #   F. Grouping policy: the committed topology's group discipline
-#      (AGENTS.md rule 21) — raw-record reads of
-#      ${1:-$root/config/topology.conf}; engine-independent, unchanged from
-#      the fish era.
+#      (AGENTS.md rule 21) over resolved records or a supplied fixture file.
 #   G. ABI-drift gate at the §E.2 decision seam (`gsa --install-decide`):
 #      a provider whose soname-provides set moves against the installed stock
 #      package's provides refuses naming the drifted surface, and the refusal
@@ -680,7 +678,7 @@ $FIXTURE_OUTPUT"
 # ─── B5/B6. anchored batches: one batch per anchor, never one per severity ──
 # The promise's shape (gsa-recipe docs/maintainer-guide.md "Updating coupled stacks":
 # "every abi-tagged package that transitively depends on a selected anchor";
-# config/topology.conf: "a batch anchor is an abi=must package with no
+# the resolved graph: "a batch anchor is an abi=must package with no
 # abi-tagged dependency") in two INDEPENDENT stacks — llvm-git→rust-git and
 # qt5-base-git→{qt5-a,qt5-b}, the real topology's three-anchor shape in
 # miniature. A severity bucket would treat all four abi=must records as one
@@ -937,8 +935,7 @@ EOF
 # rust-git because its edge record was empty. Read-only against the committed
 # topology through the engine's `-Qt` data channel (§B.3) — every record is
 # id|path|groups|edges|tags, so field 4 is the edge list and field 5 the
-# batch tags. Tooling must never parse config/ directly; section F does, and
-# deliberately so (it pins the RECORD SHAPE policy, not the data channel).
+# batch tags. Section F reuses these records unless given a fixture file.
 (
     set -euo pipefail
     export GSA_STATE_DIR="$fixture/state-topo"
@@ -947,6 +944,7 @@ EOF
     [ "$FIXTURE_RC" -eq 0 ] ||
         fail "D: gsa -Qt failed on the committed config: $FIXTURE_OUTPUT"
     topo_out=$FIXTURE_OUTPUT
+    printf '%s\n' "$topo_out" >"$fixture/resolved-topology"
     mold_edges=$(awk -F'|' '$1 == "mold-git" { print $4 }' <<<"$topo_out")
     [ -n "$mold_edges" ] || fail "D: no mold-git record in the -Qt output"
     grep < <(tr ',' '\n' <<<"$mold_edges") -qx 'rust-git' ||
@@ -977,6 +975,7 @@ EOF
     # rust-git is installed, so the consumer expansion (and the wave) can
     # carry it (§C.3 amendment 2026-11-20).
     db_entry "$dir_d/db" rust-git 1-1
+    GSA_FAKE_DB_PATH="$dir_d/db" fixture_owners "$GSA_STATE_DIR"
     run_engine "$dir_d" -B --dry-run llvm-git
     [ "$FIXTURE_RC" -eq 0 ] ||
         fail "D: dry run of bare llvm-git failed:
@@ -1053,14 +1052,9 @@ $FIXTURE_OUTPUT"
 #      discipline the audit lint checks);
 #   d. every group named in a record is one of the six roster names, and
 #      build-tools is always dual with core.
-# The checks read the topology RECORDS themselves — the raw
-# id|path|groups|edges[|tags] lines of ${1:-$root/config/topology.conf} — so
-# each assertion below owns its own failure message and the optional $1 lets
-# a falsification run point them at a scratch copy with one flipped record
-# (the repo config is never written). D reads the engine's normalized -Qt
-# view; F deliberately reads the two record fields the policy names: groups
-# and edges. Engine-independent: unchanged through the flip.
-topo_conf=${1:-$root/config/topology.conf}
+# Check the same resolved records as D. An explicit file still exercises
+# policy against intentionally malformed input.
+topo_conf=${1:-$fixture/resolved-topology}
 [[ -f $topo_conf ]] || fail "F: topology file not found: $topo_conf"
 
 # A record is exactly id|path|groups|edges[|tags]; reject any other shape so
@@ -1474,7 +1468,7 @@ $(cat "$GSA_FAKE_PACMAN_CONF_LOG")"
         add_meta_package "$dir_h" "h-prov$n" ''
         set_topology_record "$dir_h" "h-prov$n" git '' ''
         {
-            printf 'pkgbase = h-drift-%s\n' "$flavor"
+            printf 'pkgbase = h-drift-%s\npkgver = 1\npkgrel = 1\n' "$flavor"
             printf 'pkgname = h-drift-%s\n' "$flavor"
             printf '\tprovides = libp%d.so\n' "$n"
         } >"$dir_h/packages/h-prov$n/.SRCINFO"
@@ -1504,8 +1498,8 @@ $(cat "$GSA_FAKE_PACMAN_CONF_LOG")"
             printf '\tdepends = libp2.so\n'
             printf '\tdepends = libp3.so\n'
         } >"$dir_h/packages/$id/.SRCINFO"
-        printf '%s|packages/%s|git|%s|abi=must\n' \
-            "$id" "$id" "$member_edges" >>"$dir_h/config/topology.conf"
+        sed -i '1a pkgver = 1\npkgrel = 1' "$dir_h/packages/$id/.SRCINFO"
+        set_topology_record "$dir_h" "$id" git "$member_edges" abi=must
         members+=("$id")
     done
 

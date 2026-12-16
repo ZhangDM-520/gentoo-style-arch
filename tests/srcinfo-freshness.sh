@@ -14,7 +14,7 @@ set -euo pipefail
 #
 # The recipe list comes from `gsa -Qt`, the engine's topology data channel
 # (docs/gsa-contract.md §B.3: one resolved record per package,
-# id|path|groups|edges|tags), which resolves config/topology.conf — the only
+# id|path|groups|edges|tags), which resolves the recipe manifests — the only
 # place that binds a package id to a recipe path — so a new recipe is covered
 # without touching this file. Read-only: each recipe is generated into
 # $TMPDIR and diffed, never written to.
@@ -221,15 +221,7 @@ fi
 (
 # ─── A build run never rewrites the committed .SRCINFO (engine-side half of
 # the non-mutation invariant above) ────────────────────────────────────────
-# The refresh-fail section is fish-driven: the NATIVE engine has no
-# version-sync / `--printsrcinfo` refresh step (crates/gsa-build lane.rs
-# names version-sync as a later landing), so the refresh attempt and its
-# twice-surfaced failure have no gsa expression today. What IS
-# engine-expressible is the non-mutation half, pinned here through the
-# row-target spelling `gsa -B --leaf --intensity low s1` (§B.5/§B.8): a
-# build run leaves the committed .SRCINFO byte-identical, stages no scratch,
-# and attempts no refresh at all — the recorded engine gap made observable,
-# so a future version-sync landing must re-split this fixture loudly.
+# Build without a provider sync and verify the original metadata remains intact.
 fail() {
     printf '\nFAIL: %s\n' "$*" >&2
     exit 1
@@ -245,7 +237,7 @@ arch=(any)
 source=("https://example.invalid/s1-static.tar.gz")
 sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
 EOF
-printf 's1|packages/stable/s1|stable|\n' >>"$dir/config/topology.conf"
+set_topology_record "$dir" s1 stable '' '' packages/stable/s1
 printf 'pkgbase = s1\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = s1\n' \
     >"$dir/packages/stable/s1/.SRCINFO"
 cp -- "$dir/packages/stable/s1/.SRCINFO" "$dir/pre-SRCINFO"
@@ -272,7 +264,7 @@ PATH="$dir/bin:$PATH" \
     GSA_FAKE_DIR="$dir/fake" \
     GSA_CPU_THREADS=4 \
     GSA_MEMORY_GIB=8 \
-    run_engine "$dir" -B --leaf --intensity low s1
+    run_engine "$dir" -B --no-sync --leaf --intensity low s1
 output=$FIXTURE_OUTPUT
 ((FIXTURE_RC == 0)) || fail "build-nonmut: the build run did not succeed (rc=$FIXTURE_RC):
 $output"

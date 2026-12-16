@@ -102,7 +102,7 @@ pub struct DecisionContext {
     /// key is then the name the seam CAN name, never a dropped repair.
     pub recipe_of_name: std::collections::BTreeMap<String, String>,
     /// Workspace recipe OUTPUT names (`pkgbase` + `pkgname`s of every
-    /// committed recipe). The ABI gate's class split (§E.3): a pinner whose
+    /// committed recipe, restricted to selected external outputs). The ABI gate's class split (§E.3): a pinner whose
     /// name is a workspace output stays with the consumer logic — only
     /// out-of-tree pinners are `abi-stock-pinner`.
     pub workspace_names: std::collections::BTreeSet<String>,
@@ -937,7 +937,7 @@ fn plan(candidates: &[Candidate], ctx: &DecisionContext, db: &LocalDb) -> Result
         .iter()
         .filter(|m| m.src_err.is_none() && m.parked_reason.is_none())
         .filter_map(|m| m.pkginfo.as_ref())
-        .flat_map(|p| [p.pkgbase.clone(), p.pkgname.clone()])
+        .map(|p| p.pkgname.clone())
         .collect();
     // Shipped bytes of the non-parked set (`F-INS-08`): only non-parked,
     // gate-1-surviving candidates supply bytes at transaction time.
@@ -1703,10 +1703,20 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
             let mut install_names: Vec<String> = Vec::new();
             let mut keep_names: Vec<String> = Vec::new();
             for group in &accepted {
-                let established = names_for_archive(
-                    group.pkginfo.as_ref(),
-                    group.candidate.recipe_dir.as_deref(),
-                )?;
+                // Attribute each filtered output to its own transaction role.
+                // Its base may name a different, even unselected, package.
+                let established = if run.outputs.is_some() {
+                    let info = group
+                        .pkginfo
+                        .as_ref()
+                        .ok_or("missing selected output metadata")?;
+                    vec![info.pkgname.clone()]
+                } else {
+                    names_for_archive(
+                        group.pkginfo.as_ref(),
+                        group.candidate.recipe_dir.as_deref(),
+                    )?
+                };
                 let installs = group.rows.iter().any(|r| r.decision == Decision::Install);
                 for name in established {
                     if !names.contains(&name) {
@@ -1777,6 +1787,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
         archives: install_archives,
         pacman_args: run.pacman_args.clone(),
         repairs: plan.repairs.clone(),
+        ownership: Some((run.run_id.clone(), ownership)),
     });
     // Rule 9's complement: the before-ordering stands, but a transaction that
     // did not succeed must never leave names registered that it never
@@ -1816,13 +1827,6 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
     // failure is loud but never aborts a landed transaction: the wave
     // planner fails toward whole-closure on missing records (never under).
     if outcome == TxnOutcome::Ok {
-        managed::record_landed(
-            &run.state_dir,
-            &db_root,
-            ownership,
-            &run.run_id,
-            &mut std::io::stderr(),
-        );
         for group in &plan.candidates {
             if !group.rows.iter().any(|r| r.decision == Decision::Install) {
                 continue;

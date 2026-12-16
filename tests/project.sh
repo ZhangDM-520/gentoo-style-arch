@@ -288,11 +288,12 @@ if [[ -n $root ]]; then
     [[ $(nonrow_lines <<<"$FIXTURE_OUTPUT") != *'mesa-git'* ]] ||
         fail "the exact recipe ID was not resolved silently: $FIXTURE_OUTPUT"
 
-    run_engine "$root" -Sl --leaf packages/git/mesa-git
-    [ "$FIXTURE_RC" = 0 ] || fail "the recipe path packages/git/mesa-git was refused: $FIXTURE_OUTPUT"
+    mesa_path=$(awk -F'|' '$1 == "mesa-git" {print $2}' "$fixture/ref-topo.out")
+    run_engine "$root" -Sl --leaf "$mesa_path"
+    [ "$FIXTURE_RC" = 0 ] || fail "the recipe path $mesa_path was refused: $FIXTURE_OUTPUT"
     [[ $(listing_rows <<<"$FIXTURE_OUTPUT") == 'mesa-git' ]] ||
         fail "the recipe path resolved to '$(listing_rows <<<"$FIXTURE_OUTPUT")'"
-    [[ $(nonrow_lines <<<"$FIXTURE_OUTPUT") != *'packages/git/mesa-git'* ]] ||
+    [[ $(nonrow_lines <<<"$FIXTURE_OUTPUT") != *"$mesa_path"* ]] ||
         fail "the exact recipe path was not resolved silently: $FIXTURE_OUTPUT"
 
     # a mistyped option is a usage error naming the flag (§G.1). gsa offers
@@ -347,6 +348,12 @@ if [[ -n $root ]]; then
 (
     set -euo pipefail
 
+    # Seed prerequisite outputs as stock so the plan tests range anchors
+    # independently of the machine's installed package set.
+    run_engine "$root" -Qt
+    mapfile -t prerequisites < <(cut -d'|' -f1 <<<"$FIXTURE_OUTPUT")
+    fixture_installed "$fixture/range" "${prerequisites[@]}"
+    export PATH="$fixture/range/bin:$PATH"
     run_engine "$root" -Sl @git
     [ "$FIXTURE_RC" = 0 ] || fail "the @git listing failed: $FIXTURE_OUTPUT"
     git_rows=$(listing_rows <<<"$FIXTURE_OUTPUT" | wc -l)
@@ -479,6 +486,7 @@ if [[ -n $root ]]; then
     # §C.3 amendment 2026-11-20: the expansion is intersected with the
     # installed world. Fabricate a DB holding exactly the derived closure, so
     # this fixture pins the RULE and never this host's install state.
+    export GSA_STATE_DIR="$fixture/exp-state"
     fixture_installed "$fixture/exp-db"
     export PATH="$fixture/exp-db/bin:$PATH"
 
@@ -490,6 +498,7 @@ if [[ -n $root ]]; then
         mkdir -p "$fixture/exp-db/db/local"
         # shellcheck disable=SC2086 # ids are whitespace-free by construction
         fixture_installed "$fixture/exp-db" $expected
+        fixture_owners "$GSA_STATE_DIR"
 
         run_engine "$root" -Sl "$target"
         [ "$FIXTURE_RC" = 0 ] || fail "the listing of $target failed: $FIXTURE_OUTPUT"
@@ -519,7 +528,7 @@ if [[ -n $root ]]; then
         want=$(printf '%s\n' "$expected" | grep -vx -- "$skipped" | sort)
         [ "$got" = "$want" ] ||
             fail "a bare $target expanded to an uninstalled consumer [$skipped] (issue #5)"
-        [[ $FIXTURE_OUTPUT == *"Not expanded on a run (1 consumer(s) not installed): $skipped"* ]] ||
+        [[ $FIXTURE_OUTPUT == *"Not expanded on a run (1 consumer(s) without current GSA ownership): $skipped"* ]] ||
             fail "the listing does not name the skipped consumer $skipped: $FIXTURE_OUTPUT"
         run_engine "$root" -Sl "$target" "$skipped"
         [ "$FIXTURE_RC" = 0 ] || fail "naming $skipped failed: $FIXTURE_OUTPUT"
@@ -558,26 +567,16 @@ if [[ -n $root ]]; then
     # it symmetrically, so the two sets cannot drift and stay "accidentally
     # equal".
     mapfile -t topo_paths < <(cut -d'|' -f2 "$fixture/topo.out" | sort)
+    depth=2
     mapfile -t recipe_paths < <(
         cd "$root" || exit 1
-        find packages -mindepth 3 -maxdepth 3 -name .SRCINFO |
+        find packages -mindepth "$depth" -maxdepth "$depth" -name .SRCINFO |
             sed 's|/\.SRCINFO$||' | sort
     )
     recipes=${#recipe_paths[@]}
     [ "$recipes" -gt 0 ] || fail "no recipe .SRCINFO files found under $root/packages"
 
-    # Recipes deliberately out of scope: present on disk WITH their .SRCINFO
-    # (so a deliberate invocation can still build them) but carrying no
-    # enabled topology record. This is a decision list, not a parsed one:
-    # deriving exclusions from `# id|...` comment syntax would make an
-    # accidental comment-out look sanctioned. Each entry duplicates the
-    # dated decision recorded beside the commented-out record in
-    # config/topology.conf, and every drift between the two is loud in
-    # exactly one direction (re-enable -> "both excluded and in the
-    # topology"; drop the entry -> "neither in the topology nor excluded";
-    # add a new excluded recipe without an entry -> same).
-    excluded_paths=$'packages/deprecated/shelly'
-
+    excluded_paths=''
     declare -A topo_set=() recipe_set=() excluded_set=()
     for p in "${topo_paths[@]}"; do topo_set["$p"]=1; done
     for p in "${recipe_paths[@]}"; do recipe_set["$p"]=1; done
@@ -603,11 +602,8 @@ if [[ -n $root ]]; then
     [[ ${#unaccounted[@]} -eq 0 ]] ||
         fail "recipe dirs neither in the topology nor excluded: ${unaccounted[*]} - an accidental comment-out looks exactly like this"
 
-    # config/ holds exactly the three files the engine reads: topology.conf
-    # (THE topology source), build-defaults.conf, and abi-exclusions.conf.
-    # A `gsa -Sl` run already proved they load; only the directory's contents
-    # need checking here.
-    expected_files=(abi-exclusions.conf build-defaults.conf topology.conf)
+    marker=recipe-store.toml
+    expected_files=(abi-exclusions.conf build-defaults.conf "$marker")
     mapfile -t config_files < <(
         find "$root/config" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort
     )
@@ -651,18 +647,13 @@ fi
     make_workspace "$ws" 1 2 low
     add_package "$ws" versioned "$gsa_meta_any" misc
 
-    # the line of a record in the loader's source — the loader names it
-    record_line() {
-        awk -v id="$1" 'index($0, id "|") == 1 { print NR; exit }' "$ws/config/topology.conf"
-    }
     assert_refused() { # description record-id expected-needles...
-        local desc=$1 what=$2 line needle
+        local desc=$1 what=$2 needle
         shift 2
-        line=$(record_line "$what")
         [ "$FIXTURE_RC" = 2 ] ||
             fail "$desc must break the command as a usage error (§G.1), got $FIXTURE_RC: $FIXTURE_OUTPUT"
-        [[ $FIXTURE_OUTPUT == *"config/topology.conf:$line"* ]] ||
-            fail "$desc does not name the offending line $line: $FIXTURE_OUTPUT"
+        [[ $FIXTURE_OUTPUT == *"packages/$what/gsa.toml"* ]] ||
+            fail "$desc does not name the offending declaration $what: $FIXTURE_OUTPUT"
         for needle in "$@"; do
             [[ $FIXTURE_OUTPUT == *"$needle"* ]] ||
                 fail "$desc does not name '$needle': $FIXTURE_OUTPUT"
@@ -696,7 +687,8 @@ fi
     # a structurally malformed record breaks EVERY command — listing, query
     # and build — naming the offending record and its line (§C.5)
     set_topology_record "$ws" versioned misc ''
-    printf 'broken|only-two-fields\n' >>"$ws/config/topology.conf"
+    add_package "$ws" broken
+    printf 'broken|only-two-fields\n' >>"$ws/packages/broken/gsa.toml"
     run_engine "$ws" -Sl
     assert_refused 'a malformed topology record (listing)' broken \
         'broken|only-two-fields'
@@ -726,6 +718,8 @@ fi
     # amendment 2026-11-20: the expansion is intersected with the installed
     # world). The skip half below uninstalls one on purpose.
     fixture_installed "$fixture/expansion" x c1 c2
+    export GSA_STATE_DIR="$fixture/expansion/state"
+    fixture_owners "$GSA_STATE_DIR"
     export PATH="$fixture/expansion/bin:$ws/bin:$PATH"
     # the fixture's build-order edges (consumer prereq) — the derivation
     # source for every expected set below
@@ -751,7 +745,7 @@ fi
     [ "$FIXTURE_RC" = 0 ] || fail "a2: listing of x failed: $FIXTURE_OUTPUT"
     [ "$(listing_rows <<<"$FIXTURE_OUTPUT" | tr '\n' ' ')" = 'x c1 ' ] ||
         fail "a2: x selected [$(listing_rows <<<"$FIXTURE_OUTPUT" | tr '\n' ' ')], want [x c1] — c2 is installed nowhere"
-    [[ $FIXTURE_OUTPUT == *'Not expanded on a run (1 consumer(s) not installed): c2'* ]] ||
+    [[ $FIXTURE_OUTPUT == *'Not expanded on a run (1 consumer(s) without current GSA ownership): c2'* ]] ||
         fail "a2: the listing does not name the skipped consumer c2: $FIXTURE_OUTPUT"
     run_engine "$ws" -B --dry-run x
     [ "$FIXTURE_RC" = 0 ] || fail "a2: dry run of x failed: $FIXTURE_OUTPUT"
@@ -945,6 +939,8 @@ fi
     # The diamond is INSTALLED (§C.3 amendment 2026-11-20): expansion is
     # intersected with the installed world.
     fixture_installed "$fixture/expansion-order" d m1 m2 top
+    export GSA_STATE_DIR="$fixture/expansion-order/state"
+    fixture_owners "$GSA_STATE_DIR"
     export PATH="$fixture/expansion-order/bin:$ws/bin:$PATH"
     edges="$fixture/expansion-order/edges"
     printf 'm1 d\nm2 d\ntop m1\ntop m2\n' >"$edges"
@@ -1271,6 +1267,7 @@ EOF
     for id in lib app; do
         printf "pkgver=1.0.0\npkgrel=1\narch=(any)\nsource=('https://example.invalid/%s-1.0.0.tar.gz')\nsha256sums=('SKIP')\n" "$id" \
             >"$ws/packages/$id/PKGBUILD"
+        printf "source = https://example.invalid/%s-1.0.0.tar.gz\n" "$id" >>"$ws/packages/$id/.SRCINFO"
     done
     cat >"$ws/bin/makepkg" <<'EOF'
 #!/usr/bin/env bash

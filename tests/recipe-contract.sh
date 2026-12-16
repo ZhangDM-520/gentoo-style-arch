@@ -135,7 +135,7 @@ write_srcinfo() {
     local dir=$1 base=$2
     shift 2
     {
-        printf 'pkgbase = %s\n' "$base"
+        printf 'pkgbase = %s\npkgver = 1.0.0\npkgrel = 1\n' "$base"
         printf 'pkgname = %s\n' "$base"
         local name
         for name in "$@"; do
@@ -160,11 +160,12 @@ write_srcinfo() {
     printf '\tprovides = meson\n' >>"$ws/packages/prov-git/.SRCINFO"
     write_srcinfo "$ws/packages/consumer-git" consumer-git
     printf '\tmakedepends = meson>=1.8\n' >>"$ws/packages/consumer-git/.SRCINFO"
+    echo 'external = ["meson"]' >>"$ws/packages/consumer-git/gsa.toml"
     write_srcinfo "$ws/packages/libs-git" libs-git
 
     lint "$ws" provides-versioning
     if ((FIXTURE_RC != 0)); then
-        fail "A: --qa-check must stay report-only while findings exist (rc=$FIXTURE_RC)"
+        fail "A: --qa-check must stay report-only while findings exist (rc=$FIXTURE_RC) $FIXTURE_OUTPUT"
     fi
     grep -Fq "provides-versioning: prov-git: unversioned provide 'meson' cannot satisfy 'meson>=1.8' (required by consumer-git) — version it as provides=('meson=\${pkgver}')" \
         <<<"$FIXTURE_OUTPUT" ||
@@ -211,6 +212,7 @@ write_srcinfo() {
     printf '\tprovides = stocklib\n' >>"$ws/packages/swap-git/.SRCINFO"
     printf '\tconflicts = stocklib\n' >>"$ws/packages/swap-git/.SRCINFO"
     printf '\tmakedepends = stocklib>=2\n' >>"$ws/packages/consumer-git/.SRCINFO"
+    sed -i 's/\["meson"\]/["meson","stocklib"]/' "$ws/packages/consumer-git/gsa.toml"
     write_srcinfo "$ws/packages/map-git" map-git
     printf '\tprovides = map\n' >>"$ws/packages/map-git/.SRCINFO"
     write_srcinfo "$ws/packages/compat" compat compat-b
@@ -223,7 +225,7 @@ write_srcinfo() {
     printf '\tprovides = libgl\n' >>"$ws/packages/virt/.SRCINFO"
 
     lint "$ws" provides-versioning
-    ((FIXTURE_RC == 0)) || fail "A: Q8 red case must stay report-only (rc=$FIXTURE_RC)"
+    ((FIXTURE_RC == 0)) || fail "A: Q8 red case must stay report-only (rc=$FIXTURE_RC) $FIXTURE_OUTPUT"
     for pair in "swap-git: stocklib" "map-git: map" "compat: compat" "cross: compat-b"; do
         id=${pair%%: *}
         name=${pair#*: }
@@ -313,16 +315,13 @@ write_srcinfo() {
     ws=$tmp/audit-unlintable-ws
     make_workspace "$ws" 1 2 low
     add_package "$ws" nosrc
+    rm "$ws/packages/nosrc/.SRCINFO"
     run_engine "$ws" -Ma
-    ((FIXTURE_RC == 0)) ||
-        fail "D2: -Ma is report-only (rc=$FIXTURE_RC): $FIXTURE_OUTPUT"
-    grep -Fq 'recipe-contract unlintable: nosrc' <<<"$FIXTURE_OUTPUT" ||
-        fail "D2: a recipe with no .SRCINFO must be reported unlintable, got: $FIXTURE_OUTPUT"
-    grep -Fq 'no committed .SRCINFO' <<<"$FIXTURE_OUTPUT" ||
-        fail "D2: the row must say what is missing, got: $FIXTURE_OUTPUT"
+    [[ $FIXTURE_RC == 2 && $FIXTURE_OUTPUT == *"nosrc/.SRCINFO"* ]] || fail "D2: incomplete recipe was not identified: $FIXTURE_OUTPUT"
     # With the metadata committed the row disappears (red/green).
     write_srcinfo "$ws/packages/nosrc" nosrc
     run_engine "$ws" -Ma
+    ((FIXTURE_RC == 0)) || fail "D2: valid metadata refused: $FIXTURE_OUTPUT"
     case $FIXTURE_OUTPUT in
     *'unlintable: nosrc'*) fail "D2: a committed .SRCINFO must clear the unlintable row: $FIXTURE_OUTPUT" ;;
     esac
@@ -407,7 +406,7 @@ fi
 pkgbase=base-only
 pkgname=(rec-a-out)
 EOF
-    printf 'pkgbase = base-only\npkgname = rec-a-out\n' >"$ws/packages/rec-a/.SRCINFO"
+    printf 'pkgbase = base-only\npkgver = 1.0.0\npkgrel = 1\npkgname = rec-a-out\n' >"$ws/packages/rec-a/.SRCINFO"
 
     # assert_rec_a_only LABEL — the run selected exactly recipe rec-a.
     assert_rec_a_only() {

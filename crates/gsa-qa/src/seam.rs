@@ -17,7 +17,7 @@ use crate::{registry, Scope, Severity};
 /// findings ARE refusals (§G.1's refusal class).
 pub fn run_qa_check(
     argv: &[String],
-    root: &Path,
+    root: Result<&Path, &str>,
     installed: &[QaInstalled],
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -40,6 +40,13 @@ pub fn run_qa_check(
         return 2;
     };
 
+    let root = match root {
+        Ok(root) => root,
+        Err(message) => {
+            let _ = writeln!(err, "gsa: {message}");
+            return 2;
+        }
+    };
     let workspace = match load_workspace(root) {
         Ok(workspace) => workspace,
         Err(message) => {

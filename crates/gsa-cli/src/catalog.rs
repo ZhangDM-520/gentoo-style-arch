@@ -9,8 +9,23 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use gsa_model::RecipeId;
+use gsa_topo::UpdateMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// An explicit catalog takes precedence over a development workspace.
+pub(crate) fn manifest_url() -> Result<Option<String>, String> {
+    let cfg = gsa_model::config::load()?;
+    if cfg.recipe_manifest_url.is_some() {
+        return Ok(cfg.recipe_manifest_url);
+    }
+    if cfg.project.is_some() || crate::cwd_workspace().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(
+        gsa_model::config::DEFAULT_RECIPE_MANIFEST_URL.to_owned(),
+    ))
+}
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(3600);
@@ -31,14 +46,6 @@ pub(crate) struct Entry {
     bundle: Bundle,
     pub update_mode: UpdateMode,
     pub stock: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum UpdateMode {
-    Stable,
-    Devel,
-    WeeklySnapshot,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -192,7 +199,7 @@ pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
         None => None,
     };
     if let Some(bytes) = fetch(url, "1", LIMIT) {
-        if let Some(catalog) = decode(&bytes) {
+        if let Ok(catalog) = validate(&bytes) {
             let _ = save(&path, &bytes);
             return Some(catalog);
         }
@@ -201,18 +208,54 @@ pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
 }
 
 /// Validate the publishable artifact using the same provider and cycle checks
-/// as a recipe-local store. Completion keeps its bounded, advisory fast path.
+/// as a recipe-local store.
 pub(crate) fn check(path: &Path) -> Result<(), String> {
     let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let data = limited(file).ok_or("cannot read recipe catalog within size limit")?;
-    let input = decode(&data).ok_or("invalid recipe catalog")?;
-    input.project(Path::new("")).map(|_| ())
+    validate(&data).map(|_| ())
+}
+
+fn validate(data: &[u8]) -> Result<Catalog, String> {
+    let catalog = decode(data).ok_or("invalid recipe catalog")?;
+    catalog.project(Path::new(""))?;
+    Ok(catalog)
 }
 
 #[derive(Clone)]
 pub(crate) struct RecipePolicy {
     pub mode: UpdateMode,
     pub stock: Vec<String>,
+}
+
+pub(crate) fn local_policies(
+    root: &Path,
+    topology: &gsa_topo::Topology,
+    db: &gsa_recipe::RecipeDb,
+    ids: impl Iterator<Item = String>,
+) -> Result<BTreeMap<String, RecipePolicy>, String> {
+    let mut policies = BTreeMap::new();
+    for id in ids {
+        let Some(row) = topology.get(&id) else {
+            continue;
+        };
+        if crate::external::is_external_record(row) {
+            continue;
+        }
+        let manifest = root.join(&row.path).join("gsa.toml");
+        let policy =
+            gsa_topo::read_recipe_declaration(&manifest).map_err(|error| error.to_string())?;
+        let Some(mode) = policy.mode else { continue };
+        let stock = db
+            .get(&id)
+            .into_iter()
+            .flat_map(|info| info.pkgnames())
+            .map(|output| policy.stock.get(&output).cloned().unwrap_or(output))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        policies.insert(id, RecipePolicy { mode, stock });
+    }
+    Ok(policies)
 }
 
 impl Catalog {
@@ -280,16 +323,11 @@ impl Catalog {
         })
     }
 
-    pub fn source_metadata(&self, id: &str) -> Option<(String, bool)> {
+    pub fn source_metadata(&self, id: &str) -> Option<&gsa_topo::CatalogRecipe> {
         self.recipes
             .iter()
             .find(|entry| entry.metadata.id == id)
-            .map(|entry| {
-                (
-                    entry.metadata.srcinfo.render(),
-                    entry.metadata.checks_enabled(),
-                )
-            })
+            .map(|entry| &entry.metadata)
     }
 
     pub fn recipe_db(
@@ -330,7 +368,7 @@ struct StageRequest {
     local: BTreeMap<String, PathBuf>,
     #[serde(default)]
     local_root: Option<PathBuf>,
-    topology: String,
+    workers: BTreeMap<String, String>,
     shared: BTreeMap<String, String>,
 }
 
@@ -383,8 +421,7 @@ pub(crate) fn read_for_build(url: &str, out: &mut dyn Write) -> Result<(), Strin
         return out.write_all(&bytes).map_err(|error| error.to_string());
     }
     if let Some(bytes) = fetch(url, "30", LIMIT) {
-        let catalog = decode(&bytes).ok_or("invalid recipe catalog")?;
-        catalog.project(Path::new(""))?;
+        let catalog = validate(&bytes)?;
         save(&pinned_path(&path, &catalog.digest), &bytes).map_err(|error| error.to_string())?;
         save(&path, &bytes).map_err(|error| error.to_string())?;
         return out.write_all(&bytes).map_err(|error| error.to_string());
@@ -396,15 +433,7 @@ pub(crate) fn read_for_build(url: &str, out: &mut dyn Write) -> Result<(), Strin
     out.write_all(&bytes).map_err(|error| error.to_string())
 }
 
-impl Catalog {
-    pub fn stage(
-        &self,
-        ids: impl Iterator<Item = String>,
-        topology: &gsa_topo::Topology,
-    ) -> Result<Staged, String> {
-        stage(Some(self), ids, topology, &Default::default(), None)
-    }
-}
+impl Catalog {}
 
 pub(crate) fn stage(
     catalog: Option<&Catalog>,
@@ -422,8 +451,7 @@ pub(crate) fn stage(
     let mut bundles = BTreeMap::new();
     let mut external_checkouts = BTreeMap::new();
     let mut local = BTreeMap::new();
-    let mut selected_topology = String::new();
-    use std::fmt::Write as _;
+    let mut workers = BTreeMap::new();
     for record in &topology.records {
         let id = record.id.as_str();
         if !ids.contains(id) {
@@ -439,15 +467,15 @@ pub(crate) fn stage(
             return Err(format!("recipe {id} is absent from the locked catalog"));
         }
         let mut record = record.clone();
-        record.edges.retain(|edge| ids.contains(edge.as_str()));
-        let _ = writeln!(selected_topology, "{}", record.wire());
+        record.edges.clear();
+        workers.insert(id.to_owned(), record.wire());
     }
     let request = StageRequest {
         bundles,
         external: external_checkouts,
         local,
         local_root: local_root.map(Path::to_path_buf),
-        topology: selected_topology,
+        workers,
         shared: catalog
             .map(|catalog| catalog.shared.clone())
             .unwrap_or_default(),
@@ -553,8 +581,20 @@ fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), Strin
         fs::write(root.join("config/build-defaults.conf"), "")
             .map_err(|error| error.to_string())?;
     }
-    fs::write(root.join("config/topology.conf"), request.topology)
-        .map_err(|error| error.to_string())?;
+    let workers = root.join("config/workers");
+    fs::create_dir(&workers).map_err(|error| error.to_string())?;
+    fs::write(
+        root.join("config")
+            .join(gsa_model::config::RECIPE_STORE_MARKER),
+        gsa_topo::WORKER_MARKER,
+    )
+    .map_err(|error| error.to_string())?;
+    for (id, row) in request.workers {
+        if !valid_id(&id) {
+            return Err(format!("invalid worker recipe ID {id:?}"));
+        }
+        fs::write(workers.join(id), row).map_err(|error| error.to_string())?;
+    }
     if let Some(local_root) = request.local_root {
         use std::os::unix::fs::symlink;
         let defaults = local_root.join("config/build-defaults.conf");
@@ -579,7 +619,19 @@ fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), Strin
             let target = root.join(relative);
             fs::create_dir_all(target.parent().ok_or("invalid recipe path")?)
                 .map_err(|error| error.to_string())?;
-            symlink(source, target).map_err(|error| error.to_string())?;
+            let output = Command::new("cp")
+                .args(["-a", "--no-preserve=ownership", "--reflink=auto", "--"])
+                .arg(&source)
+                .arg(&target)
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err(format!(
+                    "cannot stage {}: {}",
+                    source.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
         }
     }
     for (id, recipe) in request.external {
@@ -655,11 +707,11 @@ fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let decoded = std::thread::scope(|scope| {
         let input = scope.spawn(move || input.write_all(bytes));
         let decoded = bounded(output, EXPANDED_LIMIT);
-        let sent = input.join().ok()?.ok()?;
-        Some((sent, decoded?))
+        input.join().ok()?.ok()?;
+        decoded
     });
     let status = gzip.wait().map_err(|error| error.to_string())?;
-    let (_, decoded) = decoded
+    let decoded = decoded
         .filter(|_| status.success())
         .ok_or("invalid gzip or expanded size limit exceeded")?;
     unpack_tar(root, &decoded, &["PKGBUILD", ".SRCINFO", "gsa.toml"])
@@ -722,7 +774,7 @@ impl Catalog {
             .map(|entry| (entry.metadata.id.as_str(), entry))
             .collect();
         let mut targets = BTreeSet::new();
-        let mut stock = BTreeMap::new();
+        let mut stock = StockVersions::default();
         let mut revisions = BTreeMap::new();
         let mut snapshots = BTreeMap::new();
         for owner in owners.into_iter().filter(|owner| owner.origin.is_none()) {
@@ -734,64 +786,45 @@ impl Catalog {
                 );
                 continue;
             };
-            if !allowed.contains(owner.recipe.as_str())
-                || !entry.metadata.srcinfo.outputs.contains_key(&owner.name)
-            {
+            if !allowed.contains(owner.recipe.as_str()) {
+                continue;
+            }
+            if !entry.metadata.srcinfo.outputs.contains_key(&owner.name) {
+                let _ = writeln!(
+                    err,
+                    "gsa: {}: catalog recipe {} no longer produces this output",
+                    owner.name, owner.recipe
+                );
                 continue;
             }
             let result = match entry.update_mode {
                 UpdateMode::Stable => {
-                    use gsa_recipe::sync::{arch_version, vercmp, VersionAnswer};
                     let name = entry.stock.get(&owner.name).unwrap_or(&owner.name);
-                    let answer = stock
-                        .entry(name.clone())
-                        .or_insert_with(|| arch_version(name, conf));
-                    match answer {
-                        Ok(VersionAnswer::Found(value)) => {
-                            let version = value.render();
-                            match vercmp(&version, &owner.version) {
-                                Some(order) if order > 0 => Ok(Some(format!(
-                                    "{name} {version} is newer than {}",
-                                    owner.version
-                                ))),
-                                Some(_) => Ok(None),
-                                None => Err("cannot compare Arch and installed versions".into()),
-                            }
-                        }
-                        Ok(VersionAnswer::UnknownName) => Err(format!(
-                            "stock package {name} is absent from the sync databases"
-                        )),
-                        Ok(VersionAnswer::QueryFailed(error)) => Err(error.clone()),
-                        Err(error) => Err(error.to_string()),
+                    stock.reason(name, &owner.version, conf)
+                }
+                UpdateMode::Devel => {
+                    let mut sources = entry.metadata.srcinfo.vcs_sources().peekable();
+                    if sources.peek().is_none() {
+                        Err("development recipe has no indexed VCS source".into())
+                    } else {
+                        vcs_update_reason(sources, &owner, &mut revisions)
                     }
                 }
-                UpdateMode::Devel => devel_reason(entry, &owner, &mut revisions),
                 UpdateMode::WeeklySnapshot if dry_run => {
                     Err("weekly snapshot inputs are resolved during an update run".into())
                 }
                 UpdateMode::WeeklySnapshot => {
-                    let reason = snapshots
-                        .entry(owner.recipe.clone())
-                        .or_insert_with(|| self.snapshot_reason(entry, topology));
+                    let reason = snapshots.entry(owner.recipe.clone()).or_insert_with(|| {
+                        snapshot_reason(
+                            Some(self),
+                            topology,
+                            None,
+                            &entry.metadata.id,
+                            &entry.metadata.path,
+                        )
+                    });
                     reason.clone().and_then(|(key, revision, mirror)| {
-                        if owner
-                            .vcs_revisions
-                            .get(&key)
-                            .is_some_and(|previous| previous == &revision)
-                            || owner.snapshot_commit.as_deref() == Some(revision.as_str())
-                        {
-                            return Ok(None);
-                        }
-                        if let Some(previous) = owner.snapshot_commit {
-                            if !gsa_recipe::sync::snapshot_is_ancestor(
-                                &mirror, &previous, &revision,
-                            ) {
-                                return Err(
-                                    "weekly snapshot does not advance the installed pin".into()
-                                );
-                            }
-                        }
-                        Ok(Some(format!("weekly snapshot candidate {revision}")))
+                        snapshot_update_reason(&owner, &key, &revision, &mirror)
                     })
                 }
             };
@@ -812,56 +845,219 @@ impl Catalog {
         }
         targets.into_iter().collect()
     }
+}
 
-    fn snapshot_reason(
-        &self,
-        entry: &Entry,
-        topology: &gsa_topo::Topology,
-    ) -> Result<(String, String, PathBuf), String> {
-        use gsa_recipe::freshness::vcs_source_key;
-        use gsa_recipe::sync;
-        let staged = self.stage(std::iter::once(entry.metadata.id.clone()), topology)?;
-        let dir = staged.path().join(&entry.metadata.path);
-        let srcdest = gsa_model::config::resolve_srcdest().ok_or("cannot resolve SRCDEST")?;
-        let boundary = sync::monday_boundary(gsa_model::epoch_now());
-        let report = sync::sync_snapshot(&dir, staged.path(), &srcdest, &boundary);
-        match report.outcome {
-            sync::SyncOutcome::Deferred { message, .. }
-            | sync::SyncOutcome::Refused { message, .. }
-            | sync::SyncOutcome::Unsupported { message, .. }
-            | sync::SyncOutcome::QueryFailed { message } => return Err(message),
-            _ => {}
+fn snapshot_reason(
+    catalog: Option<&Catalog>,
+    topology: &gsa_topo::Topology,
+    local_root: Option<&Path>,
+    id: &str,
+    path: &str,
+) -> Result<(String, String, PathBuf), String> {
+    use gsa_recipe::freshness::vcs_source_key;
+    use gsa_recipe::sync;
+    let staged = stage(
+        catalog,
+        std::iter::once(id.to_owned()),
+        topology,
+        &Default::default(),
+        local_root,
+    )?;
+    let dir = staged.path().join(path);
+    let srcdest = gsa_model::config::resolve_srcdest().ok_or("cannot resolve SRCDEST")?;
+    let boundary = sync::monday_boundary(gsa_model::epoch_now());
+    let report = sync::sync_snapshot(&dir, staged.path(), &srcdest, &boundary);
+    match report.outcome {
+        sync::SyncOutcome::Deferred { message, .. }
+        | sync::SyncOutcome::Refused { message, .. }
+        | sync::SyncOutcome::Unsupported { message, .. }
+        | sync::SyncOutcome::QueryFailed { message } => return Err(message),
+        _ => {}
+    }
+    let source = sync::snapshot_source(&dir).map_err(|error| error.message())?;
+    let entries =
+        sync::pkgbuild_array_checked(&dir, "source").map_err(|error| error.to_string())?;
+    let primary = entries
+        .iter()
+        .find(|item| gsa_recipe::freshness::source_vcs(item).is_some())
+        .ok_or("weekly snapshot has no VCS source")?;
+    Ok((
+        vcs_source_key(primary),
+        source.commit,
+        srcdest.join(source.name),
+    ))
+}
+
+#[derive(Default)]
+struct StockVersions {
+    versions:
+        BTreeMap<String, Result<gsa_recipe::sync::VersionAnswer, gsa_recipe::sync::ProviderError>>,
+}
+
+impl StockVersions {
+    fn reason(
+        &mut self,
+        name: &str,
+        installed: &str,
+        conf: Option<&Path>,
+    ) -> Result<Option<String>, String> {
+        use gsa_recipe::sync::{arch_version, VersionAnswer};
+        let answer = self
+            .versions
+            .entry(name.to_owned())
+            .or_insert_with(|| arch_version(name, conf));
+        match answer {
+            Ok(VersionAnswer::Found(value)) => stock_update_reason(name, value, installed),
+            Ok(VersionAnswer::UnknownName) => Err(format!(
+                "stock package {name} is absent from the sync databases"
+            )),
+            Ok(VersionAnswer::QueryFailed(error)) => Err(error.clone()),
+            Err(error) => Err(error.to_string()),
         }
-        let source = sync::snapshot_source(&dir).map_err(|error| error.message())?;
-        let entries =
-            sync::pkgbuild_array_checked(&dir, "source").map_err(|error| error.to_string())?;
-        let primary = entries
-            .iter()
-            .find(|item| gsa_recipe::freshness::source_vcs(item).is_some())
-            .ok_or("weekly snapshot has no VCS source")?;
-        Ok((
-            vcs_source_key(primary),
-            source.commit,
-            srcdest.join(source.name),
-        ))
     }
 }
 
-fn devel_reason(
-    entry: &Entry,
+fn snapshot_update_reason(
+    owner: &gsa_install::managed::CurrentOwner,
+    key: &str,
+    revision: &str,
+    mirror: &Path,
+) -> Result<Option<String>, String> {
+    if owner
+        .vcs_revisions
+        .get(key)
+        .is_some_and(|previous| previous == revision)
+        || owner.snapshot_commit.as_deref() == Some(revision)
+    {
+        return Ok(None);
+    }
+    if owner
+        .snapshot_commit
+        .as_ref()
+        .is_some_and(|previous| !gsa_recipe::sync::snapshot_is_ancestor(mirror, previous, revision))
+    {
+        return Err("weekly snapshot does not advance the installed pin".into());
+    }
+    Ok(Some(format!("weekly snapshot candidate {revision}")))
+}
+
+pub(crate) fn local_rebuild_targets(
+    ctx: &crate::select::Ctx<'_>,
+    owners: Vec<gsa_install::managed::CurrentOwner>,
+    allowed: &BTreeSet<&str>,
+    conf: Option<&Path>,
+    dry_run: bool,
+    err: &mut dyn Write,
+) -> Result<Vec<String>, String> {
+    use gsa_recipe::{freshness, sync};
+    let mut targets = BTreeSet::new();
+    let mut stock = StockVersions::default();
+    let mut revisions = BTreeMap::new();
+    let mut snapshots = BTreeMap::new();
+    for owner in owners {
+        if !allowed.contains(owner.recipe.as_str()) {
+            continue;
+        }
+        let Some(row) = ctx.project.topology.get(&owner.recipe) else {
+            continue;
+        };
+        let meta = ctx.db.get(&owner.recipe);
+        let Some(info) = meta.as_ref().and_then(|meta| meta.srcinfo.as_ref()) else {
+            continue;
+        };
+        if !info.pkgnames.contains(&owner.name) {
+            continue;
+        }
+        let dir = ctx.project.root.join(&row.path);
+        let policy = gsa_topo::read_recipe_declaration(&dir.join("gsa.toml"))
+            .map_err(|error| error.to_string())?;
+        let reason = match policy.mode {
+            Some(UpdateMode::Stable) => {
+                let name = policy.stock.get(&owner.name).unwrap_or(&owner.name);
+                stock.reason(name, &owner.version, conf)
+            }
+            Some(UpdateMode::Devel) => vcs_update_reason(
+                info.source
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|source| freshness::source_vcs(source).is_some()),
+                &owner,
+                &mut revisions,
+            ),
+            Some(UpdateMode::WeeklySnapshot) if dry_run => {
+                Err("weekly snapshot inputs are resolved during an update run".into())
+            }
+            Some(UpdateMode::WeeklySnapshot) => {
+                let topology = &ctx.project.topology;
+                let reason = snapshots.entry(owner.recipe.clone()).or_insert_with(|| {
+                    snapshot_reason(
+                        None,
+                        topology,
+                        Some(&ctx.project.root),
+                        &owner.recipe,
+                        &row.path,
+                    )
+                });
+                reason.clone().and_then(|(key, revision, mirror)| {
+                    snapshot_update_reason(&owner, &key, &revision, &mirror)
+                })
+            }
+            None => {
+                let Some(version) = info.full_version() else {
+                    continue;
+                };
+                let order = sync::vercmp(&version, &owner.version)
+                    .ok_or("cannot compare staged and installed versions")?;
+                Ok((order > 0).then(|| format!("{version} is newer than {}", owner.version)))
+            }
+        };
+        match reason {
+            Ok(Some(reason)) => {
+                let _ = writeln!(
+                    err,
+                    "gsa: rebuild {} for {}: {reason}",
+                    owner.recipe, owner.name
+                );
+                targets.insert(owner.recipe);
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                let _ = writeln!(err, "gsa: {}: {reason}", owner.name);
+            }
+        }
+    }
+    Ok(targets.into_iter().collect())
+}
+
+fn stock_update_reason(
+    name: &str,
+    stock: &gsa_recipe::sync::VersionFields,
+    installed: &str,
+) -> Result<Option<String>, String> {
+    use gsa_recipe::sync::{vercmp, VersionFields};
+
+    let installed_fields = VersionFields::parse(installed).ok_or("invalid installed version")?;
+    // Stock epochs can order older content ahead of an owned version.
+    match vercmp(&stock.pkgver, &installed_fields.pkgver) {
+        Some(order) if order < 0 => return Ok(None),
+        Some(_) => {}
+        None => return Err("cannot compare Arch and installed content versions".into()),
+    }
+    let version = stock.render();
+    match vercmp(&version, installed) {
+        Some(order) if order > 0 => Ok(Some(format!("{name} {version} is newer than {installed}"))),
+        Some(_) => Ok(None),
+        None => Err("cannot compare Arch and installed versions".into()),
+    }
+}
+
+pub(crate) fn vcs_update_reason<'a>(
+    sources: impl Iterator<Item = &'a str>,
     owner: &gsa_install::managed::CurrentOwner,
     revisions: &mut BTreeMap<String, Result<String, String>>,
 ) -> Result<Option<String>, String> {
-    use gsa_recipe::freshness::{
-        source_vcs, vcs_remote_revision, vcs_source_key, vcs_source_ref_info,
-    };
-    use gsa_recipe::VcsKind;
-    let mut found = false;
-    for source in entry.metadata.srcinfo.vcs_sources() {
-        if source_vcs(source) != Some(VcsKind::Git) {
-            return Err("development update check currently requires Git sources".into());
-        }
-        found = true;
+    use gsa_recipe::freshness::{vcs_remote_revision, vcs_source_key, vcs_source_ref_info};
+    for source in sources {
         let key = vcs_source_key(source);
         let Some(previous) = owner.vcs_revisions.get(&key) else {
             return Ok(Some("establish VCS revision baseline".into()));
@@ -878,9 +1074,5 @@ fn devel_reason(
             Err(error) => return Err(error.clone()),
         }
     }
-    if found {
-        Ok(None)
-    } else {
-        Err("development recipe has no indexed VCS source".into())
-    }
+    Ok(None)
 }

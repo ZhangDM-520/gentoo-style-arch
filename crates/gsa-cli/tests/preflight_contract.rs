@@ -20,11 +20,13 @@ fn setup_workspace(root: &Path) {
         "lanes=1\njobs=1\nintensity=low\nmemory_per_job_gib=3\ncore_memory_per_job_gib=4\nreserved_memory_gib=2\n",
     )
     .unwrap();
+    std::fs::write(root.join("config/recipe-store.toml"), "version = 1\n").unwrap();
     std::fs::write(
-        root.join("config/topology.conf"),
-        "# id|path|groups|edges\np1|packages/p1|git|\n",
+        root.join("packages/p1/gsa.toml"),
+        "id = \"p1\"\ngroups = [\"git\"]\n",
     )
     .unwrap();
+    std::fs::write(root.join("packages/p1/.SRCINFO"), "pkgbase = p1\npkgver = 1.0.0\npkgrel = 1\narch = any\nsource = https://example.invalid/p1-1.0.0.tar.gz\npkgname = p1\n").unwrap();
     std::fs::write(root.join("config/abi-exclusions.conf"), "# empty\n").unwrap();
     std::fs::write(
         root.join("packages/p1/PKGBUILD"),
@@ -44,7 +46,9 @@ fn run_gsa(ws: &Path, state: &Path, build: &Path, args: &[&str]) -> (i32, String
     std::fs::create_dir_all(&conf).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_gsa"))
         .args(args)
-        .env("GSA_RECIPES_DIR", ws)
+        .current_dir(if ws.exists() { ws } else { &conf })
+        .env_remove("GSA_RECIPES_DIR")
+        .env("HOME", &conf)
         .env("GSA_STATE_DIR", state)
         .env("GSA_BUILD_DIR", build)
         .env("GSA_CONF_DIR", &conf)
@@ -84,10 +88,38 @@ fn f_r2_c_01_usage_answers_before_a_missing_workspace_and_dry_run_never_fetches(
         );
     }
 
-    let (rc, _out, err) = run_gsa(&ws, &state, &build, &["-Su", "--dry-run", "--lanes", "1"]);
+    // An explicit empty flat workspace keeps this dry run offline.
+    std::fs::create_dir_all(dir.join("conf/config")).unwrap();
+    std::fs::write(dir.join("conf/config/recipe-store.toml"), "version = 1\n").unwrap();
+    std::fs::write(dir.join("conf/config/build-defaults.conf"), "").unwrap();
+    let db = dir.join("pacman-db");
+    std::fs::create_dir_all(db.join("local")).unwrap();
+    let pacman_conf = dir.join("pacman.conf");
+    std::fs::write(
+        &pacman_conf,
+        format!("[options]\nDBPath = {}\n", db.display()),
+    )
+    .unwrap();
+    let (rc, out, err) = run_gsa(
+        &ws,
+        &state,
+        &build,
+        &[
+            "-Su",
+            "--dry-run",
+            "--lanes",
+            "1",
+            "--config",
+            pacman_conf.to_str().unwrap(),
+        ],
+    );
     assert_eq!(
-        rc, 2,
-        "a workspace-less dry run is the usage hint, got {rc}: {err}"
+        rc, 0,
+        "an empty ownership inventory needs no rebuild: {err}"
+    );
+    assert!(
+        out.contains("No GSA-owned recipes need rebuilding."),
+        "{out}"
     );
     assert!(
         !ws.exists(),

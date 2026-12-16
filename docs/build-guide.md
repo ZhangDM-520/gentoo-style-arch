@@ -14,6 +14,12 @@ sudo gsa -S --aur-pin <package-base>=<full-git-commit> <package>
 gsa -Qd <installed-output>
 ```
 
+For an official or AUR split package, name the output you want. GSA builds
+the package base once and installs the selected outputs and their runtime
+dependencies. A sibling needed only by an unselected output stays out of
+the transaction. Build and check tools must already be installed or come
+from an independent provider. Only selected outputs count toward ABI repair.
+
 The plan shows the source and revision. GSA builds missing dependencies
 from source and reuses installed packages that satisfy the declared version
 constraints. If a virtual dependency has multiple providers, name the
@@ -31,7 +37,7 @@ An Arch-based x86_64 system with `makepkg`, `pacman` and `base-devel`, plus
 `git`, `curl`, `sudo` and `flock` (util-linux) for the engine's privileged
 path. The engine is the native Rust `gsa` binary from the `crates/` workspace
 (`cargo build --release` → `target/release/gsa`); installed systems get it
-from `packages/core/gsa-pm` as `/usr/bin/gsa`. The opt-in version-sync
+from `packages/gsa-pm` as `/usr/bin/gsa`. The opt-in version-sync
 provider path additionally needs `nvchecker` (Python 3.11+) and `updpkgsums`;
 the toolchain-identity probe reads `gcc`. The upstream-aware `--skip` check
 needs the client for each declared source protocol (`git`, `svn`, `hg`, or
@@ -77,7 +83,7 @@ with a usage error naming them.
 Targets — exact lookup only; a typo is never auto-corrected, it fails with the
 nearest candidates (contract §C.1):
 
-- a recipe ID (`mesa-git`), a recipe path (`packages/git/mesa-git`), a
+- a recipe ID (`mesa-git`), a recipe path (`packages/mesa-git`), a
   case-variant ID (matched and announced), or a pacman `pkgname` including a
   split output (`zen-browser` → `zen-browser-pgo`);
 - a **snapshot alias** `<id>-snapshot` (`mesa-git-snapshot`) for a recipe whose
@@ -137,6 +143,10 @@ and their members — the home of the retired `-Sg`), `gsa -Qt` (resolved
 topology records — the tooling data channel), `gsa -Q` (installed list),
 `gsa -Qb`/`gsa -Qp` (binpkg index rows / archive probe). Anything else the
 roster does not print is not a spelling.
+
+After retiring a checkout, `gsa -Qb <retained-recipe-id>` and
+`gsa -Qp <archive>` work offline. Group and output aliases need the catalog
+or a development workspace to resolve.
 
 The retired fish entry point is **gone**: the root `build-all.fish` retirement
 shim (it printed the old-spelling → `gsa` migration table and exited non-zero)
@@ -369,19 +379,15 @@ settles which form a continuation replays.
 
 ### Stable version sync and checksum verification
 
-Untagged `packages/stable` recipes track the Arch repository version and are
-updated automatically before they build: the engine reads the repo's version
-with `pacman -Si` and rewrites `pkgver`/`pkgrel` in the recipe **in place** when
-the repo is newer. A downgrade is never written: a higher content `pkgver` is
-kept, and at equal `pkgver` a local `pkgrel` **ahead** of the repo is a
-deliberate bump (a PGO wave marks its own revision — ripgrep's `pkgrel=2` over
-the repo's 1) and is kept too; only a repo `pkgrel` actually ahead is adopted,
-and a `pkgver` move resets `pkgrel` to the repo's. A `pkgver()`-driven recipe
-is skipped entirely. The edit is left in the working tree for you to commit,
-uncommitted. When a source URL moves, the engine refreshes its checksum and
-`.SRCINFO` from the official anchor; when no source moves, the committed sums
-remain valid, though the `.SRCINFO` may need regeneration after a version-field
-change. Review the diff before committing.
+For stable recipes using the Arch provider, GSA checks the repository
+version with `pacman -Si` during build preparation. It updates only the
+staged copy. A newer upstream `pkgver` brings its `pkgrel` with it. At equal
+`pkgver`, GSA keeps the higher release, including any local PGO bump.
+Recipes with a `pkgver()` function skip this rewrite.
+
+When a source URL changes, GSA refreshes its checksum and staged
+`.SRCINFO` from the official anchor. Unchanged URLs retain their sums.
+The authoring checkout stays untouched.
 
 #### Explicit nvchecker providers
 
@@ -430,11 +436,11 @@ whatever arrived, which agrees with any tarball, including a substituted one —
 a verification-shaped no-op.
 
 What makes the sums stale is not the version bump but a **moved source**: most
-untagged `packages/stable` recipes pin a literal version inside their
+untagged stable recipes pin a literal version inside their
 `source=()` URLs, so a rewrite leaves them fetching exactly what they fetched
 before and their committed sums still verify. Only recipes that spell the
 version into a URL (for example `linux-api-headers` and `linux-firmware`) move
-their fetch — `grep -n pkgver packages/stable/*/PKGBUILD` shows which. The
+their fetch — `grep -n pkgver packages/*/PKGBUILD` shows which. The
 engine therefore diffs the expanded `source=()` array around the rewrite and
 only acts when an entry actually changed; otherwise the build runs against the
 committed sums.
@@ -545,9 +551,9 @@ metadata race instead defers for a retry; never clear it by treating a
 fetch-generated hash as provider verification. A published-checksum mismatch
 stops the run and restores the original recipe.
 Signature verification is a separate check throughout — it is enforced
-wherever the recipe has a `validpgpkeys` source, and several `packages/stable`
+wherever the recipe has a `validpgpkeys` source, and several stable
 recipes anchor authenticity that way rather than by checksum (`grep -l
-validpgpkeys packages/stable/*/PKGBUILD`).
+validpgpkeys packages/*/PKGBUILD`).
 
 ## Privilege model
 
@@ -630,9 +636,8 @@ isolated lane process groups (one `SIGTERM` each, shared grace window,
 
 Engine state lives under **one** state root: `/var/lib/gsa` by default —
 binpkg index, ABI records, world/sets, run history, logs, locks, per-recipe
-toolchain identities, `abi-repair/` markers, and the `recipes.last-fetch`
-store-refresh stamp (contract §J.1). The canonical recipe store is **not**
-here (see below). Relocate the entire root with `--state-dir PATH`, `GSA_STATE_DIR`, or
+toolchain identities, `abi-repair/` markers and the managed ownership ledger
+(contract §J.1). Relocate the entire root with `--state-dir PATH`, `GSA_STATE_DIR`, or
 the gsa.conf `state_dir` key (contract §J.3: flag beats env beats config beats
 the built-in default). When the resolved root is unwritable and no override is
 given, the run fails early naming `--state-dir` as the remedy; there is never
@@ -648,17 +653,21 @@ state**. A file owned by someone else is preserved under a
 `<path>.stale.<epoch>.<pid>` name — announced, never silently adopted — before
 the write opens it; a possibly-held pacman-lock inode is never renamed.
 
-Set `recipe_manifest_url` in `gsa.conf` to use a published recipe catalog.
+Outside a workspace, GSA uses this default catalog. Override it in `gsa.conf`.
+
+```ini
+recipe_manifest_url = https://raw.githubusercontent.com/ZhangDM-520/gsa-recipe/main/manifest.json
+```
+
 Selected recipes are staged from verified bundles in the build user's
 `$XDG_CACHE_HOME/gsa/recipes` or `~/.cache/gsa/recipes`. Completion caches
 only the manifest. `gsa -Sy` refreshes the pacman databases. In catalog mode,
 `gsa -Syu` also upgrades stock packages, then proposes GSA-owned rebuilds.
 `gsa -Su` uses the current sync databases.
 
-During rollout a run without a catalog URL still uses the existing workspace
-discovery and checkout store. That store lives outside the state root at
-`GSA_RECIPES_DIR`, the gsa.conf `recipe_dir`, or the build user's
-`~/.local/share/gsa/recipes`. A mutating build can populate an absent store.
+Without an explicit manifest URL, use `project` or run inside a flat development
+workspace to select local recipes. Elsewhere the engine uses the published catalog.
+Retire old checkout settings with the external migration utility.
 
 makepkg's working state is the **build user's cache**, never the recipe tree
 (the W4a layout, contract §J.2). The engine passes `BUILDDIR`, `PKGDIR` and
@@ -723,9 +732,9 @@ engine change, and a shipped completion can never disagree with the parser.
   six groups and the user's `config/sets/` and kv sets; `gsa -S --toolchain <TAB>`
   offers `gcc` and `clang`; `gsa -U <TAB>` offers refs and hands a path back to the
   shell.
-- Completion runs as the invoking user (a `sudo gsa …` line still completes
-  against your own recipe store) and reads only the topology and the sets.
-- It is **fail-soft by design**: with no workspace, an unreadable store or a
+- Completion runs as the invoking user, including on a sudo command line.
+  It can fetch and cache the manifest without fetching a recipe bundle.
+- With an unavailable catalog, an unreadable workspace or a
   corrupt record it answers nothing and exits 0 rather than printing a
   diagnostic into the prompt. That is the one place the
   unreadable-is-not-absent rule does not apply — see contract §D.1.
@@ -755,7 +764,7 @@ counting names. Planning defaults and the intensity formulas live in
 `/etc/gsa/` (baseline, shipped by `gsa-pm`) then `~/.config/gsa/` (user
 clone) — user wins, per file. Each holds `gsa.conf` (the engine's keys) and
 the per-compiler makepkg bodies `gcc-makepkg.conf` / `clang-makepkg.conf`.
-The keys are `project`, `recipe_url`, `build_dir`, `state_dir`, `recipe_dir`,
+The keys are `project`, `build_dir`, `state_dir`,
 `srcdest`, `extra_cflags`, `extra_ldflags`; `~` expands to the build user's home (`SUDO_UID`'s home under
 `sudo`). An unknown key or malformed line is an error naming file:line and
 key — never a silent default. `GSA_CONF` replaces the `gsa.conf` layers with
@@ -842,11 +851,6 @@ the three planning defaults):
   user's `~/.cache/gsa`. `SRCDEST` is NOT part of this surface either — the
   engine owns the source cache through the `srcdest` gsa.conf key (built-in
   `~/.gsa-src`), and no environment rung exists since the config rework.
-- `GSA_RECIPES_DIR` — the canonical recipe store root (**Runtime state and the
-  build cache**): build-user working data, never below the state root. Beats
-  the gsa.conf `recipe_dir` key; default: the build user's
-  `~/.local/share/gsa/recipes`. `--state-dir`/`GSA_STATE_DIR` never influence
-  the store.
 - `GSA_TARGET_CPU` — the engine does **not** consume it: it reaches recipes
   through the inherited environment (CPU tuning; the host `makepkg.conf`
   applies when unset), and a continuation warns about it via `env-required:`
@@ -892,10 +896,12 @@ knob.
 
 ## Reading the output
 
-In a terminal, `gsa -Ql`, `gsa -Qu`, and `gsa -Qr` align their columns and
+In a terminal, `gsa -Ql` and `gsa -Qr` align their columns and
 use the same colour settings as `gsa -Q`. Long `-Ql` paths wrap within
 their column. Use `--machine` for plain rows with one complete path per line
-or to copy values shortened in the other tables.
+or to copy values shortened in the other tables. `gsa -Qu` highlights one
+rebuild target per line. An empty result displays a message in human mode
+and produces no rows in machine mode.
 
 Every human surface — the dashboard, `-Q*`, `-Sl`/`-Bl`, `-M*`, `-Qi`, the
 plan and the run summary — paints its states through one seam
@@ -1073,13 +1079,12 @@ A stale lock says `no gsa process holds it` and prints `to clear it: rm
 `stale-run-lock` finding), and `gsa --stale-lock-check` prints it beside the
 pacman `db.lck` status. Never delete a lock a live run holds.
 
-### `anchoring-refused` / `updpkgsums` cannot write the recipe store
+### `anchoring-refused` / `updpkgsums` cannot write the recipe
 
-A store `PKGBUILD` the build user cannot write makes checksum refresh refuse
+A `PKGBUILD` the build user cannot write makes checksum refresh refuse
 (`updpkgsums could not refresh the checksums … No write permission in …` →
-`anchoring-refused` deferrals). The store is build-user working data
-(contract §J.2). Check that the build user owns the checkout or the
-per-run recipe staging before retrying.
+(`anchoring-refused` deferrals). Check build-user write access to the selected
+recipe or per-run staging directory before retrying.
 
 ### `mirror-unusable` — a source mirror lost its `refs/`
 

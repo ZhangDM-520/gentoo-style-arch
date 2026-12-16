@@ -40,11 +40,21 @@ fn workspace(name: &str) -> PathBuf {
         "lanes=1\njobs=1\nintensity=low\nmemory_per_job_gib=3\ncore_memory_per_job_gib=4\nreserved_memory_gib=2\n",
     )
     .unwrap();
-    std::fs::write(
-        ws.join("config/topology.conf"),
-        "# One record per package: id|path|groups|edges[|tags]\np1|packages/p1|git|\np2|packages/p2|git|p1\n",
-    )
-    .unwrap();
+    std::fs::write(ws.join("config/recipe-store.toml"), "version = 1\n").unwrap();
+    for pkg in ["p1", "p2"] {
+        let dir = ws.join("packages").join(pkg);
+        let deps = if pkg == "p2" {
+            "depends = [\"p1\"]\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join("gsa.toml"),
+            format!("id = \"{pkg}\"\ngroups = [\"git\"]\n{deps}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join(".SRCINFO"), format!("pkgbase = {pkg}\npkgver = 1.0.0\npkgrel = 1\narch = any\nsource = https://example.invalid/{pkg}-1.0.0.tar.gz\npkgname = {pkg}\n")).unwrap();
+    }
     std::fs::write(ws.join("config/abi-exclusions.conf"), "# empty registry\n").unwrap();
     for pkg in ["p1", "p2"] {
         std::fs::write(
@@ -139,6 +149,7 @@ fn engine_command(ws: &Path, extra: &[(&str, &str)]) -> Command {
         "--state-dir",
         &ws.join("state").display().to_string(),
         "p1",
+        "p2",
     ]);
     cmd
 }

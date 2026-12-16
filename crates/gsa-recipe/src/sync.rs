@@ -1,4 +1,4 @@
-//! Version-sync providers and checksum anchoring (`gsa -Sy`;
+//! Version-sync providers and checksum anchoring (`gsa -Syu`;
 //! `docs/gsa-contract.md` §B.4, `docs/build-guide.md` "Stable version sync and
 //! checksum verification", `AGENTS.md` rule 18).
 //!
@@ -1669,7 +1669,7 @@ pub fn hash_bytes(alg: &str, data: &[u8]) -> Option<String> {
         _ => None,
     }
 }
-// W5 — the snapshot-pin provider (`-Sy`)
+// W5 — the snapshot-pin provider (`-Syu`)
 // ---------------------------------------------------------------------------
 //
 // A snapshot recipe is a recipe whose PRIMARY `source=()` entry carries
@@ -1876,7 +1876,7 @@ pub fn snapshot_is_ancestor(mirror: &Path, previous: &str, candidate: &str) -> b
 /// intact and none with a loose ref left). A mirror broken some other way
 /// stays unusable and the caller reports it.
 ///
-/// The pass runs as root under `sudo gsa -Sy`, but the mirror is build-user
+/// The pass runs as root under `sudo gsa -Syu`, but the mirror is build-user
 /// working data, so the new level is handed back (rule 60): a root-owned
 /// `refs/` would make the next build-user `git fetch` fail.
 pub fn ensure_mirror_refs(path: &Path) -> Result<(), String> {
@@ -2283,7 +2283,7 @@ fn sync_snapshot_inner(
     }
     // Absent EVIDENCE defers (retry when the mirror is there); a defective
     // RECIPE refuses. Folding the two would make one un-fetched mirror abort
-    // a full-set `-Sy` (rc 3) instead of parking the recipe, and would hide a
+    // a full-set `-Syu` (rc 3) instead of parking the recipe, and would hide a
     // genuinely un-pinnable recipe inside a retryable park. `refuse` is the
     // recipe-defect arm; `defer` is the evidence arm.
     let refuse = |class: SnapshotRefusal, restored: RestoreStatus| SyncReport {
@@ -2313,7 +2313,7 @@ fn sync_snapshot_inner(
         Ok(s) => s,
         // Not a snapshot is not a refusal: the recipe simply is not this
         // pass's business, and reporting it as an error would refuse every
-        // floating recipe in a full-set `-Sy`.
+        // floating recipe in a full-set `-Syu`.
         Err(SnapshotRefusal::NotASnapshot { .. }) => {
             return SyncReport::nochange(pkg, NoChangeReason::NotASnapshot)
         }
@@ -2372,7 +2372,7 @@ fn sync_snapshot_inner(
 
     // A move DOWN is not this pass's business: the boundary can precede the
     // pin already recorded (a re-run later in the same week). Only forward
-    // moves are written, so a second `-Sy` in one week is a no-op rather than
+    // moves are written, so a second `-Syu` in one week is a no-op rather than
     // a rewind.
     if !snapshot_is_ancestor(&mirror, &source.commit, &sha) {
         return SyncReport::nochange(pkg, NoChangeReason::Current);
@@ -2403,7 +2403,7 @@ fn sync_snapshot_inner(
         // No `pkgver()` at all: the version a pin implies cannot be derived,
         // so the pin is left alone and the recipe is named — a no-change, the
         // same class `sync_arch` gives a `pkgver()`-driven recipe (one
-        // exempt recipe must not abort a full-set `-Sy`). A checkout or
+        // exempt recipe must not abort a full-set `-Syu`). A checkout or
         // evaluation that failed is an environment problem and defers.
         Err(e @ SnapshotRefusal::PkgverFunctionMissing) => {
             let message = format!("{pkg}: {}", e.message());
@@ -2613,6 +2613,75 @@ mod tests {
         hash_bytes, monday_boundary, rewrite_snapshot_pin, snapshot_ref_candidates, toml_section,
         toml_str_value, NvcheckerRunner, ProviderFamily,
     };
+
+    #[test]
+    fn catalog_stock_names_do_not_downgrade_staged_content() {
+        use super::*;
+
+        struct Stock;
+
+        impl VersionProvider for Stock {
+            fn label(&self) -> String {
+                "fixture stock".into()
+            }
+
+            fn family(&self) -> ProviderFamily {
+                ProviderFamily::Arch
+            }
+
+            fn query_name(&self, name: &str) -> Result<VersionAnswer, ProviderError> {
+                assert_eq!(name, "tk");
+                Ok(VersionAnswer::Found(VersionFields {
+                    epoch: "2".into(),
+                    pkgver: "8.6.16".into(),
+                    pkgrel: "1".into(),
+                }))
+            }
+
+            fn release_metadata(
+                &self,
+                _: &RecipeInfo,
+                _: &str,
+            ) -> Result<ReleaseMetadata, ProviderError> {
+                panic!("an older stock version must never supply release metadata");
+            }
+
+            fn published_sums(
+                &self,
+                _: &RecipeInfo,
+                _: &VersionFields,
+            ) -> Result<PublishedSums, ProviderError> {
+                panic!("an older stock version must never supply checksums");
+            }
+
+            fn anchor_key(&self, _: &SourceEntry) -> Option<String> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gsa-stock-downgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("PKGBUILD");
+        let staged = "pkgname=tk\npkgver=9.0.1\npkgrel=2.2\nsource=()\n";
+        std::fs::write(&file, staged).unwrap();
+        let policy = SyncPolicy {
+            repo_root: dir.clone(),
+        };
+        let report = sync_arch_recipe(&dir, &Stock, &policy, &["tk".into()], None);
+        let actual = std::fs::read_to_string(file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(
+                report.outcome,
+                SyncOutcome::NoChange {
+                    reason: NoChangeReason::NeverDowngrade
+                }
+            ),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(actual, staged);
+    }
 
     #[test]
     fn ensure_mirror_refs_restores_a_swept_bare_mirror() {
@@ -4968,21 +5037,21 @@ pub fn sync_arch_recipe(
     // epoch (repo "1:7.1-1" vs local "7.2-1": 7.2 content is newer, keep it).
     // vercmp when present, exact-string fallback otherwise (the fish
     // fallback: inequality reads as "repo is ahead").
+    let content_order = match vercmp(&cur_pkgver, &repo.pkgver) {
+        Some(order) => order,
+        None if cur_pkgver == repo.pkgver => 0,
+        None => -1,
+    };
+    if content_order > 0 {
+        return SyncReport::nochange(pkg, NoChangeReason::NeverDowngrade);
+    }
+
     if stock.is_empty() {
-        let vercmp_res = match vercmp(&cur_pkgver, &repo.pkgver) {
-            Some(v) => v,
-            None if cur_pkgver == repo.pkgver => 0,
-            None => -1,
-        };
-        if vercmp_res > 0 {
-            return SyncReport::nochange(pkg, NoChangeReason::NeverDowngrade);
-        }
-        if vercmp_res == 0 {
+        if content_order == 0 {
             if cur_pkgrel == repo.pkgrel {
                 return SyncReport::nochange(pkg, NoChangeReason::Current);
             }
-            // Only a repo pkgrel actually AHEAD is a sync worth making; a local
-            // pkgrel ahead of the repo is a deliberate bump (2026-09-28).
+            // A local release ahead of the repository is a deliberate bump.
             let pkgrel_cmp = vercmp(&cur_pkgrel, &repo.pkgrel).unwrap_or(0);
             if pkgrel_cmp >= 0 {
                 return SyncReport::nochange(pkg, NoChangeReason::LocalPkgrelAhead);

@@ -1435,6 +1435,17 @@ mod tests {
     }
 
     #[test]
+    fn catalog_publication_seam_requires_one_manifest_path() {
+        let flag = "--check-recipe-catalog";
+        assert!(parse_err(&[flag]).contains("takes one manifest path"));
+        assert!(parse_err(&[flag, "a.json", "b.json"]).contains("takes one manifest path"));
+        assert!(matches!(
+            parse(&[flag.to_string(), "catalog with spaces.json".to_string()]).unwrap(),
+            Parsed::Hidden(Hidden::CheckRecipeCatalog(path)) if path == "catalog with spaces.json"
+        ));
+    }
+
+    #[test]
     fn every_print_seam_is_in_the_text_roster() {
         // The invariant the recipe battery depends on: every `--print-*` seam
         // in HIDDEN_SEAMS is published by `--seam-roster` (TEXT_SEAMS), so a

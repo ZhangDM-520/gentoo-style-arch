@@ -17,7 +17,7 @@ perf_engine_id() { # BIN
 }
 
 perf_store_commit() {
-    local store=${GSA_RECIPES_DIR:-$HOME/.local/share/gsa/recipes}
+    local store=${GSA_RECIPE_CHECKOUT:-$PWD}
     git -C "$store" rev-parse --short HEAD 2>/dev/null || printf -- '-'
 }
 

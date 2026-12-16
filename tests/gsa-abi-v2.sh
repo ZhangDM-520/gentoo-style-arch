@@ -264,9 +264,9 @@ if [ -d "$src/split" ]; then
         stage="$PWD/.stage-$name"
         cp -a "$out" "$stage"
         if [ -d "$stage/usr" ]; then
-            tar --zstd -cf "$PWD/$name-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO usr
+            tar --zstd -cf "$PKGDEST/$name-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO usr
         else
-            tar --zstd -cf "$PWD/$name-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+            tar --zstd -cf "$PKGDEST/$name-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
         fi
         rm -rf "$stage"
     done
@@ -275,9 +275,9 @@ fi
 stage="$PWD/.stage-$id"
 cp -a "$src" "$stage"
 if [ -d "$stage/usr" ]; then
-    tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO usr
+    tar --zstd -cf "$PKGDEST/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO usr
 else
-    tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+    tar --zstd -cf "$PKGDEST/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 fi
 rm -rf "$stage"
 exit 0
@@ -385,7 +385,7 @@ direct_consumers() {
     awk -F'|' -v p="$2" '{
         n = split($4, e, ",")
         for (i = 1; i <= n; i++) if (e[i] == p) print $1
-    }' "$1/config/topology.conf"
+    }' < <(cd "$1" && "${GSA_TEST_GSA_BIN:-gsa}" -Qt)
 }
 
 # closure_of WS SEEDS… — the seeds plus every transitive consumer, one per
@@ -939,6 +939,7 @@ if want g; then
         set_topology_record "$ws" c2 git "lib" ""
         # The split recipe: one build, two outputs, two distinct tokens.
         printf 'pkgname=(lib libx-devel)\n' >"$ws/packages/lib/PKGBUILD"
+        echo "pkgname = libx-devel" >>"$ws/packages/lib/.SRCINFO"
         stage_pkginfo "$fixture/g/stage/lib/split/lib" lib lib "1.0.0-1" \
             'provides = libx.so=1-64'
         stage_pkginfo "$fixture/g/stage/lib/split/libx-devel" lib libx-devel "1.0.0-1" \

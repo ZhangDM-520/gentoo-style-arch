@@ -41,7 +41,7 @@ pub(crate) struct Checkout {
     pub commit: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Resolved {
     pub checkout: Checkout,
     pub srcinfo: String,
@@ -175,11 +175,10 @@ pub(crate) fn read(args: &[String], out: &mut dyn std::io::Write) -> Result<(), 
         ]))?;
     }
     let commit = resolve_commit(&repo, &revision)?;
-    let srcinfo = checked(git(&repo).args(["show", &format!("{commit}:.SRCINFO")]))?;
-    if srcinfo.stdout.len() > 1024 * 1024 {
-        return Err(format!("{base}: .SRCINFO exceeds the size limit"));
-    }
-    let srcinfo = String::from_utf8(srcinfo.stdout).map_err(|error| error.to_string())?;
+    let srcinfo = read_metadata(
+        git(&repo).args(["show", &format!("{commit}:.SRCINFO")]),
+        base,
+    )?;
     serde_json::to_writer(
         out,
         &Resolved {
@@ -209,23 +208,15 @@ impl Checkout {
             return Err("invalid recipe Git commit".into());
         }
         let repo = repo_path(cache, self.source, &self.base)?;
-        let mut child = git(&repo)
-            .args([
+        bounded_git(
+            git(&repo).args([
                 "archive",
                 "--format=tar",
                 &format!("{}^{{tree}}", self.commit),
-            ])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
-        let bytes = crate::catalog::bounded(
-            child.stdout.take().expect("piped archive"),
+            ]),
             256 * 1024 * 1024,
-        );
-        let status = child.wait().map_err(|error| error.to_string())?;
-        bytes
-            .filter(|_| status.success())
-            .ok_or_else(|| "cannot read pinned Git archive within size limit".into())
+            "pinned Git archive",
+        )
     }
 }
 
@@ -300,4 +291,44 @@ pub(crate) fn review_diff(args: &[String], out: &mut dyn Write) -> Result<(), St
         }
     }
     Ok(())
+}
+
+fn bounded_git(command: &mut Command, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let bytes = crate::catalog::bounded(child.stdout.take().expect("piped Git output"), limit);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let bytes = bytes.ok_or_else(|| format!("cannot read {label} within size limit"))?;
+    if !status.success() {
+        return Err(format!("cannot read {label}: Git exited {status}"));
+    }
+    Ok(bytes)
+}
+
+fn read_metadata(command: &mut Command, base: &str) -> Result<String, String> {
+    let bytes = bounded_git(command, 1024 * 1024, &format!("{base}: .SRCINFO"))?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+#[test]
+fn oversized_metadata_closes_the_pipe_before_the_producer_finishes() {
+    let marker = std::env::temp_dir().join(format!("gsa-metadata-{}", std::process::id()));
+    let mut producer = Command::new("sh");
+    producer
+        .args([
+            "-c",
+            r#"head -c 16777216 /dev/zero && touch "$1""#,
+            "producer",
+        ])
+        .arg(&marker);
+    assert!(read_metadata(&mut producer, "fixture")
+        .unwrap_err()
+        .contains("size limit"));
+    let finished = marker.exists();
+    if finished {
+        fs::remove_file(marker).unwrap();
+    }
+    assert!(!finished, "oversized metadata was read in full");
 }

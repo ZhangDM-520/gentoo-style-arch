@@ -99,24 +99,25 @@ run_engine_root_stripped() {
 # make_ws DIR — the minimal workspace the engine loads (one leaf recipe).
 make_ws() {
     local ws=$1
-    mkdir -p "$ws/config" "$ws/packages/misc/pkg1"
-    printf 'pkg1|packages/misc/pkg1|misc|\n' >"$ws/config/topology.conf"
+    mkdir -p "$ws/config" "$ws/packages/pkg1"
+    printf 'version = 1\n' >"$ws/config/recipe-store.toml"
+    printf 'id = "pkg1"\ngroups = ["misc"]\n' >"$ws/packages/pkg1/gsa.toml"
     {
         echo 'lanes=auto'
         echo 'jobs=2'
         echo 'intensity=low'
         echo 'memory_per_job_gib=1'
     } >"$ws/config/build-defaults.conf"
-    cat >"$ws/packages/misc/pkg1/PKGBUILD" <<'PKGB'
+    cat >"$ws/packages/pkg1/PKGBUILD" <<'PKGB'
 pkgname=pkg1
 pkgver=1.0.0
 pkgrel=1
 arch=(x86_64)
 license=('MIT')
 PKGB
-    (cd "$ws/packages/misc/pkg1" && GIT_CONFIG_COUNT=0 makepkg --printsrcinfo >.SRCINFO 2>/dev/null) ||
+    (cd "$ws/packages/pkg1" && GIT_CONFIG_COUNT=0 makepkg --printsrcinfo >.SRCINFO 2>/dev/null) ||
         printf 'pkgbase = pkg1\npkgname = pkg1\npkgver = 1.0.0\npkgrel = 1\narch = x86_64\nlicense = MIT\n' \
-            >"$ws/packages/misc/pkg1/.SRCINFO"
+            >"$ws/packages/pkg1/.SRCINFO"
 }
 
 # make_stubs DIR — stub `makepkg` that records the uid and HOME it runs as
@@ -251,8 +252,8 @@ if [ -z "$only" ] || [ "$only" = f ]; then
         make_stubs "$fixture/f/bin"
         # A plain-URL source makes the recipe fetchable (§D.1 candidacy): the
         # -Sw run must reach `makepkg --verifysource`.
-        printf "source=('https://example.invalid/pkg1-1.0.0.tar.gz')\n" >>"$ws/packages/misc/pkg1/PKGBUILD"
-        printf 'source = https://example.invalid/pkg1-1.0.0.tar.gz\n' >>"$ws/packages/misc/pkg1/.SRCINFO"
+        printf "source=('https://example.invalid/pkg1-1.0.0.tar.gz')\n" >>"$ws/packages/pkg1/PKGBUILD"
+        printf 'source = https://example.invalid/pkg1-1.0.0.tar.gz\n' >>"$ws/packages/pkg1/.SRCINFO"
         PATH="$fixture/f/bin:$PATH" \
             run_engine_root "$state" "$log" "$ws" -Sw pkg1
         [ "$FIXTURE_RC" = 0 ] || fail "f: the fetch run must succeed (rc=$FIXTURE_RC): $FIXTURE_OUTPUT"
@@ -285,7 +286,7 @@ if [ -z "$only" ] || [ "$only" = g ]; then
         # beside the recipe (the stub honours the engine's PKGDEST).
         [ -f "$fixture/g/cache/pkgs/pkg1-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "g: the archive must land in the build cache: $(ls -R "$fixture/g" 2>&1)"
-        [ ! -e "$ws/packages/misc/pkg1/pkg1-1.0.0-1-any.pkg.tar.zst" ] ||
+        [ ! -e "$ws/packages/pkg1/pkg1-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "g: the archive must not land beside the recipe"
     )
 fi
@@ -338,7 +339,7 @@ if [ -z "$only" ] || [ "$only" = i ]; then
         mkdir -p "$srcdest" "$conf"
         # A roster VCS source is what puts a name in scope (the doctor never
         # lists the source cache: it also holds extracted tarballs).
-        cat >"$ws/packages/misc/pkg1/PKGBUILD" <<'PKGB'
+        cat >"$ws/packages/pkg1/PKGBUILD" <<'PKGB'
 pkgname=pkg1
 pkgver=1.0.0
 pkgrel=1
@@ -347,7 +348,7 @@ license=('MIT')
 source=("git+https://example.invalid/healthy.git"
         "git+https://example.invalid/swept.git")
 PKGB
-        (cd "$ws/packages/misc/pkg1" && GIT_CONFIG_COUNT=0 makepkg --printsrcinfo >.SRCINFO 2>/dev/null) ||
+        (cd "$ws/packages/pkg1" && GIT_CONFIG_COUNT=0 makepkg --printsrcinfo >.SRCINFO 2>/dev/null) ||
             fail "i: cannot synthesize .SRCINFO"
         # Built as the build user, exactly like makepkg leaves them: one
         # healthy mirror, one whose `refs/` was swept.

@@ -17,7 +17,7 @@ runtime state) predates the engine migration and is gone.
 
 ## 1. The recipe set and topology the engine reads
 
-**Recipes** live under `packages/<category>/<package-id>/`: a `PKGBUILD`, its
+**Recipes** live under `packages/<package-id>/`: a `PKGBUILD`, its
 committed `.SRCINFO`, and the local files `makepkg` needs (patches, hooks,
 install scripts, desktop/asset files). The recipe half's own policy — what a
 recipe directory may hold, the ignore layers, licence material — is stated in
@@ -31,17 +31,14 @@ committed `.SRCINFO`. `gsa-topo` discovers manifests in a marked store,
 resolves package requirements, and hands the same records to `gsa-graph`.
 See the workspace discovery contract for provider precedence and overrides.
 
-A legacy store supplies records in `config/topology.conf` as
-`id|path|groups|edges[|tags]`.
+The `-Qt` tooling view serializes resolved recipe records as `id|path|groups|edges[|tags]`.
 
 - `id|path` binds the recipe ID to its recipe path — the only place that
   binding exists.
 - `groups` is a comma list over the six group names
   (`git, stable, core, misc, app, build-tools`); the roster is stated once,
   in the strict loader `gsa-topo`. Membership is topology data and is never
-  inferred from directory names: `core` deliberately overlaps the physical
-  categories (`autofdo-git` and `libclc-git` are `packages/git/` recipes,
-  `openssl` is a `packages/stable/` recipe — all core members), and
+  inferred from directory names. A recipe can belong to several groups and
   `build-tools` members always carry `core,build-tools` because the band is
   dispatch priority, not a partition.
 - `edges` is the comma list of recipes this one consumes — its local
@@ -79,7 +76,7 @@ disagree, the contract wins.
 - `gsa-model` — core types: recipe identity, topology records, the run
   record (`format: 2`) and its machine rendering; also the checkout-roots and
   build-layout lookup ("Where artifacts live" below).
-- `gsa-topo` — strict loaders for `config/topology.conf`,
+- `gsa-topo` — strict loaders for `gsa.toml`,
   `build-defaults.conf`, `abi-exclusions.conf` and user sets; the group
   roster is stated here, once.
 - `gsa-recipe` — committed `.SRCINFO` parsing plus a strict read-only
@@ -107,10 +104,7 @@ disagree, the contract wins.
 - `gsa-fetch` — fetch-ahead through `makepkg --verifysource` as the only
   fetch/verify engine, plus the dispatcher's bounded prefetch window.
 - `gsa-state` — the side-car state database under the state root (binpkg
-  index, run history, key-value), its write-time ownership gate, and the
-  canonical recipe store (`recipes.rs`: fetch/refresh, the one-shot
-  `ensure_store` migration — the store itself is build-user working data,
-  "Runtime state, split by owner" below).
+  index, run history, key-value) and its write-time ownership gate.
 - `gsa-qa` — the QA check registry: named report-only audit lints (the
   `-Ma` semantics) and install-refusing checks, plus the hidden `--qa-check`
   seam.
@@ -218,25 +212,16 @@ records), `world` and `sets/`, `runs/` (run history), `logs/`, `locks/` (the
 pacman mutex and the run lock), `toolchains/` (per-recipe toolchain identity
 records; a missing or changed identity invalidates that recipe's incremental
 build tree before skip decisions), `abi-repair/` (forced-rebuild markers),
-and `recipes.last-fetch` (the recipe store's refresh stamp — state, not
-store). The
+and the managed ownership ledger. The
 whole root relocates with `--state-dir PATH` (flag beats `GSA_STATE_DIR`
 beats the `gsa.conf` `state_dir` key; contract §J.3) and there is never a
 silent fallback. Every state write passes `gsa-state`'s write-time ownership
 gate: engine state is root-owned, and root-owned is correct state, not
 corruption (contract §J.5) — the gate covers the state root only.
 
-**The canonical recipe store** is build-user working data, owned by the build
-user (2026-10-17 relocation): `GSA_RECIPES_DIR` beats the gsa.conf
-`recipe_dir` key beats `<build-user-home>/.local/share/gsa/recipes`
-(`gsa_model::config::recipe_root`) — deliberately never below the state root,
-because build-domain tools (makepkg, `updpkgsums`, recipe-eval bash) run as
-the build user and must be able to write where they run; `--state-dir`/
-`GSA_STATE_DIR` never influence it. The engine chowns what it lands (after
-fetch, after migration, after a root-side git reset), and one-shot
-`ensure_store` migration moves a legacy `<state>/recipes` into place
-preserving `.git` and any dirty worktree (both trees → the resolved store
-wins, the legacy tree is left in place; a move failure is a hard error).
+The engine fetches selected recipe bundles on demand. Development workspaces
+remain under their owner’s control. Legacy checkouts require the external
+migration utility. State overrides never select a recipe source.
 
 **makepkg state** — build trees, staging, and finished package archives —
 lands in the **build user's cache**, never beside the recipe (the W4a

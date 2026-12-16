@@ -440,7 +440,7 @@ write_srcinfo() {
     local dir=$1 base=$2
     shift 2
     {
-        printf 'pkgbase = %s\n' "$base"
+        printf 'pkgbase = %s\npkgver = 1.0.0\npkgrel = 1\n' "$base"
         printf 'pkgname = %s\n' "$base"
         printf '%s\n' "$@"
     } >"$dir/.SRCINFO"
@@ -1115,6 +1115,8 @@ checks=$((checks + 3))
     pkgbuild="$ws/packages/libs-git/PKGBUILD"
     cp "$pkgbuild" "$tmp/pkgbuild.bak"
     sed -i 's/^pkgver=.*/pkgver=2.0.0/' "$pkgbuild"
+    cp "$ws/packages/libs-git/.SRCINFO" "$tmp/info.bak"
+    sed -i "s/pkgver = .*/pkgver = 2.0.0/" "$ws/packages/libs-git/.SRCINFO"
 
     gsa_db_reset
     # Two soname provides on the INSTALLED record: a split library surface,
@@ -1134,6 +1136,7 @@ checks=$((checks + 3))
     # A provider whose tracked version did NOT move says nothing: the advisory
     # is about a MOVE, never about every rebuild.
     mv "$tmp/pkgbuild.bak" "$pkgbuild"
+    mv "$tmp/info.bak" "$ws/packages/libs-git/.SRCINFO"
     run_engine "$ws" -S --dry-run --leaf --no-sync --config "$ws/pacman.conf" libs-git
     printf '%s\n' "$FIXTURE_OUTPUT" >"$tmp/r2.out"
     grep -Fq 'soname advisory' "$tmp/r2.out" &&

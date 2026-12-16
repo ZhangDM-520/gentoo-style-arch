@@ -543,6 +543,7 @@ EOF
 dir="$fixture/stale-unremovable"
 make_case_workspace "$dir"
 install_fish_oracle "$dir" # §3 fish-driven deviation; frozen oracle (2026-10-14)
+set_topology_record "$dir" p1 git
 mkdir -p "$dir/state/logs/trapped"
 printf 'stale\n' >"$dir/state/logs/trapped/f.tmp.9"
 chmod 555 "$dir/state/logs/trapped" # rm -f needs write permission on the DIRECTORY

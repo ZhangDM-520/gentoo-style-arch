@@ -70,7 +70,7 @@ ws="$tmp/ws"
 make_workspace "$ws" 1 2 low
 add_package "$ws" libs-git "$gsa_meta_any"
 {
-    printf 'pkgbase = libs-git\n'
+    printf 'pkgbase = libs-git\npkgver = 1.0.0\npkgrel = 1\n'
     printf 'pkgname = libs-git\n'
     printf '\tprovides = libgreet.so\n'
     printf '\tprovides = libnew.so\n'
@@ -182,7 +182,7 @@ checks=$((checks + 3))
 # House surface trimmed to the stock's stems (libgreet.so + libold.so); the
 # stock's auto-versioned entries still normalize to the same bare stems, so
 # nothing differs.
-printf 'pkgbase = libs-git\npkgname = libs-git\n\tprovides = libgreet.so\n\tprovides = libold.so\n' \
+printf 'pkgbase = libs-git\npkgver = 1.0.0\npkgrel = 1\npkgname = libs-git\n\tprovides = libgreet.so\n\tprovides = libold.so\n' \
     >"$ws/packages/libs-git/.SRCINFO"
 run_lint
 grep -Fq 'qa-check abi-exposure: clean' <<<"$FIXTURE_OUTPUT" ||
@@ -200,7 +200,7 @@ checks=$((checks + 1))
 
 # ─── D. `gsa -Ma` renders the findings; findings stay report-only ──────────
 seed_stock
-printf 'pkgbase = libs-git\npkgname = libs-git\n\tprovides = libgreet.so\n\tprovides = libnew.so\n' \
+printf 'pkgbase = libs-git\npkgver = 1.0.0\npkgrel = 1\npkgname = libs-git\n\tprovides = libgreet.so\n\tprovides = libnew.so\n' \
     >"$ws/packages/libs-git/.SRCINFO"
 run_engine "$ws" -Ma
 ((FIXTURE_RC == 0)) ||

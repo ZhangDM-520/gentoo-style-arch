@@ -17,7 +17,7 @@ use gsa_recipe::RecipeDb;
 use gsa_topo::load_project;
 
 fn is_recipe_tree(path: &Path) -> bool {
-    gsa_model::config::is_recipe_store(path)
+    gsa_model::config::is_flat_recipe_store(path)
 }
 
 /// The checkout to exercise: `GSA_RECIPE_CHECKOUT` first (taken as given — a
@@ -29,7 +29,7 @@ fn recipe_root() -> Option<PathBuf> {
 }
 
 /// The pure decision: the environment answer wins; the in-repo fallback only
-/// counts when a workspace marker or legacy topology is present, so an engine-only
+/// counts when a workspace marker is present, so an engine-only
 /// checkout yields `None` (the skip) instead of a guaranteed failure.
 fn pick(env: Option<PathBuf>, in_repo: &Path) -> Option<PathBuf> {
     env.or_else(|| is_recipe_tree(in_repo).then(|| in_repo.to_path_buf()))
@@ -47,7 +47,11 @@ fn an_engine_only_checkout_skips_instead_of_failing() {
 
     let tree = scratch.join("with-tree");
     std::fs::create_dir_all(tree.join("config")).expect("tree dir");
-    std::fs::write(tree.join("config").join("topology.conf"), "").expect("topology");
+    std::fs::write(
+        tree.join("config").join("recipe-store.toml"),
+        "version = 1\n",
+    )
+    .expect("topology");
     assert_eq!(pick(None, &tree), Some(tree.clone()));
 
     let explicit = PathBuf::from("/srv/gsa-recipe");

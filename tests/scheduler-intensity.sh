@@ -116,7 +116,7 @@ $output"
         }' <<<"$output")
         [[ $assigned_jobs =~ ^[1-9][0-9]*$ ]] || fail "missing lane-start assignment for $id"
         log="$fixture/state-$level/logs/$id.log"
-        grep -F "fake makepkg $fixture/packages/$id" "$log" >/dev/null \
+        grep -E "fake makepkg .*/recipes/run-[0-9-]+/packages/$id$" "$log" >/dev/null \
             || fail "$id did not build under $level:" "$log"
         grep -F "GSA_BUILD_JOBS=$assigned_jobs" "$log" >/dev/null \
             || fail "lane $id did not export its GSA_BUILD_JOBS=$assigned_jobs budget under $level:" "$log"
@@ -210,11 +210,11 @@ fi
 (
     empty=$(mktemp -d "${TMPDIR:-/tmp}/gsa-intensity-empty.XXXXXX")
     trap 'rmdir "$empty"' EXIT
-    GSA_RECIPES_DIR="$empty/absent" run_engine_user "$empty" -B --intensity max p1
+ run_engine_user "$empty" -B --intensity max p1
     [[ $FIXTURE_RC == 2 && $FIXTURE_OUTPUT == *"--intensity: intensity must be one of"* ]] ||
         fail "a retired intensity must fail before workspace discovery:
 $FIXTURE_OUTPUT"
-    GSA_RECIPES_DIR="$empty/absent" GSA_INTENSITY=ex run_engine_user "$empty" -B p1
+ GSA_INTENSITY=ex run_engine_user "$empty" -B p1
     [[ $FIXTURE_RC == 2 && $FIXTURE_OUTPUT == *"GSA_INTENSITY: intensity must be one of"* ]] ||
         fail "an invalid GSA_INTENSITY must fail before workspace discovery:
 $FIXTURE_OUTPUT"

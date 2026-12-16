@@ -1,5 +1,6 @@
 //! Dynamic IgnorePkg registration (rule 9, contract §D.1 `--install-register`):
-//! an install run registers each ACCEPTED archive's `pkgbase`+`pkgname` into
+//! an install run registers each ACCEPTED archive's `pkgbase`+`pkgname`
+//! (only `pkgname` for filtered external outputs) into
 //! the `[options]` `IgnorePkg` closure of the target pacman.conf before
 //! `pacman -U`. An archive whose names cannot be established REFUSES
 //! (fail-closed, never a silent skip).

@@ -137,7 +137,7 @@ cache_dir=${GSA_ABI_NEED_CHECK_CACHE:-/var/cache/pacman/pkg}
 #
 # The flavour roster is EXPLICIT names, never a `linux-*` wildcard: the old
 # wildcard swallowed real userspace payloads (`linux-tools` ships
-# perf/turbostat, `linux-atm` its own daemons — config/topology.conf:91
+# perf/turbostat, `linux-atm` its own daemons — the linux-tools recipe
 # carries linux-tools' edges). Enumerated literally from the repo's kernel
 # recipe (packages/misc/linux-cachyos; tests/kernel-recipes.sh pins that
 # one recipe) plus the flavour names this host actually transacts

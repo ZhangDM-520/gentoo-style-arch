@@ -714,6 +714,17 @@ fn split_output_repairs_stage_under_the_recipe_id() {
         ("consumer-app-libs".to_string(), "consumer-app".to_string()),
         ("consumer-app".to_string(), "consumer-app".to_string()),
     ]);
+    // A later lane for another split cannot repair the linked library.
+    ctx.workspace_names.insert("consumer-app-cli".to_string());
+    let (blocked, repairs) = decide_with_repairs(
+        std::slice::from_ref(&candidate(&archive, Some(&recipe))),
+        &ctx,
+        &db,
+    )
+    .unwrap();
+    assert!(blocked.iter().any(|row| row.decision == Decision::Refuse));
+    assert!(repairs.is_empty());
+    ctx.workspace_names.insert("consumer-app-libs".to_string());
     let (rows, repairs) = decide_with_repairs(
         std::slice::from_ref(&candidate(&archive, Some(&recipe))),
         &ctx,
@@ -1960,6 +1971,16 @@ fn a_split_output_does_not_cover_its_pkgbase() {
             Some(SystemTime::now()),
         ),
     ]);
+    // Ordinary candidate coverage must match the --with path below.
+    let rows = decide(
+        &[candidate(&provider, None), candidate(&sibling, None)],
+        &force_ctx(),
+        &db,
+    )
+    .unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row.render().contains("abi-stock-pinner") && row.render().contains(" sndio ")));
     let mut ctx = force_ctx();
     ctx.with = vec![gsa_install::WithArchive::load(&sibling).unwrap()];
     let rendered: Vec<String> =

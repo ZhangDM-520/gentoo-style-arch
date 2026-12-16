@@ -118,7 +118,7 @@ write_srcinfo() {
     local dir=$1 base=$2
     shift 2
     {
-        printf 'pkgbase = %s\n' "$base"
+        printf 'pkgbase = %s\npkgver = 1.0.0\npkgrel = 1\n' "$base"
         printf 'pkgname = %s\n' "$base"
         printf '%s\n' "$@"
     } >"$dir/.SRCINFO"
@@ -260,7 +260,7 @@ grep -Fq "libgreet.so.2" <<<"$FIXTURE_OUTPUT" ||
 checks=$((checks + 3))
 
 # A malformed registry entry breaks every command (strict loader, like
-# topology.conf) — the registry must never silently misparse.
+# gsa.toml) — the registry must never silently misparse.
 printf 'no-pipes-here\n' >>"$ws/config/abi-exclusions.conf"
 run_engine "$ws" -Sl
 ((FIXTURE_RC == 2)) || fail "E: a malformed exclusions entry must fail the loader (rc 2, §G.1), got $FIXTURE_RC"

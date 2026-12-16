@@ -122,6 +122,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/fixture-lib.bash"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rr-v2.bash"
 
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/gsa-maint-v2.XXXXXX")
+# These archive assertions use the sibling cache selected by rr2_engine_argv.
+unset GSA_BUILD_DIR
 # Root-safe cleanup: a privileged run leaves ROOT-owned state behind (§B.10 —
 # engine-side state is root-owned), so the EXIT trap escalates first through
 # the ABSOLUTE /usr/bin/sudo (never the PATH stub).
@@ -209,7 +211,7 @@ mkdir -p "$stage"
     printf 'pkgver = 1.0.0-1\n'
     printf 'arch = any\n'
 } >"$stage/.PKGINFO"
-tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+tar --zstd -cf "${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf "$stage"
 exit 0
 EOF
@@ -319,7 +321,7 @@ if want b; then
         # disappears — the row outlives its referent.
         run_engine "$ws" -B --no-prefetch --leaf --state-dir "$state" docb
         [ "$FIXTURE_RC" = 0 ] || fail "the seeding build is rc 0, got $FIXTURE_RC: $FIXTURE_OUTPUT"
-        gone="$ws/packages/docb/docb-1.0.0-1-any.pkg.tar.zst"
+        gone="$ws/../.rr2-build/pkgs/docb-1.0.0-1-any.pkg.tar.zst"
         [ -f "$gone" ] || fail "the stub build produced no archive: $gone"
         rm -f "$gone"
 
@@ -1215,7 +1217,7 @@ source=("git+https://example.invalid/gsrc.git")' git
         [ "$FIXTURE_RC" = 3 ] || fail "a mutating verb under a held run lock is rc 3 (§K.3), got $FIXTURE_RC: $FIXTURE_OUTPUT"
         vgrep "$FIXTURE_OUTPUT" -F "run-in-flight" >/dev/null ||
             fail "the refusal must name run-in-flight: $FIXTURE_OUTPUT"
-        [ -f "$ws/packages/prbeta/prbeta-1.0.0-1-any.pkg.tar.zst" ] ||
+        [ -f "$ws/../.rr2-build/pkgs/prbeta-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "a refused prune must delete nothing"
         [ -f "$ws/packages/prbeta/src/file" ] ||
             fail "a refused prune must delete no trees"
@@ -1232,20 +1234,20 @@ source=("git+https://example.invalid/gsrc.git")' git
         run_engine "$ws" -Mc --state-dir "$state" pralpha prbeta
         [ "$FIXTURE_RC" = 0 ] || fail "-Mc is rc 0, got $FIXTURE_RC: $FIXTURE_OUTPUT"
         # The referenced recipe keeps everything, its archive named.
-        has_row "$FIXTURE_OUTPUT" "$ws/packages/pralpha/pralpha-1.0.0-1-any.pkg.tar.zst keep referenced-by-run" "referenced archive kept"
+        has_row "$FIXTURE_OUTPUT" "$ws/../.rr2-build/pkgs/pralpha-1.0.0-1-any.pkg.tar.zst keep referenced-by-run" "referenced archive kept"
         for tree in src pkg build; do
             has_row "$FIXTURE_OUTPUT" "$ws/packages/pralpha/$tree keep referenced-by-run" "referenced tree $tree kept"
             [ -d "$ws/packages/pralpha/$tree" ] || fail "referenced pralpha/$tree must survive strength 1"
         done
-        [ -f "$ws/packages/pralpha/pralpha-1.0.0-1-any.pkg.tar.zst" ] ||
+        [ -f "$ws/../.rr2-build/pkgs/pralpha-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "the run-referenced archive must survive strength 1"
         # The unreferenced selection member is pruned, its symlink kept.
         for tree in src pkg build; do
             has_row "$FIXTURE_OUTPUT" "$ws/packages/prbeta/$tree pruned staging" "pruned tree $tree"
             [ ! -e "$ws/packages/prbeta/$tree" ] || fail "prbeta/$tree must be pruned"
         done
-        has_row "$FIXTURE_OUTPUT" "$ws/packages/prbeta/prbeta-1.0.0-1-any.pkg.tar.zst pruned archive" "pruned archive"
-        [ ! -f "$ws/packages/prbeta/prbeta-1.0.0-1-any.pkg.tar.zst" ] ||
+        has_row "$FIXTURE_OUTPUT" "$ws/../.rr2-build/pkgs/prbeta-1.0.0-1-any.pkg.tar.zst pruned archive" "pruned archive"
+        [ ! -f "$ws/../.rr2-build/pkgs/prbeta-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "the unreferenced archive must be pruned"
         has_row "$FIXTURE_OUTPUT" "$ws/packages/prbeta/prbeta-link-1.0.0-1-any.pkg.tar.zst keep symlink" "symlink preserved"
         [ -L "$ws/packages/prbeta/prbeta-link-1.0.0-1-any.pkg.tar.zst" ] ||
@@ -1253,7 +1255,7 @@ source=("git+https://example.invalid/gsrc.git")' git
         [ -f "$outside" ] || fail "pruning must never follow a symlink (outside target deleted)"
         # Strength 1 prunes ONLY the selection.
         absent_row "$FIXTURE_OUTPUT" "prgamma" "strength 1 must not touch an unselected recipe"
-        [ -f "$ws/packages/prgamma/prgamma-1.0.0-1-any.pkg.tar.zst" ] ||
+        [ -f "$ws/../.rr2-build/pkgs/prgamma-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "an unselected recipe's archive must survive strength 1"
 
         # ── a live process inside a tree keeps it ────────────────────────
@@ -1301,15 +1303,15 @@ arch=(any)'
         # --state-dir would prune the default root instead (blind review).
         vgrep "$FIXTURE_OUTPUT" -F "gsa -Mcc --state-dir $state --noconfirm" >/dev/null ||
             fail "the -Mcc stop must carry the paste-safe command with its state root: $FIXTURE_OUTPUT"
-        [ -f "$ws/packages/prgamma/prgamma-1.0.0-1-any.pkg.tar.zst" ] ||
+        [ -f "$ws/../.rr2-build/pkgs/prgamma-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "the unconfirmed strength-2 run deleted an archive"
         run_engine "$ws" -Mcc --noconfirm --state-dir "$state"
         [ "$FIXTURE_RC" = 0 ] || fail "-Mcc --noconfirm is rc 0, got $FIXTURE_RC: $FIXTURE_OUTPUT"
-        has_row "$FIXTURE_OUTPUT" "$ws/packages/pralpha/pralpha-1.0.0-1-any.pkg.tar.zst keep referenced-by-run" "referenced archive kept at strength 2"
-        [ -f "$ws/packages/pralpha/pralpha-1.0.0-1-any.pkg.tar.zst" ] ||
+        has_row "$FIXTURE_OUTPUT" "$ws/../.rr2-build/pkgs/pralpha-1.0.0-1-any.pkg.tar.zst keep referenced-by-run" "referenced archive kept at strength 2"
+        [ -f "$ws/../.rr2-build/pkgs/pralpha-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "the run-referenced archive must survive strength 2"
-        has_row "$FIXTURE_OUTPUT" "$ws/packages/prgamma/prgamma-1.0.0-1-any.pkg.tar.zst pruned archive" "workspace-wide archive sweep"
-        [ ! -f "$ws/packages/prgamma/prgamma-1.0.0-1-any.pkg.tar.zst" ] ||
+        has_row "$FIXTURE_OUTPUT" "$ws/../.rr2-build/pkgs/prgamma-1.0.0-1-any.pkg.tar.zst pruned archive" "workspace-wide archive sweep"
+        [ ! -f "$ws/../.rr2-build/pkgs/prgamma-1.0.0-1-any.pkg.tar.zst" ] ||
             fail "strength 2 sweeps every unreferenced archive"
         has_row "$FIXTURE_OUTPUT" "$ws/packages/prgamma/prgamma-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions pruned vcs-sidecar" "vcs sidecar sweep"
         has_row "$FIXTURE_OUTPUT" "$ws/packages/prbeta/prbeta-link-1.0.0-1-any.pkg.tar.zst keep symlink" "symlink preserved at strength 2"
@@ -1355,9 +1357,9 @@ arch=(any)'
         esac
         # The referenced recipe keeps everything — including its pulled
         # sources — and the symlink/outside target still survive.
-        has_row "$FIXTURE_OUTPUT" "$ws/packages/pralpha/pralpha-1.0.0-1-any.pkg.tar.zst keep referenced-by-run" "referenced archive kept at strength 3"
+        has_row "$FIXTURE_OUTPUT" "$ws/../.rr2-build/pkgs/pralpha-1.0.0-1-any.pkg.tar.zst keep referenced-by-run" "referenced archive kept at strength 3"
         has_row "$FIXTURE_OUTPUT" "$ws/packages/pralpha/hsrc keep referenced-by-run" "referenced clone kept at strength 3"
-        [ -f "$ws/packages/pralpha/pralpha-1.0.0-1-any.pkg.tar.zst" ] &&
+        [ -f "$ws/../.rr2-build/pkgs/pralpha-1.0.0-1-any.pkg.tar.zst" ] &&
             [ -d "$ws/packages/pralpha/hsrc" ] ||
             fail "a run-referenced recipe keeps its files at every strength (protect.rs)"
         [ -L "$ws/packages/prbeta/prbeta-link-1.0.0-1-any.pkg.tar.zst" ] ||
@@ -1562,7 +1564,6 @@ if want j; then
         set +e
         out=$(cd "$nowhere" && env \
             GSA_CONF_DIR="$fixture/j/conf" \
-            GSA_RECIPES_DIR="$recipes" \
             GSA_STATE_DIR="$fixture/j/state" \
             GSA_BUILD_DIR="$fixture/j/build" \
             "${GSA_TEST_GSA_BIN}" -Ma 2>&1)
@@ -1803,10 +1804,9 @@ if want n; then
         mkdir -p "$fixture/n/linked-out/src"
         printf 'survivor\n' >"$fixture/n/linked-out/src/marker"
         run_engine "$ws" -Mc --dry-run --leaf --state-dir "$state" linked
-        [ "$FIXTURE_RC" = 0 ] || fail "n: symlink dry-run rc=$FIXTURE_RC: $FIXTURE_OUTPUT"
-        vgrep "$FIXTURE_OUTPUT" -F "keep outside-workspace" >/dev/null \
-            || fail "n: a symlinked recipe tree must be KEPT: [$FIXTURE_OUTPUT] rc=$FIXTURE_RC"
+        [[ $FIXTURE_RC == 2 && $FIXTURE_OUTPUT == *"unknown reference"* ]] || fail "n: symlink must be excluded from discovery: $FIXTURE_OUTPUT"
         run_engine "$ws" -Mc --leaf --state-dir "$state" linked
+        [[ $FIXTURE_RC == 2 ]] || fail "n: prune accepted symlink"
         [ -f "$fixture/n/linked-out/src/marker" ] \
             || fail "n: -Mc followed a symlinked recipe directory: $FIXTURE_OUTPUT"
     )

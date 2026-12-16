@@ -68,31 +68,8 @@ set -euo pipefail
 #  40. a failure after the publish (artifact clear) rolls the rewrite back;
 #  43. an unevaluable recipe is NAMED, never synced blind.
 #
-# Flip notes (docs/gsa-fixture-migration.md row `tests/stable-sync-checksums.sh`,
-# REWRITE class): the engine under test is `gsa` (`-B --leaf` build runs,
-# `gsa -Sy` sync-only runs, `run_engine`); fish-era prose greps re-pin against
-# the fixture's MERGED FIXTURE_OUTPUT (policy/prose output goes to stderr) and
-# outcome assertions against the `format: 2` run record via tests/lib/rr-v2.bash
-# (§H.2–§H.3): integrity stop `failed 1 - integrity-stop` + `never-started - -
-# startup-refused` rc 3 (§G.1), deferral `deferred 99 - <key>` + consumer cone
-# `parked - - waits-on-deferred`, deferral-only rc 5. `gsa -Sy` prints the
-# `Version and checksum sync this run` disposition block on stdout, emits the
-# `format: 2` run record (I1-ivy-3), and exits 0/3/5. Retired fish-era
-# sections, with reasons:
-#   * case 41's sed-argv/.SRCINFO-tmp watch: the rewrite is Rust-side
-#     (RecipeTransaction staging), no `sed` is ever invoked and the .SRCINFO
-#     scratch is created after `makepkg --printsrcinfo` exits — the tool-
-#     boundary pins cannot fire; their meaning (no scratch survives a run)
-#     re-pins below;
-#   * case 44 (-ccc/-ln naming unevaluable recipes): the engine's -M verbs
-#     parse recipes (`gsa-recipe`) and never evaluate PKGBUILDs (gsa-maint
-#     lib.rs), so no evaluation failure exists to name;
-#   * case 45 (builder-cwd relocation noise): fish 4.9.3 in-process command
-#     substitution machinery, nonexistent in a Rust process;
-#   * the `DEFERRED` marker, resume-command prose, `synced.list` witness and
-#     `Version and checksum sync this run` build-run summary are rendering
-#     (§L.3): their meanings re-pin from run-record rows and the -Sy
-#     disposition block.
+# Build the selection through -B --leaf. The cleanup stub captures the
+# prepared copy so checksum and rollback assertions inspect the worker inputs.
 # All external collaborators (pacman, curl, updpkgsums, makepkg, nvchecker,
 # sleep) are stubs on PATH: no network, nothing is really built.
 
@@ -103,7 +80,7 @@ fixture=$(mktemp -d "${TMPDIR:-/tmp}/gsa-stable-sync.XXXXXX")
 # Root-safe cleanup: privileged runs leave root-owned state litter a user-side
 # rm cannot unlink, and case 40's immutable artifact guard must be lifted
 # first or the tree cannot go at all.
-trap '/usr/bin/sudo -n chattr -i "$fixture/rollback/packages/stable/s1/src" 2>/dev/null || true; /usr/bin/sudo -n rm -rf -- "$fixture" 2>/dev/null || rm -rf -- "$fixture" 2>/dev/null || true' EXIT
+trap '/usr/bin/sudo -n rm -rf -- "$fixture" 2>/dev/null || rm -rf -- "$fixture" 2>/dev/null || true' EXIT
 
 command -v vercmp >/dev/null || {
     printf 'vercmp is required (it ships with pacman)\n' >&2
@@ -184,7 +161,6 @@ make_case_workspace() {
     # nothing in this fixture asserts on wall-clock time (see stub_sleep).
     stub_sleep "$dir"
     mkdir -p "$dir/packages/stable/s1" "$dir/fake"
-    printf 's1|packages/stable/s1|stable|\n' >>"$dir/config/topology.conf"
 
     # $pkgver must stay literal here: the anchoring reads the array by
     # sourcing the recipe, so the value has to come from the recipe's own
@@ -198,6 +174,7 @@ make_case_workspace() {
         printf 'source=("%s")\n' "$source_entry"
         printf '%s\n' "$sum_lines"
     } >"$dir/packages/stable/s1/PKGBUILD"
+    set_topology_record "$dir" s1 stable "" "" packages/stable/s1
     cat >"$dir/packages/stable/s1/.nvchecker.toml" <<'EOF'
 [s1]
 source = "github"
@@ -458,9 +435,7 @@ EOF
 
 opt_in_nvchecker() { # $1 = workspace · $2 = id · $3 = path · $4 = group
     local dir=$1 id=$2 path=$3 group=$4
-    sed -i "\|^$id|d" "$dir/config/topology.conf"
-    printf '%s|%s|%s||version-sync=nvchecker\n' "$id" "$path" "$group" \
-        >>"$dir/config/topology.conf"
+    set_topology_record "$dir" "$id" "$group" '' version-sync=nvchecker "$path"
 }
 
 make_aur_version_workspace() { # $1 = workspace
@@ -496,6 +471,7 @@ run_case() { # $1 = workspace · $2 = label · $3 = expected rc · extra args…
     # targets may be several ids (GSA_FAKE_PACKAGE_ID, space-separated) and
     # must word-split; modifiers stay before the targets per `gsa --help`.
     local targets=${GSA_FAKE_PACKAGE_ID:-s1}
+    capture_recipe_stage "$dir"
     run_engine "$dir" -B --leaf --intensity low --state-dir "$dir/state" \
         "$@" $targets
     printf '%s' "$FIXTURE_OUTPUT" >"$dir/out.txt"
@@ -504,29 +480,6 @@ run_case() { # $1 = workspace · $2 = label · $3 = expected rc · extra args…
         GSA_FAKE_MAKEPKG_FAIL GSA_FAKE_FETCH_ABSENT GSA_FAKE_PACKAGE_ID
     if ((FIXTURE_RC != expect)); then
         fail "$label: engine exited $FIXTURE_RC, want $expect:" "$dir/out.txt"
-    fi
-}
-
-run_sync() { # $1 = workspace · $2 = label · $3 = expected rc — the -Sy pass
-    local dir=$1 label=$2 expect=$3
-    export PATH="$dir/bin:$base_path"
-    export GSA_FAKE_DIR="$dir/fake"
-    export GSA_FAKE_NVCHECK_VERSION="${GSA_FAKE_NVCHECK_VERSION:-}" \
-        GSA_FAKE_NVCHECK_KEY="${GSA_FAKE_NVCHECK_KEY:-s1}" \
-        GSA_FAKE_NVCHECK_FAIL="${GSA_FAKE_NVCHECK_FAIL:-0}" \
-        GSA_FAKE_GITHUB_STATUS="${GSA_FAKE_GITHUB_STATUS:-200}" \
-        GSA_FAKE_SI_MODE="${GSA_FAKE_SI_MODE:-}"
-    run_engine "$dir" -Sy
-    printf '%s' "$FIXTURE_OUTPUT" >"$dir/out.txt"
-    unset GSA_FAKE_NVCHECK_VERSION GSA_FAKE_NVCHECK_KEY GSA_FAKE_NVCHECK_FAIL \
-        GSA_FAKE_GITHUB_STATUS GSA_FAKE_SI_MODE
-    if ((FIXTURE_RC != expect)); then
-        fail "$label: gsa -Sy exited $FIXTURE_RC, want $expect:" "$dir/out.txt"
-    fi
-    # -Sy owes the same complete record as every pass (I1-ivy-3): the
-    # disposition block is the deliverable, the record is what survives.
-    if ! grep -q -- '--- run record begin ---' <<<"$FIXTURE_OUTPUT"; then
-        fail "$label: -Sy emitted no run record (§H, I1-ivy-3):" "$dir/out.txt"
     fi
 }
 
@@ -552,7 +505,7 @@ expect_plan() { # $1 = label · $2 = pkg · $3 = plan · $4 = reason
         || fail "$label: $pkg plan reason mismatch (want '$why'):" "$FIXTURE_OUTPUT"
 }
 
-pkgfile() { printf '%s/packages/stable/s1/PKGBUILD' "$1"; }
+pkgfile() { local path=$1/packages; if [[ -f $1/prepared/stable/s1/PKGBUILD ]]; then path=$1/prepared; fi; printf "%s/stable/s1/PKGBUILD" "$path"; }
 
 # ─── Case 1: anchored and verified — the happy path ─────────────────────────
 dir="$fixture/anchor"
@@ -697,22 +650,6 @@ grep -q "^sha256sums=('$published_sha')$" "$(pkgfile "$dir")" \
     || fail 'unanchored: the recipe does not carry the refreshed sum'
 expect_row 'unanchored' s1 succeeded 0 ok
 
-# The run-level surface: the owner must be told what to review and commit —
-# the -Sy disposition block carries the fetch-only accounting (§B.4).
-dir="$fixture/unanchored-sy"
-make_case_workspace "$dir" "$repo_version-1"
-set_official_srcinfo "$dir" "$repo_version" \
-    "	source = https://example.invalid/s1-$repo_version.tar.xz" \
-    "	sha256sums = $published_sha"
-set_delivery "$dir" "$published_payload"
-run_sync "$dir" 'unanchored-sy' 0
-grep -q 'Version and checksum sync this run' "$dir/out.txt" \
-    || fail 'the -Sy disposition block does not list the synced recipe as uncommitted work'
-grep -q 'refresh-only (fetch-only sums: review before committing)' "$dir/out.txt" \
-    || fail 'the -Sy disposition block does not flag the fetch-only refresh'
-if [[ -s $dir/fake/makepkg_argv ]]; then
-    fail 'unanchored-sy: the sync pass started a build'
-fi
 
 # ─── Case 5b: the refresh itself fails → named error, parked ────────────────
 # Network down, upstream gone: updpkgsums exits non-zero. The recipe must be
@@ -815,7 +752,7 @@ set_delivery "$dir" "$published_payload"
 run_case "$dir" 'renamed' 0
 
 [[ -s $dir/fake/updpkgsums_calls ]] || fail 'renamed: the sums were never rewritten: this case is vacuous'
-[[ -f $dir/packages/stable/s1/s1-local.tar.gz ]] \
+[[ -f $dir/prepared/stable/s1/s1-local.tar.gz ]] \
     || fail 'renamed: the stub did not fetch under the override name, so this case is vacuous'
 grep -q "^sha256sums=('$published_sha')$" "$(pkgfile "$dir")" \
     || fail 'renamed: the sums were not anchored, so the override name was not resolved'
@@ -976,11 +913,11 @@ set_aur_srcinfo "$dir" s1 "$repo_version" 3 \
 set_delivery "$dir" "$published_payload"
 GSA_FAKE_NVCHECK_VERSION="$repo_version" run_case "$dir" 'aur-sync' 0
 
-grep -q "^pkgver=$repo_version$" "$dir/packages/core/s1/PKGBUILD" \
+grep -q "^pkgver=$repo_version$" "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-sync: the AUR pkgver was not applied to the core recipe'
-grep -q '^pkgrel=3$' "$dir/packages/core/s1/PKGBUILD" \
+grep -q '^pkgrel=3$' "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-sync: pkgrel was not taken from the matching AUR .SRCINFO'
-grep -q '^epoch=1$' "$dir/packages/core/s1/PKGBUILD" \
+grep -q '^epoch=1$' "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-sync: epoch was not taken from the matching AUR .SRCINFO'
 [[ -s $dir/fake/nvchecker_calls ]] \
     || fail 'aur-sync: the .nvchecker.toml resolver was not called'
@@ -988,7 +925,7 @@ grep -q '^epoch=1$' "$dir/packages/core/s1/PKGBUILD" \
     || fail 'aur-sync: no AUR checksum metadata was fetched'
 grep -q 'aur.archlinux.org/cgit/aur.git/plain/.SRCINFO' "$dir/fake/curl_calls" \
     || fail 'aur-sync: the checksum authority was not fetched from AUR'
-grep -q "^sha256sums=('$published_sha')$" "$dir/packages/core/s1/PKGBUILD" \
+grep -q "^sha256sums=('$published_sha')$" "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-sync: the fetched source was not anchored to the AUR checksum'
 grep -q 're-anchored to' "$dir/out.txt" \
     || fail 'aur-sync: the run does not name the checksum authority'
@@ -1023,24 +960,6 @@ grep -q "^sha256sums=('$published_sha')$" "$(pkgfile "$dir")" \
     || fail 'github-digest: the fetched source was not anchored to the release digest'
 grep -q 'checksums re-anchored to' "$dir/out.txt" \
     || fail 'github-digest: the run does not identify the checksum authority'
-
-# The provider-aware disposition wording lives on the -Sy surface (§B.4).
-dir="$fixture/github-digest-sy"
-make_case_workspace "$dir" '99.0.0-1' "$github_source"
-opt_in_nvchecker "$dir" s1 packages/stable/s1 stable
-cat >"$dir/packages/stable/s1/.nvchecker.toml" <<'EOF'
-[s1]
-source = "github"
-github = "example/s1"
-EOF
-make_nvchecker_stub "$dir"
-set_github_release "$dir" "$repo_version" "s1-$repo_version.tar.gz" "$published_sha"
-set_delivery "$dir" "$published_payload"
-GSA_FAKE_NVCHECK_VERSION="$repo_version" run_sync "$dir" 'github-digest-sy' 0
-grep -q 'Version and checksum sync this run' "$dir/out.txt" \
-    || fail 'github-digest-sy: the -Sy disposition block is missing'
-grep -q 'synced with GitHub example/s1' "$dir/out.txt" \
-    || fail 'github-digest-sy: the disposition block omits the version provider'
 
 # ─── Case 17: absent GitHub digest is explicit fetch-only, never a false anchor
 dir="$fixture/github-fetch-only"
@@ -1189,9 +1108,9 @@ set_aur_srcinfo "$dir" s1 "$repo_version" 3 \
 set_delivery "$dir" none
 GSA_FAKE_NVCHECK_VERSION="$repo_version" run_case "$dir" 'aur-pkgrel' 0
 
-grep -q "^pkgver=$repo_version$" "$dir/packages/core/s1/PKGBUILD" \
+grep -q "^pkgver=$repo_version$" "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-pkgrel: the recipe pkgver changed unexpectedly'
-grep -q '^pkgrel=5$' "$dir/packages/core/s1/PKGBUILD" \
+grep -q '^pkgrel=5$' "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-pkgrel: the AUR pkgrel lowered a local revision'
 [[ ! -s $dir/fake/updpkgsums_calls ]] \
     || fail 'aur-pkgrel: unchanged sources were unnecessarily refreshed'
@@ -1205,7 +1124,7 @@ set_aur_srcinfo "$dir" s1 "$repo_version" 3 \
 set_delivery "$dir" none
 GSA_FAKE_NVCHECK_VERSION="$repo_version" run_case "$dir" 'aur-pkgrel-ahead' 0
 
-grep -q '^pkgrel=3$' "$dir/packages/core/s1/PKGBUILD" \
+grep -q '^pkgrel=3$' "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-pkgrel-ahead: a newer AUR pkgrel at the same pkgver was ignored'
 [[ ! -s $dir/fake/updpkgsums_calls ]] \
     || fail 'aur-pkgrel-ahead: unchanged sources were unnecessarily refreshed'
@@ -1233,9 +1152,7 @@ dir="$fixture/gcc-snapshot"
 make_case_workspace "$dir" '99.0.0-1'
 mkdir -p "$dir/packages/core"
 mv -- "$dir/packages/stable/s1" "$dir/packages/core/gcc-snapshot"
-sed -i '/^s1|/d' "$dir/config/topology.conf"
-printf 'gcc-snapshot|packages/core/gcc-snapshot|core||version-sync=nvchecker\n' \
-    >>"$dir/config/topology.conf"
+set_topology_record "$dir" gcc-snapshot core '' version-sync=nvchecker packages/core/gcc-snapshot
 cat >"$dir/packages/core/gcc-snapshot/PKGBUILD" <<'EOF'
 pkgbase=gcc-snapshot
 pkgname=(gcc-snapshot)
@@ -1265,12 +1182,12 @@ GSA_FAKE_PACKAGE_ID=gcc-snapshot GSA_FAKE_NVCHECK_KEY=gcc-snapshot \
     GSA_FAKE_NVCHECK_VERSION="$gcc_new_version" \
     run_case "$dir" 'gcc-snapshot' 0
 
-grep -q "^pkgver=$gcc_new_version$" "$dir/packages/core/gcc-snapshot/PKGBUILD" \
+grep -q "^pkgver=$gcc_new_version$" "$dir/prepared/core/gcc-snapshot/PKGBUILD" \
     || fail 'gcc-snapshot: the AUR pkgver was not applied'
-[[ -f $dir/packages/core/gcc-snapshot/gcc-17-20260921.tar.xz ]] \
+[[ -f $dir/prepared/core/gcc-snapshot/gcc-17-20260921.tar.xz ]] \
     || fail 'gcc-snapshot: the new pkgver did not map into the snapshot source path'
 grep -q "^sha256sums=('$published_sha')$" \
-    "$dir/packages/core/gcc-snapshot/PKGBUILD" \
+    "$dir/prepared/core/gcc-snapshot/PKGBUILD" \
     || fail 'gcc-snapshot: the AUR checksum did not anchor its moved source'
 
 # ─── Case 28: an invalid snapshot mapping is rejected and rolled back ───────
@@ -1282,9 +1199,7 @@ dir="$fixture/gcc-snapshot-invalid"
 make_case_workspace "$dir" '99.0.0-1'
 mkdir -p "$dir/packages/core"
 mv -- "$dir/packages/stable/s1" "$dir/packages/core/gcc-snapshot"
-sed -i '/^s1|/d' "$dir/config/topology.conf"
-printf 'gcc-snapshot|packages/core/gcc-snapshot|core||version-sync=nvchecker\n' \
-    >>"$dir/config/topology.conf"
+set_topology_record "$dir" gcc-snapshot core '' version-sync=nvchecker packages/core/gcc-snapshot
 cat >"$dir/packages/core/gcc-snapshot/PKGBUILD" <<'EOF'
 pkgbase=gcc-snapshot
 pkgname=(gcc-snapshot)
@@ -1329,7 +1244,7 @@ set_aur_srcinfo "$dir" s1 "$repo_version" 3 \
 set_delivery "$dir" "$published_payload"
 GSA_FAKE_NVCHECK_VERSION="$repo_version" run_case "$dir" 'aur-fetch-only' 0
 
-grep -q "^sha256sums=('$published_sha')$" "$dir/packages/core/s1/PKGBUILD" \
+grep -q "^sha256sums=('$published_sha')$" "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-fetch-only: the fetched checksum was not refreshed'
 grep -q 'NOT anchored' "$dir/out.txt" \
     || fail 'aur-fetch-only: the run hid the missing AUR checksum'
@@ -1370,9 +1285,7 @@ dir="$fixture/zen-browser"
 local_source_entry='zen-source-$pkgver.tar.zst::https://github.com/zen-browser/desktop/releases/download/$pkgver/zen.source.tar.zst'
 make_case_workspace "$dir" '99.0.0-1' "$local_source_entry"
 mv -- "$dir/packages/stable/s1" "$dir/packages/stable/zen-browser-pgo"
-sed -i '/^s1|/d' "$dir/config/topology.conf"
-printf 'zen-browser-pgo|packages/stable/zen-browser-pgo|stable||version-sync=nvchecker\n' \
-    >>"$dir/config/topology.conf"
+set_topology_record "$dir" zen-browser-pgo stable '' version-sync=nvchecker packages/stable/zen-browser-pgo
 sed -i 's/^pkgname=s1$/pkgname=zen-browser/' \
     "$dir/packages/stable/zen-browser-pgo/PKGBUILD"
 cat >"$dir/packages/stable/zen-browser-pgo/.nvchecker.toml" <<'EOF'
@@ -1387,6 +1300,7 @@ set_github_release "$dir" "$repo_version" "zen.source.tar.zst" "$published_sha"
 set_delivery "$dir" "$published_payload"
 GSA_FAKE_PACKAGE_ID=zen-browser-pgo GSA_FAKE_NVCHECK_KEY=zen-browser \
     GSA_FAKE_NVCHECK_VERSION="$repo_version" run_case "$dir" 'zen-browser' 0
+zen_recipe="$dir/prepared/stable/zen-browser-pgo"
 
 grep -q "^pkgver=$repo_version$" "$zen_recipe/PKGBUILD" \
     || fail 'zen-browser: the resolved GitHub version was not applied to the id/pkgname-split recipe'
@@ -1459,6 +1373,7 @@ set_aur_srcinfo "$dir" s1 "2.0.rc2" 1 \
     "https://example.invalid/s1-2.0-rc2-4.tar.gz" "$published_sha"
 set_delivery "$dir" "$published_payload"
 GSA_FAKE_NVCHECK_VERSION="2.0.rc2" run_case "$dir" 'computed-pkgver' 0
+recipe="$dir/prepared/core/s1"
 
 # (a) the version moved through the VARIABLES
 grep -q '^_rcver=rc2$' "$recipe/PKGBUILD" \
@@ -1559,16 +1474,18 @@ grep -q "^pkgver=$repo_version$" "$(pkgfile "$dir")" \
 # not the checksum anchor.
 (
     dir="$fixture/s-resume"
+    export GSA_BUILD_DIR="$dir/build"
     make_case_workspace "$dir" "$staged_version-1" \
         "https://example.invalid/s1-$staged_version.tar.gz"
     run_case "$dir" 's-resume seed' 0
 
     # The seed run's output: the current version, newer than the recipe.
-    printf 'built payload\n' >"$dir/packages/stable/s1/s1-$staged_version-1-any.pkg.tar.zst"
+    printf "pkgbase = s1\npkgname = s1\npkgver = %s-1\narch = any\n" "$staged_version" >"$dir/.PKGINFO"
+    tar --zstd -cf "$dir/build/pkgs/s1-$staged_version-1-any.pkg.tar.zst" -C "$dir" .PKGINFO
     : >"$dir/fake/makepkg_argv"
     run_case "$dir" 's-resume still-current' 0 --skip
     if [[ -s $dir/fake/makepkg_argv ]]; then
-        fail 's-resume: --skip rebuilt a recipe whose version is current and whose archive is fresh'
+        fail "s-resume: --skip rebuilt a current recipe" "$dir/out.txt"
     fi
     expect_plan 's-resume still-current' s1 skip ok
 
@@ -1644,22 +1561,12 @@ done
 dir="$fixture/rollback"
 make_case_workspace "$dir" "$staged_version-1" \
     "https://example.invalid/s1-$staged_version.tar.gz"
-# An artifact directory rm -rf cannot clear (no write bit, one file inside).
-# Since W1 the engine's clear step runs as ROOT (it is in-process, not a
-# build-side command), so the 555 mode alone no longer stops it
-# (CAP_DAC_OVERRIDE writes through): the directory is also staged IMMUTABLE,
-# root cannot unlink inside it either, and the post-publish failure the
-# rollback wraps still fires.
-mkdir -p "$dir/packages/stable/s1/src"
-printf 'cached object\n' >"$dir/packages/stable/s1/src/keep"
-chmod 555 "$dir/packages/stable/s1/src"
-/usr/bin/sudo -n chattr +i "$dir/packages/stable/s1/src" ||
-    fail 'rollback: chattr +i failed — the root-unclearable artifact dir cannot be staged'
+# A regular file survives staging and forces remove_dir_all to return
+# ENOTDIR even when the engine has root privileges.
+printf 'unexpected file\n' >"$dir/packages/stable/s1/src"
 printf '%s\n' "$repo_version-1" >"$dir/fake/repo_version"
 cp -- "$(pkgfile "$dir")" "$dir/pre-PKGBUILD"
 run_case "$dir" 'rollback' 3
-/usr/bin/sudo -n chattr -i "$dir/packages/stable/s1/src" 2>/dev/null || true
-chmod -R u+w "$dir/packages/stable/s1"     # asserts below must not need the mode
 grep -q 'could not clear stale build artifacts' "$dir/out.txt" \
     || fail 'rollback: the failing step is not named'
 cmp -s "$dir/pre-PKGBUILD" "$(pkgfile "$dir")" \
@@ -1711,9 +1618,9 @@ make_aur_version_workspace "$dir"
 set_delivery "$dir" "$published_payload"
 GSA_FAKE_NVCHECK_VERSION="$repo_version" run_case "$dir" 'aur-superset' 0
 
-grep -q "^pkgver=$repo_version$" "$dir/packages/core/s1/PKGBUILD" \
+grep -q "^pkgver=$repo_version$" "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-superset: the AUR pkgver was not applied to the recipe'
-grep -q "^sha256sums=('$published_sha')$" "$dir/packages/core/s1/PKGBUILD" \
+grep -q "^sha256sums=('$published_sha')$" "$dir/prepared/core/s1/PKGBUILD" \
     || fail 'aur-superset: the recipe source was not anchored to the AUR checksum'
 [[ -s $dir/fake/makepkg_argv ]] \
     || fail 'aur-superset: the build did not run although every recipe source was published'

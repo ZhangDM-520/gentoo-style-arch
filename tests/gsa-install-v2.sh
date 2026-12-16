@@ -226,9 +226,9 @@ if [ "$id" = "${GSA_FAKE_PGO_PACKAGE:-}" ]; then
     printf '# baked /home/u/build/train.gcda\n' >"$stage/usr/lib/libp.so"
 fi
 if [ -d "$stage/usr/lib" ]; then
-    tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO usr
+    tar --zstd -cf "${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO usr
 else
-    tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+    tar --zstd -cf "${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 fi
 rm -rf "$stage"
 printf 'END %s %s\n' "$id" "$(date +%s%N)" >>"${GSA_FAKE_SPAWN_LOG:?}"
@@ -306,6 +306,9 @@ if [ "$nth" != 0 ] && [ -n "${GSA_FAKE_OWNERSHIP_DB:-}" ]; then
             chown -R "${SUDO_UID}:${SUDO_GID}" "$entry"
         fi
     done
+fi
+if [ "$nth" != 0 ] && [ -n "${GSA_FAKE_OWNERSHIP_BLOCK_STATE:-}" ]; then
+    mkdir "$GSA_FAKE_OWNERSHIP_BLOCK_STATE/ownership.tmp.$PPID" || exit 1
 fi
 exit 0
 EOF
@@ -554,7 +557,7 @@ $rows"
         install_ws "$empty" "$db"
         mkdir -p "$empty/packages/idle"
         printf 'pkgname=idle\npkgver=1.0.0\npkgrel=1\narch=(any)\n' >"$empty/packages/idle/PKGBUILD"
-        printf 'idle|packages/idle|git|\n' >>"$empty/config/topology.conf"
+        set_topology_record "$empty" idle git
         run_engine "$empty" -Ua --dry-run --state-dir "$fixture/a/state" --config "$empty/pacman.conf"
         [ "$FIXTURE_RC" = 0 ] || fail "an empty -Ua plan is a noop, not a failure (§E.5), got $FIXTURE_RC: $FIXTURE_OUTPUT"
         assert_row "$(printf '%s\n' "$FIXTURE_OUTPUT" | rows_only)" - noop 'empty-list' "noop empty-list under -Ua (§E.3)"        # An empty list plans ZERO packages: the `-` placeholder subject is
@@ -698,7 +701,7 @@ $rows"
         make_workspace "$shrink" 1 auto low
         install_ws "$shrink" "$db"
         add_package "$shrink" split "$gsa_meta_any" git
-        printf 'pkgbase = split\npkgname = split\npkgname = split-libs\npkgver = 1.0.0\npkgrel = 1\narch = any\n' \
+        printf 'pkgbase = split\npkgver = 1.0.0\npkgrel = 1\npkgname = split\npkgname = split-libs\narch = any\n' \
             >"$shrink/packages/split/.SRCINFO"
         stage="$fixture/a/shrink-stage"
         stage_pkginfo "$stage" split split 1.0.0-1 0
@@ -840,7 +843,7 @@ EOF
         [ "$(txn_count "$GSA_FAKE_PACMAN_LOG")" = "$expected" ] \
             || fail "want $expected pacman -U transactions (one per installed package), got $(txn_count "$GSA_FAKE_PACMAN_LOG"):" "$GSA_FAKE_PACMAN_LOG"
         for pkg in lib app tool solo; do
-            txn_argv "$GSA_FAKE_PACMAN_LOG" | grep -F -- "/packages/$pkg/$pkg-" >/dev/null \
+            txn_argv "$GSA_FAKE_PACMAN_LOG" | grep -F -- "/pkgs/$pkg-" >/dev/null \
                 || fail "no transaction named $pkg's archive:" "$GSA_FAKE_PACMAN_LOG"
         done
 
@@ -852,7 +855,7 @@ EOF
         # archive — derived from what this fixture staged, never a count.
         while read -r pkg; do
             grep < <(grep ' install ' <<<"$FIXTURE_OUTPUT") -Fq \
-                "decision=install pkg=$pkg version=0:1.0.0-1 archive=$ws/packages/$pkg/$pkg-1.0.0-1-any.pkg.tar.zst" \
+                "decision=install pkg=$pkg version=0:1.0.0-1 archive=$(realpath "$ws/../.rr2-build/pkgs")/$pkg-1.0.0-1-any.pkg.tar.zst" \
                 || fail "b: $pkg's transaction must be announced with its archive (R2-maya-7):" "$fixture/b/output.txt"
         done < <(rr2_outcome_rows <<<"$FIXTURE_OUTPUT" | awk '$2 == "succeeded" { print $1 }')
         # …and the count matches the transactions this run actually ran, so an
@@ -883,7 +886,7 @@ EOF
             || fail "b: a stand-down run must not transact:" "$GSA_FAKE_PACMAN_LOG"
         for pkg in lib app tool solo; do
             grep < <(grep ' install ' <<<"$FIXTURE_OUTPUT") -Fq \
-                "decision=skip pkg=$pkg version=0:1.0.0-1 archive=$ws/packages/$pkg/$pkg-1.0.0-1-any.pkg.tar.zst reason=already-current_0:1.0.0-1" \
+                "decision=skip pkg=$pkg version=0:1.0.0-1 archive=$(realpath "$ws/../.rr2-build/pkgs")/$pkg-1.0.0-1-any.pkg.tar.zst reason=already-current_0:1.0.0-1" \
                 || fail "b: $pkg's stand-down must be announced as a skip naming its archive (R2-maya-7):" "$fixture/b/stand-down.txt"
         done
         # The two answers never collapse: an install and a stand-down must not
@@ -1028,7 +1031,7 @@ if want d; then
         stage_pkginfo "$stage" pkg pkg-docs "$ver" 7 'depend = pkg'
         docs="$ws/packages/pkg/pkg-docs-$ver-any.pkg.tar.zst"
         make_archive "$docs" "$stage"
-        printf 'pkgbase = pkg\npkgname = pkg\npkgname = pkg-docs\n' >"$ws/packages/pkg/.SRCINFO"
+        printf 'pkgbase = pkg\npkgver = 1.0.0\npkgrel = 1\npkgname = pkg\npkgname = pkg-docs\n' >"$ws/packages/pkg/.SRCINFO"
         run_engine "$ws" -Uf --state-dir "$fixture/d/state" --config "$ws/pacman.conf" "$archive" "$docs"
         [ "$FIXTURE_RC" = 0 ] || fail "d: split transaction failed: $FIXTURE_OUTPUT"
         state="$fixture/d/state"
@@ -1074,16 +1077,9 @@ if want d; then
         [ "$(find "$db/local" -name desc -exec sha256sum {} + | sort)" = "$db_before" ] || fail "d: refresh wrote pacman DB"
         snapshot=$(sha256sum "$state/ownership.json")
 
-        # Block temp creation without touching the existing snapshot.
-        wrap="$fixture/d/gsa-wrap"
-        cat >"$wrap" <<EOF
-#!/usr/bin/env bash
-set -e
-mkdir "$state/ownership.tmp.\$\$"
-exec "$GSA_TEST_GSA_BIN" "\$@"
-EOF
-        chmod +x "$wrap"
-        GSA_TEST_GSA_BIN="$wrap" run_engine "$ws" -Uf --state-dir "$state" --config "$ws/pacman.conf" "$archive" "$docs"
+        # Block the transaction executor's snapshot write without touching the existing snapshot.
+        GSA_FAKE_OWNERSHIP_BLOCK_STATE="$state" run_engine "$ws" -Uf --state-dir "$state" \
+            --config "$ws/pacman.conf" "$archive" "$docs"
         [ "$FIXTURE_RC" = 0 ] || fail "d: state write failure changed the transaction result: $FIXTURE_OUTPUT"
         grep -F 'install landed; ownership bookkeeping incomplete' <<<"$FIXTURE_OUTPUT" >/dev/null \
             || fail "d: state write failure was silent: $FIXTURE_OUTPUT"

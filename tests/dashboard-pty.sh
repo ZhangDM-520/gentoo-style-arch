@@ -125,7 +125,7 @@ run_pty() {
     timeout 90 script -qec \
         "/usr/bin/sudo -n env GSA_BUILD_HISTORY=off PATH='$ws/bin:/usr/bin:/bin' HOME='$ws/home' \
             TMPDIR='$fixture/tmp' GSA_STATE_DIR='$state' GSA_BUILD_DIR='$fixture/build' \
-            GSA_RECIPES_DIR='$fixture/recipes' GSA_CPU_THREADS=8 GSA_MEMORY_GIB=22 \
+ GSA_CPU_THREADS=8 GSA_MEMORY_GIB=22 \
             GSA_FAKE_BUILD_SECONDS='$secs' TERM='$term' \
             bash -c 'cd \"$ws\" && exec $gsa_bin -B --leaf --lanes 2 --intensity low \
                 --state-dir \"$state\" $* p1 p2'" /dev/null >"$out" 2>&1
@@ -142,7 +142,7 @@ run_pipe() {
     set +e
     (cd "$ws" && timeout 90 /usr/bin/sudo -n env GSA_BUILD_HISTORY=off PATH="$ws/bin:/usr/bin:/bin" \
         HOME="$ws/home" TMPDIR="$fixture/tmp" GSA_STATE_DIR="$state" \
-        GSA_BUILD_DIR="$fixture/build" GSA_RECIPES_DIR="$fixture/recipes" \
+        GSA_BUILD_DIR="$fixture/build" \
         GSA_CPU_THREADS=8 GSA_MEMORY_GIB=22 GSA_FAKE_BUILD_SECONDS="$secs" \
         "$gsa_bin" -B --leaf --lanes 2 --intensity low --state-dir "$state" "$@" p1 p2) \
         >"$out" 2>&1
@@ -230,7 +230,7 @@ set +e
 timeout 90 script -qec \
     "/usr/bin/sudo -n env GSA_BUILD_HISTORY=off PATH='$ws/bin:/usr/bin:/bin' HOME='$ws/home' \
         TMPDIR='$fixture/tmp' GSA_STATE_DIR='$fixture/state-latent' \
-        GSA_BUILD_DIR='$fixture/build' GSA_RECIPES_DIR='$fixture/recipes' \
+        GSA_BUILD_DIR='$fixture/build' \
         GSA_CPU_THREADS=8 GSA_MEMORY_GIB=22 GSA_FAKE_BUILD_SECONDS=1 \
         GSA_FAKE_REAL_ARCHIVE=1 TERM=xterm \
         bash -c 'cd \"$ws\" && exec $gsa_bin -S --leaf --lanes 2 --intensity low \

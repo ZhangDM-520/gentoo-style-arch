@@ -461,21 +461,22 @@ fn strength3_cleans_unbuilt_live_staging_without_srcinfo_metadata() {
         "",
         &srcinfo("alpha", &["alpha"], "1.0", "1", &[]),
     );
-    // Add topology entry WITHOUT writing .SRCINFO (so ctx.db.get("nometa") is None).
-    let dir = fx.root.join("packages/misc/nometa");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("PKGBUILD"), "pkgname=nometa\npkgver=1\npkgrel=1\n").unwrap();
-    let topo_path = fx.root.join("config/topology.conf");
-    let mut topo = std::fs::read_to_string(&topo_path).unwrap();
-    topo.push_str("nometa|packages/misc/nometa|misc||\n");
-    std::fs::write(&topo_path, topo).unwrap();
+    let dir = fx.add_recipe(
+        "nometa",
+        "git",
+        "git",
+        "",
+        &srcinfo("nometa", &["nometa"], "1", "1", &[]),
+    );
 
     let live_src = fx.root.join(common::CACHE_DIR).join("build/nometa");
     std::fs::create_dir_all(&live_src).unwrap();
 
-    // Reopen MaintCtx so it sees the added topology record.
+    // Simulate metadata disappearing after the graph was resolved.
     fx.with_ctx(|ctx| {
-        let rows = gsa_maint::prune::strength3(ctx, true);
+        std::fs::remove_file(dir.join(".SRCINFO")).unwrap();
+        let db = gsa_recipe::RecipeDb::load(ctx.root, &ctx.project.topology.records).unwrap();
+        let rows = gsa_maint::prune::strength3(&gsa_maint::MaintCtx { db: &db, ..*ctx }, true);
         assert!(
             rows.iter().any(|r| r.subject.contains("build/nometa")),
             "strength3 must clean live staging <builddir>/<id> even without .SRCINFO: {rows:?}"

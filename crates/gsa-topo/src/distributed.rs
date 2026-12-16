@@ -15,6 +15,34 @@ struct Marker {
     standalone: bool,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateMode {
+    Stable,
+    Devel,
+    WeeklySnapshot,
+}
+
+#[derive(Default)]
+pub struct RecipeDeclaration {
+    pub mode: Option<UpdateMode>,
+    pub stock: BTreeMap<String, String>,
+    pub checks: bool,
+    pub depends: Vec<String>,
+    pub external: BTreeSet<String>,
+}
+
+pub fn read_recipe_declaration(path: &Path) -> Result<RecipeDeclaration, TopologyError> {
+    let manifest = read_manifest(path)?;
+    Ok(RecipeDeclaration {
+        mode: manifest.update_mode,
+        stock: manifest.stock,
+        checks: manifest.checks,
+        depends: manifest.depends,
+        external: manifest.external,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -32,6 +60,9 @@ struct Manifest {
     external: BTreeSet<String>,
     #[serde(default)]
     provider_overrides: BTreeMap<String, String>,
+    update_mode: Option<UpdateMode>,
+    #[serde(default)]
+    stock: BTreeMap<String, String>,
 }
 
 /// Recipe declarations and source metadata available without a recipe bundle.
@@ -107,6 +138,14 @@ impl CatalogRecipe {
         self.topology.checks
     }
 
+    pub fn extra_requirements(&self) -> &[String] {
+        &self.topology.depends
+    }
+
+    pub fn uses_external_provider(&self, name: &str) -> bool {
+        self.topology.external.contains(name)
+    }
+
     fn into_recipe(self) -> Result<Recipe, TopologyError> {
         let origin = PathBuf::from(format!("manifest.json ({})", self.path));
         if self.path != format!("packages/{}", self.id) || matches!(self.id.as_str(), "." | "..") {
@@ -130,6 +169,8 @@ impl CatalogRecipe {
             depends: self.topology.depends,
             external: self.topology.external,
             provider_overrides: self.topology.provider_overrides,
+            update_mode: None,
+            stock: BTreeMap::new(),
         };
         validate_fields(&origin, &self.path, &metadata)?;
         from_sections(origin.clone(), self.path, metadata, &origin, sections)
@@ -167,8 +208,12 @@ fn discover(root: &Path, standalone: bool) -> Result<Vec<PathBuf>, TopologyError
     } else {
         &["core", "git", "stable"]
     };
-    for category in categories {
-        let dir = root.join("packages").join(category);
+    let packages = root.join("packages");
+    let flat = (!standalone).then(|| packages.clone());
+    for dir in flat
+        .into_iter()
+        .chain(categories.iter().map(|category| packages.join(category)))
+    {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -210,9 +255,12 @@ fn validate_fields(file: &Path, path: &str, manifest: &Manifest) -> Result<(), T
     Ok(())
 }
 
+fn read_manifest(file: &Path) -> Result<Manifest, TopologyError> {
+    toml::from_str(&read_file(file)?).map_err(|err| error(file, err.to_string()))
+}
+
 fn recipe(root: &Path, file: PathBuf, standalone: bool) -> Result<Recipe, TopologyError> {
-    let manifest: Manifest =
-        toml::from_str(&read_file(&file)?).map_err(|e| error(&file, e.to_string()))?;
+    let manifest = read_manifest(&file)?;
     let dir = file
         .parent()
         .expect("discovered recipe manifest has a parent");
@@ -266,12 +314,19 @@ fn from_sections(
     if sections.outputs.is_empty() {
         return Err(error(src, "missing pkgname"));
     }
+    if manifest.stock.iter().any(|(output, stock)| {
+        !matches!(manifest.update_mode, Some(UpdateMode::Stable))
+            || RecipeId::new(stock).is_err()
+            || !sections.outputs.iter().any(|(name, _)| name == output)
+    }) {
+        return Err(error(&file, "invalid stock output mapping"));
+    }
     let mut requirements: BTreeSet<String> = manifest.depends.iter().cloned().collect();
     let mut provides: BTreeSet<String> = manifest.provides.iter().cloned().collect();
     let mut outputs = Vec::new();
     let base = &sections.base;
     for (output, section) in sections.outputs {
-        let arches = section.get("arch").or_else(|| base.get("arch"));
+        let arches = gsa_recipe::srcinfo_output_arches(&section, base);
         if arches.is_some_and(|arches| !arches.iter().any(|arch| matches!(*arch, "any" | "x86_64")))
         {
             continue;
@@ -280,26 +335,14 @@ fn from_sections(
             return Err(error(src, format!("invalid output name {output:?}")));
         }
         outputs.push(output.to_string());
-        for field in ["provides", "depends", "makedepends", "checkdepends"] {
-            if field == "checkdepends" && !manifest.checks {
-                continue;
-            }
-            for key in [field.to_string(), format!("{field}_x86_64")] {
-                let values = section.get(key.as_str()).or_else(|| base.get(key.as_str()));
-                let target = if field == "provides" {
-                    &mut provides
-                } else {
-                    &mut requirements
-                };
-                target.extend(
-                    values
-                        .into_iter()
-                        .flatten()
-                        .filter(|v| !v.is_empty())
-                        .map(|v| v.to_string()),
-                );
-            }
-        }
+        provides.extend(
+            gsa_recipe::srcinfo_output_values(&section, base, "provides", "x86_64")
+                .map(str::to_owned),
+        );
+        requirements.extend(
+            gsa_recipe::srcinfo_output_requirements(&section, base, "x86_64", manifest.checks)
+                .map(str::to_owned),
+        );
     }
     if outputs.is_empty() {
         return Err(error(src, "recipe has no x86_64 output"));
@@ -385,10 +428,12 @@ fn provider<'a>(
     Err(error(&recipe.file, message))
 }
 
+type DependencyEdges = BTreeMap<String, Vec<String>>;
+
 fn resolve(
     recipes: &[Recipe],
     blockers: &mut Vec<TopologyError>,
-) -> Result<Vec<BTreeMap<String, String>>, TopologyError> {
+) -> Result<Vec<DependencyEdges>, TopologyError> {
     let mut index = BTreeMap::<&str, Vec<Candidate<'_>>>::new();
     for recipe in recipes {
         let id = &recipe.manifest.id;
@@ -414,7 +459,7 @@ fn resolve(
     let mut comparisons = BTreeMap::new();
     let mut graph = Vec::new();
     for recipe in recipes {
-        let mut edges = BTreeMap::new();
+        let mut edges = DependencyEdges::new();
         let mut used = BTreeSet::new();
         for requirement in &recipe.requirements {
             let atom = atom(requirement).ok_or_else(|| {
@@ -424,7 +469,10 @@ fn resolve(
             let candidates = index.get(atom.name).map(Vec::as_slice).unwrap_or_default();
             match provider(recipe, requirement, atom, candidates, &mut comparisons) {
                 Ok(Some(id)) => {
-                    edges.insert(id.to_string(), requirement.clone());
+                    edges
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push(requirement.clone());
                 }
                 Ok(None) => {}
                 Err(reason) => blockers.push(reason),
@@ -451,9 +499,11 @@ fn resolve(
 fn check_cycles(
     recipes: &[Recipe],
     topology: &Topology,
-    graph: &[BTreeMap<String, String>],
-) -> Result<(), TopologyError> {
+    graph: &[DependencyEdges],
+    blockers: &mut Vec<TopologyError>,
+) {
     // Iterative DFS keeps malformed or unusually deep stores off the call stack.
+    // Report a witness for each back edge without enumerating every simple cycle.
     let mut state = vec![0; recipes.len()];
     for start in 0..recipes.len() {
         if state[start] != 0 {
@@ -484,20 +534,23 @@ fn check_cycles(
                     .map(|pair| {
                         let consumer = &recipes[pair[0]].manifest.id;
                         let provider = &recipes[pair[1]].manifest.id;
-                        format!("{consumer} --{}--> {provider}", graph[pair[0]][provider])
+                        format!(
+                            "{consumer} --{}--> {provider}",
+                            graph[pair[0]][provider].join(" + ")
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(error(
+                blockers.push(error(
                     &recipes[current].file,
                     format!("dependency cycle: {steps}"),
                 ));
+                continue;
             }
             state[next] = 1;
             stack.push((next, graph[next].iter()));
         }
     }
-    Ok(())
 }
 
 pub(super) fn inspect(
@@ -544,13 +597,13 @@ fn resolve_topology(
         })?;
     let mut blockers = Vec::new();
     let graph = resolve(&recipes, &mut blockers)?;
-    if let Err(reason) = check_cycles(&recipes, &topology, &graph) {
-        blockers.push(reason);
-    }
+    check_cycles(&recipes, &topology, &graph, &mut blockers);
     let mut decisions = Vec::new();
     for (record, edges) in topology.records.iter_mut().zip(graph) {
-        for (id, requirement) in edges {
-            decisions.push(format!("{} --{requirement}--> {id}", record.id));
+        for (id, requirements) in edges {
+            for requirement in requirements {
+                decisions.push(format!("{} --{requirement}--> {id}", record.id));
+            }
             record.edges.push(RecipeId::new(&id).expect("validated ID"));
         }
     }
@@ -656,6 +709,28 @@ mod tests {
             graph.position(graph.index_of("lib").unwrap())
                 < graph.position(graph.index_of("app").unwrap())
         );
+    }
+
+    #[test]
+    fn flat_recipes_are_discovered_without_a_central_edit() {
+        let store = Store::new();
+        store.add(
+            "library",
+            "update_mode = \"stable\"\n[stock]\nlibrary = \"stock-library\"\n",
+            "pkgname = library\n",
+        );
+        store.add("consumer", "", "pkgname = consumer\ndepends = library\n");
+        for name in ["consumer", "library"] {
+            std::fs::rename(
+                store.0.join("packages/stable").join(name),
+                store.0.join("packages").join(name),
+            )
+            .unwrap();
+        }
+        let topology = store.load().unwrap();
+        let consumer = topology.get("consumer").expect("flat recipe discovered");
+        assert_eq!(consumer.path, "packages/consumer");
+        assert_eq!(consumer.edges[0].as_str(), "library");
     }
 
     #[test]

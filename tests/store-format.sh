@@ -82,7 +82,7 @@ fi
 dir="$fixture/format-2"
 make_case "$dir" 2
 set_topology_record "$dir" p2 future-group
-expected="recipe store format 2 needs a newer gsa (this build supports $supported_max) — run 'sudo pacman -Syu gsa-pm', then 'sudo gsa -Sy'"
+expected="recipe store format 2 needs a newer gsa (this build supports $supported_max) — run 'sudo pacman -Syu gsa-pm'"
 if run_list "$dir"; then
     fail "a store format newer than this engine was ACCEPTED: $FIXTURE_OUTPUT"
 fi

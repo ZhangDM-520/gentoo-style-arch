@@ -227,7 +227,7 @@ impl<'a> Graph<'a> {
     /// (gsa-recipe docs/maintainer-guide.md "Updating coupled stacks"; the frozen
     /// oracle's `abi_batch_dependents` in tests/assets/build-all.fish).
     ///
-    /// One batch per anchor — `config/topology.conf`: "a batch anchor is an
+    /// One batch per anchor — the ABI policy: "a batch anchor is an
     /// abi=must package with no abi-tagged dependency" — carrying the
     /// anchor plus every abi-tagged package that transitively depends on
     /// it. The oracle's semantics, verbatim: the reverse closure traverses
@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn an_abi_tagged_dependency_makes_a_record_a_member_never_an_anchor() {
-        // topology.conf's anchor rule reads "no abi-tagged dependency" as
+        // the anchor rule reads "no abi-tagged dependency" as
         // TRANSITIVE and over both severities (the oracle's
         // `has_abi_tagged_dependency`): m's abi tag comes through the
         // untagged mid, so m is a member of a's batch (the reverse closure

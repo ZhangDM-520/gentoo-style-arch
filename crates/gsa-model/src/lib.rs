@@ -65,7 +65,7 @@ use serde::{Deserialize, Serialize};
 // Recipe identity
 // ---------------------------------------------------------------------------
 
-/// A recipe id as it appears in `config/topology.conf` (allowed characters:
+/// A recipe id as it appears in `gsa.toml` (allowed characters:
 /// `A-Za-z0-9._+-`, contract §C.1 / the strict loader's id rule).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RecipeId(String);
@@ -240,7 +240,7 @@ pub struct TopologyRecord {
     /// named recipe builds first. Not pacman dependencies (`CONTEXT.md`).
     pub edges: Vec<RecipeId>,
     pub tags: Vec<Tag>,
-    /// 1-based line of the record in `config/topology.conf`, kept so every
+    /// 1-based line of the record in `gsa.toml`, kept so every
     /// refusal can name the offender *and* its line (contract §C.5).
     pub source_line: usize,
 }

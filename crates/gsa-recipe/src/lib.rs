@@ -290,6 +290,56 @@ impl SrcinfoSections<'_> {
     }
 }
 
+/// The architecture of an output, with split-package fields overriding the base.
+pub fn srcinfo_output_arches<'a>(
+    output: &'a SrcinfoFields<'a>,
+    base: &'a SrcinfoFields<'a>,
+) -> Option<&'a [&'a str]> {
+    output
+        .get("arch")
+        .or_else(|| base.get("arch"))
+        .map(Vec::as_slice)
+}
+
+/// Build inputs are shared by all outputs of the package base.
+pub fn srcinfo_build_requirements<'a>(
+    output: &'a SrcinfoFields<'a>,
+    base: &'a SrcinfoFields<'a>,
+    arch: &'a str,
+    checks: bool,
+) -> impl Iterator<Item = &'a str> {
+    ["makedepends", "checkdepends"]
+        .into_iter()
+        .filter(move |field| checks || *field != "checkdepends")
+        .flat_map(move |field| srcinfo_output_values(output, base, field, arch))
+}
+
+/// Runtime and build requirements for one output under the selected check policy.
+pub fn srcinfo_output_requirements<'a>(
+    output: &'a SrcinfoFields<'a>,
+    base: &'a SrcinfoFields<'a>,
+    arch: &'a str,
+    checks: bool,
+) -> impl Iterator<Item = &'a str> {
+    srcinfo_output_values(output, base, "depends", arch)
+        .chain(srcinfo_build_requirements(output, base, arch, checks))
+}
+
+/// Effective architecture-independent and architecture-specific output values.
+pub fn srcinfo_output_values<'a>(
+    output: &'a SrcinfoFields<'a>,
+    base: &'a SrcinfoFields<'a>,
+    key: &str,
+    arch: &str,
+) -> impl Iterator<Item = &'a str> {
+    [key.to_owned(), format!("{key}_{arch}")]
+        .into_iter()
+        .flat_map(move |key| output.get(key.as_str()).or_else(|| base.get(key.as_str())))
+        .flatten()
+        .copied()
+        .filter(|value| !value.is_empty())
+}
+
 pub fn parse_srcinfo_sections<'a>(
     content: &'a str,
     origin: &str,

@@ -161,9 +161,15 @@ gsa <FAMILY>[cluster] [long-modifiers] [targets…] [ranges…] [-- <pacman args
 | `gsa -Qp <archive…>` | archive probe: read `.PKGINFO`, match the binpkg index row, report hash/size agreement. Its rc is the verdict — 0 every archive `agrees`, 1 any finding (`mismatch`, `unindexed`, `unreadable`, `not-a-package-archive`; the `--local-db-check health` shape), 2 a bad argv (a missing path is `archive not found`, never `malformed`) |
 | `gsa -Qb [ref…]` | binpkg index rows (retained built instances) |
 | `gsa -Qa <ref…>` | ABI report: derived token, `abi-rev=` override if any, subscriptions recorded against it |
-| `gsa -Qu` | stale set: recipes whose tracked upstream/provider version moved past what the host actually has — the **installed** version when any output is installed, else the newest complete built instance (the `--stale` query, `docs/plans/plan-gentoo-qol.md` shortlist 6). Rows: `id tracked=<ver> installed=<ver\|-> built=<ver\|->`. The installed reference landed 2026-11-11: measuring the archive alone let a refused install vanish from the set for good (built == tracked, host still behind) |
+| `gsa -Qu` | list update candidates for current GSA-owned outputs using stock versions and development source checks |
 | `gsa -Qt` | print resolved topology records `id\|path\|groups\|edges\|tags`, one per line — the tooling data channel (today `--topology`; tooling must never parse `config/` directly) |
 | `gsa -Qr` | revdep report over the installed-ELF view: unresolved `DT_NEEDED`, preserved-lib survivors, exact-pin leftovers — live (read-only, rc 0) over an on-demand view. *Correction (2026-10-28, F3):* the row previously read "deferred to a later phase" while the verb shipped; the preserved-lib registry is still Phase 4 (§J.1) and nothing writes it, so that report class is structurally empty until the preserve mode of `docs/plans/plan-native-pm.md` §4.4 lands |
+
+*Amendment (2026-12-16, offline queries under §B.3).* The installed list,
+search, reverse dependency scan and archive probe require no recipe workspace
+or catalog. `-Qb` reads the index directly for all rows or exact retained
+recipe IDs, including retired recipes. Other references use §C.1 resolution.
+`-Qi` and `-Qa` can use catalog metadata without a local checkout.
 
 *Amendment (2026-11-11, a zero-row answer).* On the HUMAN rendering a
 row-listing query states its verdict instead of printing zero bytes: `-Qb`
@@ -190,9 +196,9 @@ status pass through in both renderings.
 | `gsa -S <targets…> [ranges…]` | build the selection in build order; install each package's archives immediately after its build and **before any consumer builds** (install-before-dependents, `AGENTS.md` rule 11). Install decision is *checked* (§E) |
 | `gsa -Sl [targets…] [ranges…]` | list the ordered selection with the indices ranges address (today `-l`; with no selection, the whole set in build order) |
 | `gsa -Sw <targets…>` | fetch-only (live; `gsa fetch` is the alias) (`docs/plans/plan.md` §2): fetch and verify sources ahead of builds; no build, no install. Verdict rows are advisory (§D) — except on a `-Sw` run, where they ARE the work and set the rc. Two honest non-`ok` outcomes (added 2026-11-11): `failed local-source-missing` when a `source=()` entry with no transport is absent from the recipe directory (the build cannot start; the plan row says `fetch local-source-missing`), and `ok unverified-sums` when a REMOTE source is pinned `SKIP` (fetched, never verified — warning-class, never a clean `ok`; a detached signature's `SKIP` is excluded, since makepkg gpg-verifies it). **A disk-floor pause is one decision read by three renditions** (R2-juno-6): the same probe that stops the fetch plans `skip disk-floor`, the outcome row is `deferred disk-floor` (never `succeeded` — nothing happened), and the run is a deferral (rc 5) that keeps the package in `remaining:`. A routine skip (`vcs-only`, `not-a-candidate`) stays `succeeded`: there was nothing to fetch, so it must never re-fetch |
-| `gsa -Sy` | version-sync pass only: provider queries, recipe rewrites left uncommitted, disposition block printed, and the `format: 2` run record emitted (one `noop`/`rewritten` plan row and one outcome row per selected recipe — `succeeded`/`failed`/`deferred`; a deferral-only pass therefore leaves a record and its `-Mh` history row, never nothing at all: I1-ivy-3) (today's automatic pre-build sync made explicitly runnable) |
-| `gsa -Su [targets…] [ranges…]` | update: build+install the stale set (`-Qu`'s definition: the installed reference when one exists, else the newest built instance) with **no sync pass** — the committed versions build as-is (`pacman -Su` semantics) |
-| `gsa -Syu [targets…] [ranges…]` | sync first (`-Sy`), then build+install the stale set |
+| `gsa -Sy [--config PATH]` | refresh the pacman sync databases (§B.4 pacman database refresh amendment) |
+| `gsa -Su [targets…] [ranges…]` | rebuild managed update candidates without refreshing pacman |
+| `gsa -Syu [targets…] [ranges…]` | upgrade stock packages first, then check managed rebuilds and run the selected scope as for `-S` |
 
 Cluster letters: `f` = force install (today `-fi`: always run `pacman -U`, no
 same-version skip); `c` = prune strength 1 first (today `-c`: remove the
@@ -205,16 +211,11 @@ given (behaviour kept). A `core` selection needs no special flag: `-S @core`
 installs as it builds; `-B @core` is a deliberate build-only choice whose
 archives are installed later by `-U`.
 
-*Amendment (2026-10-17, version-sync seam — sticky mixed state, honesty).*
-The rewrite is transactional per file (each publish is one tmp+mv), but the
-PKGBUILD and the committed `.SRCINFO` publish in two separate steps: a crash
-between the PKGBUILD publish and the `.SRCINFO` rename leaves a **sticky
-mixed state** — the PKGBUILD at the new version, the committed `.SRCINFO`
-still at the old one. A re-run does **not** repair it: the pass compares the
-PKGBUILD's own `pkgver`/`pkgrel` against the provider and short-circuits
-`NoChangeReason::Current` (`gsa-recipe::sync`) before any `.SRCINFO` work.
-The named repair is `makepkg --printsrcinfo` + manual re-anchor (rule 18's
-checksum anchor). A skew lint is explicitly out of scope.
+*Amendment (2026-12-16, disposable preparation).* Explicit builds prepare
+a private copy of each selected recipe. Version and checksum changes are
+validated in that copy. An interrupted preparation cannot publish a mixed
+PKGBUILD and .SRCINFO into the development workspace.
+
 
 *Amendment (2026-10-28, H7/H8/H9 — the `-S` family stops carrying queries).*
 The table's `gsa -Ss`/`gsa -Si`/`gsa -Sg` rows are retired: query actions do
@@ -225,14 +226,10 @@ semantics (H9): it is now the no-sync stale-set update and `-Syu` is the
 sync-first form; both are live (the old "Phase 4" note is retired). Pinned by
 the `gsa --help` roster tests (`gsa-cli::help`) and the fixture battery.
 
-*Amendment (2026-11-12, W5 — the snapshot-pin provider).* A `#commit=<sha>`
-recipe that is **not** physically staged under `packages/stable` belongs to a
-fourth provider: the `-Sy` pass advances its pin to the last commit at or
-before the most recent Monday 00:00 UTC, and writes the pin and `pkgver=` in
-one transaction. The dispatch is the recipe's own source, never a tag, group
-or name: `packages/stable` stays the Arch provider's (its pins are release
-anchors, not weekly snapshots), and everything else is `not-a-snapshot` →
-Arch provider → `version-sync=nvchecker` → Arch provider, as before.
+*Amendment (2026-12-16, snapshot dispatch).* For weekly snapshot recipes,
+preparation advances the staged pin to the last commit at or before Monday
+00:00 UTC and updates `pkgver` with it. Stable recipe pins remain release
+anchors. The recipe update policy selects the provider.
 
 - **Evidence, not a query.** The commit is resolved from the recipe's own
   `SRCDEST/<makepkg name>` bare mirror (`git rev-list -1 --first-parent
@@ -259,7 +256,7 @@ Arch provider → `version-sync=nvchecker` → Arch provider, as before.
   `onlyoffice.github.io` into `onlyoffice`.
 - **Two arms, never mixed.** A missing/unsatisfiable mirror (defective
   evidence) is a DEFERRAL — `source-unfetchable`, rc 5, recipe unchanged —
-  because one un-fetched mirror must not abort a full-set `-Sy`. A defective
+  because one un-fetched mirror must not abort a full preparation pass. A defective
   RECIPE refuses (rc 3). Refusal keywords: `ref-unresolvable`,
   `no-commit-before-boundary`, `mirror-missing`, `mirror-unusable`,
   `pkgver-evaluation-failed`, `pkgver-unsafe` defer/refuse as their arm says;
@@ -271,7 +268,7 @@ Arch provider → `version-sync=nvchecker` → Arch provider, as before.
   named loudly on the report and both fields still move together. Comparing
   against the NEW commit instead reports every ordinary version move as skew.
 - Forward-only: a boundary commit that is not a descendant of the recorded
-  pin is left alone (`NoChangeReason::Current`), so a second `-Sy` in one week
+  pin is left alone (`NoChangeReason::Current`), so a second preparation pass in one week
   is a no-op and can never rewind a pin.
 
 *Amendment (2026-11-15, `mirror-unusable` + the in-place heal).* Three
@@ -294,7 +291,7 @@ tightenings of the arm above, all code truth:
    mirror; the created level is handed to the build user (rule 60). A mirror
    broken any OTHER way still defers as `mirror-unusable`.
 3. **Only `refs/` is ever touched**, so the repair cannot move a pin, drop a
-   ref or re-fetch a byte. Repair belongs to `-Sy` and `-Md --fix`; the build
+   ref or re-fetch a byte. Repair belongs to recipe preparation and `-Md --fix`; the build
    path only reports (§B.5).
 
 The mirror probe is OWNER-AGNOSTIC by construction (`safe.bareRepository=all`
@@ -339,7 +336,7 @@ variables, so a scan-only gate would guard a third of the roster. An ABSENT
 mirror is not a fault: that is
 makepkg's own first clone. The build path never heals — writing a shared
 source cache from a lane would race every other lane reading it; the repair
-is `-Sy`'s and `-Md --fix`'s (§B.4/§B.7). Pinned by `tests/anchor-defer.sh`.
+is handled by recipe preparation and `-Md --fix` (§B.4/§B.7). Pinned by `tests/anchor-defer.sh`.
 
 ### B.6 `-U` — install from archives
 
@@ -506,11 +503,16 @@ relative path, or an existing non-directory, is a usage error naming
 `--build-dir`. Both spellings are refused by non-build families through the
 ordinary deferred vocabulary. Pinned by `tests/build-dir-prompt.sh`.
 
+*Amendment (2026-12-15, continuation environment inputs).* Replay uses
+`GSA_RECIPE_CATALOG_SHA256` to select the cached catalog and
+`GSA_OFFICIAL_RECIPE_PINS` to verify official package base revisions.
+
 Engine environment inputs (the roster `gsa --help` must print; rendered from
 `crates/gsa-cli/src/help.rs`, the single layout source): `GSA_CONF`,
-`GSA_CONF_DIR`, `GSA_STATE_DIR`, `GSA_BUILD_DIR`, `GSA_RECIPES_DIR`,
+`GSA_CONF_DIR`, `GSA_STATE_DIR`, `GSA_BUILD_DIR`,
 `GSA_RECIPE_CHECKOUT`, `GSA_LANES`, `GSA_JOBS`, `GSA_INTENSITY`,
 `GSA_CPU_THREADS`, `GSA_MEMORY_GIB`, `GSA_BUILD_HISTORY`, `GSA_TARGET_CPU`,
+`GSA_RECIPE_CATALOG_SHA256`, `GSA_OFFICIAL_RECIPE_PINS`,
 `GSA_VCS_SKIP_TOLERANCE`, and `NO_COLOR` (the standard colour opt-out; the
 `--color` flag beats it, and the machine channel is never coloured, §L.9).
 `TERM` is read the way every terminal program reads it (colour only when it
@@ -547,9 +549,8 @@ points this section was silent on, resolved as the code behaves:
 
 1. **Workspace discovery (G11):** `gsa` locates the workspace from the
    current directory upward, stopping at the directory holding
-   `config/recipe-store.toml` or the legacy `config/topology.conf` (`gsa-cli::find_root`,
-   `gsa-build::find_root`). A run outside a workspace is a usage error (rc 2)
-   that names the search. The frozen fish oracle under `tests/assets/` is the
+   `config/recipe-store.toml` (§B.11). A central-only `config/topology.conf`
+   is a diagnostic boundary. The frozen fish oracle under `tests/assets/` is the
    one exception: it resolves its workspace from its own location (historical
    engine behaviour, `build-all.fish` `SCRIPT_DIR`) — which is why a fixture
    runs it from a copy beside the workspace it exercises.
@@ -582,14 +583,12 @@ points this section was silent on, resolved as the code behaves:
 
 *Amendment (2026-11-30, recipe-local topology).* A workspace marker at `config/recipe-store.toml`
 with `version = 1` selects recipe-local topology. The engine discovers
-`gsa.toml` in immediate recipe directories under `packages/core`,
-`packages/git` and `packages/stable`. Each manifest requires `id` and
+`gsa.toml` under `packages/<id>`. Each manifest requires `id` and
 `groups` and may supply `tags`, `provides`, `depends`, `external` and a
 `[provider_overrides]` table. Set `checks = true` for a recipe whose
 build enables makepkg checks. Paths come from discovery. IDs, groups and tags
 follow the existing topology policy. A malformed or unreadable marker or
-manifest is a workspace error. With no marker, the engine uses the legacy
-central topology.
+manifest is a workspace error. A central-only workspace is rejected (§B.11).
 
 The resolver reads committed `.SRCINFO` and applies generic and x86_64
 dependency and capability fields by output. It considers runtime and build
@@ -744,8 +743,8 @@ file. A half-populated directory is legal: a site may tune only `gcc`.
 `GSA_CONF_DIR` replaces the whole directory resolution with exactly one
 directory (fixture and hermetic control, like `GSA_STATE_DIR`).
 
-`gsa.conf` keys: `project`, `recipe_url`, `build_dir`, `state_dir`,
-`recipe_dir`, `srcdest`, `extra_cflags`, `extra_ldflags`. `~` expands to the build user's home (`SUDO_UID`'s
+`gsa.conf` keys: `project`, `build_dir`, `state_dir`,
+`srcdest`, `extra_cflags`, `extra_ldflags`. `~` expands to the build user's home (`SUDO_UID`'s
 home when running under `sudo`, else `HOME`); an unknown key or malformed
 line is an error naming file:line and key — never a silent default (usage
 class, rc 2). The retired `/etc/gsa.conf` is still read (as the LOWEST rung,
@@ -830,39 +829,14 @@ config>` — the composite's bytes plus the bytes of every site file it sources,
 because the composite only names those files and a flag edit in `/etc/gsa`
 must move the identity (rule 6).
 
-**Workspace resolution** (docs/plans/plan-gsa-isolation.md W3), in order: the `project`
-config key (dev/deployment override); the cwd walk (deprecated — a TTY run
-notes it, pipe output stays byte-stable); the canonical recipe store — the
-build user's working copy at `GSA_RECIPES_DIR` > config `recipe_dir` >
-`<build-user-home>/.local/share/gsa/recipes` (§J.2), fetched on demand from
-`recipe_url` (default: the recipe repository) by mutating runs and refreshed in
-place by `gsa -Sy`. The store is BUILD-USER working data, never below the
-state root (`--state-dir`/`GSA_STATE_DIR` never influence it), and a refresh
-hard-resets it, so hand edits to it are not preserved — the dev checkout is
-edit-only and `project` is the dev override (ownership and the one-shot
-migration: §J.2). Every user-visible workspace-not-found path renders the
-shared hint (code truth: `gsa_model::config::WORKSPACE_HINT`): *set `project`
-in gsa.conf, run inside the recipe repository, or fetch the store with
-`sudo gsa -Sy`* — the old cwd-only advice is retired.
-
-**Amendment 2026-11-09 — the store's upstream moved.** `DEFAULT_RECIPE_URL` is
-now `https://github.com/ZhangDM-520/gsa-recipe.git`: the recipe half lives in
-its own repository, and this one ships no recipes. A store created before the
-split still points at the old URL, so a refresh **retargets** it instead of
-leaving a stale origin: `gsa-state`'s refresh compares `remote.origin.url`
-against the resolved `recipe_url` and rewrites it (`git remote set-url`, or
-`remote add` when the origin is missing), then prints the one operator-visible
-line
-
-```
-gsa: recipe store origin retargeted: <old> → <new>
-```
-
-so the change is never silent. A store that cannot be retargeted (a populated
-non-Git directory, or a missing remote in an unreadable repo) prints a named
-note and keeps fetching from where it is — it is never replaced or deleted.
-Pinned by `tests/store-retarget.sh`.
-
+*Amendment (2026-12-16, workspace resolution and update scope).* An explicit
+`recipe_manifest_url` selects a catalog. Otherwise use `project` or the workspace
+discovered from the current directory. The default catalog is
+`https://raw.githubusercontent.com/ZhangDM-520/gsa-recipe/main/manifest.json`.
+A failed catalog request never triggers a clone. Retired `recipe_dir`,
+`recipe_url` and `GSA_RECIPES_DIR` inputs require external migration.
+`-Sy` only refreshes pacman databases. The update actions in §B.3 and §B.4
+use current managed outputs for both catalog and flat workspace selections.
 **Standalone staging** (docs/plans/plan-gsa-isolation.md W4, target shapes in §C.1): a
 run of standalone targets stages each as `packages/misc/<id>/` in its own
 workspace under `<state-dir>/standalone/` (a marker with
@@ -876,22 +850,6 @@ resolves its workspace as the staged one; each staged recipe tree is handed to
 the build user (`own_to_build_user`, §B.10) so build-side commands may write
 there. Staging failures (unreadable target, `curl` failure, unusable name) are
 usage errors naming the target.
-
-*Amendment (2026-10-17, recipe-store relocation out of the state root).* The
-canonical store is no longer `<state-dir>/recipes`. Production class: makepkg-
-family tools run AS THE BUILD USER (`setpriv`; makepkg refuses root) but their
-write surface was the ROOT-OWNED store — `sudo gsa -Sy` died at `updpkgsums
-could not refresh the checksums … ERROR: No write permission in
-/var/lib/gsa/recipes/packages/stable/curl` → `anchoring-refused` — and the
-sync's chown-back had already made store PKGBUILDs build-user-owned. Decided
-semantics: the store resolves `GSA_RECIPES_DIR` env > config `recipe_dir`
-(new key, `~` expands) > `<build-user-home>/.local/share/gsa/recipes`, is
-build-user working data (the engine chowns what it lands: after fetch, after
-migration, after a root-side git reset), and `--state-dir`/`GSA_STATE_DIR`
-never influence it (§J.2/§J.3). §B.8's env roster gains `GSA_RECIPES_DIR`,
-the twin of `recipe_dir` (`build_dir`/`GSA_BUILD_DIR` precedent). Pinned by
-`tests/gsa-store-v2.sh` sections a/d/e/f/g and `tests/gsa-sync-v2.sh`
-section 7.
 
 ## C. Selection semantics
 
@@ -1066,35 +1024,12 @@ either number. Pinned by `tests/dashboard.sh` §P8 in both directions (a range
 whose survivor is a seed is silent; one whose survivor is a consumer reports
 `added=1 of=1`).
 
-*Amendment (2026-11-20, the installed world bounds the expansion).* A
-consumer joins the expansion only when the **installed world** contains it: a
-recipe with ANY of its output names — the record id, the committed `.SRCINFO`
-pkgbase, a declared pkgname — recorded in the local pacman DB. A recipe
-installed nowhere owns no files, links through no soname and can be rebuilt by
-nothing, so it can neither break nor be covered; it must not be built, and its
-build-order prerequisites must not be installed, on the strength of an
-expansion (`AGENTS.md` rule 76). This is the §C.3 prerequisite amendment's own
-predicate ("the system has NONE of its output names installed") read at the
-expansion site. Seeds are always in scope — positional targets, group/set
-members and `<id>-snapshot` resolutions: naming an uninstalled consumer is the
-way to build it. An installed consumer reached only through an uninstalled one
-still joins, and the uninstalled intermediate rejoins as that consumer's
-missing prerequisite when it is genuinely needed.
-
-The world is read ONCE per verb and is UNKNOWN, never empty, when the local DB
-cannot be read or holds unreadable entries (rule 71). The build run, its
-`--dry-run` plan, `-Sw` and `-Su` refuse (rc 3, `startup-refused`) in that
-case, exactly as the prerequisite amendment already does; `-Sl` still answers
-— it renders the selection as given and names the refusal a run would make.
-The skip itself is silent on runs (owner decision 2026-11-20): the `-Sl`
-footer is the inspection surface, one line naming every skipped consumer
-(`Not expanded on a run (N consumer(s) not installed): …`). Non-building
-selections keep the raw closure — `-Mc` prune and the `-Sy` sync pass neither
-build nor install, and their rows are not plans. The `added=N of=M` row counts
-over the filtered listing, so it always describes the plan beside it. Pinned by
-`tests/project.sh` §3/§6 (skip, footer, named-seed exemption) and
-`tests/gsa-abi-v2.sh` for the wave half (§E.3).
-
+*Amendment (2026-12-16, managed consumer expansion).* Expand transitive
+consumers through recipes with current GSA ownership. An installed stock
+package, a cached archive or an IgnorePkg entry alone cannot qualify a consumer.
+Explicit seeds remain selectable. Missing build prerequisites follow §H.2.
+The installed system remains visible for ABI checks. `-Sl` reports consumers
+skipped for lack of current ownership. The run omits them silently.
 ### C.4 The `app` prompt and `app-cluster` rows
 
 An `@app` build or `--dry-run` on a TTY prompts to multi-select before the
@@ -1487,10 +1422,10 @@ once, as one typed structure, and rendered three ways: the streaming dashboard,
 the prose summary, and the machine block. The three renderings are views of the
 same rows; no rendering re-derives state. The block is default-on, printed to
 stdout after the dashboard finishes, and emitted on the interrupt and
-preflight-refusal paths too. The `-Sy` version-sync pass owes it as well
-(I1-ivy-3) — its rows are `noop`/`rewritten` plans and
-`succeeded`/`failed`/`deferred` outcomes, so "could not answer" and "nothing
-to do" never render identically.
+preflight-refusal paths too.
+
+*Amendment (2026-12-16, database refresh).* A standalone `-Sy` delegates
+to pacman and emits no per-recipe plan, sync event or run record.
 
 **One deliberate amendment to ADR 0003:** the record is now also *persisted*
 into the side-car run history (§J.2, `gsa -Mh`), because the side-car DB owns
@@ -1642,7 +1577,7 @@ the resume fixtures pin that a dropped semantic flag is a bug. Mirrored:
 `--dry-run`, `--leaf` (**true form only**), `--skip`, `--skip-built`,
 `--vcs-skip-tolerance N`, `--no-sync`, `--allow-broken-rustc`, `--toolchain gcc|clang`, `--fail-fast`,
 `--state-dir PATH`, `--build-dir PATH`, `--no-build-dir-prompt`,
-`--config PATH`, `--no-register-ignorepkg`,
+`--config PATH`, `--no-register-ignorepkg`, `--aur-pin BASE=COMMIT`,
 `--no-prefetch`, `--prefetch-ahead N` (non-default only), the `f` cluster
 letter, and the resolved `--lanes`/`--jobs`/`--intensity` values. (The
 `--build-dir` mirror is also what the prompt writes: an answered prompt's
@@ -1651,12 +1586,13 @@ nothing. A `GSA_BUILD_DIR` that answered the question stays an
 `env-required` entry, never a flag — the engine's own export of the chosen
 root is excluded from that list.) Never
 mirrored: the prune-strength `c` and `-Mc`/`-Mcc`/`-Mccc`; one-shot actions
-(`-Q*`, `-Sy`, `-Su`, `-Syu`, `-Ua`, `-M*`) and their sub-flags (`--fix`,
+(`-Q*`, `-Sy`, `-Su`, `-Syu`, `-Ua`, `-M*`) and their sub-flags (`--fix`, `--refresh-ownership`,
 `--prune`, `--backfill`, `--tail`, `--keep`, `--show`, `--add`, `--remove`,
 `--export-build-history`);
 `--noconfirm`, `--quiet`, `--verbose`, `--machine`, `--color`; and every hidden seam (`--install-decide`,
 `--lane-job`, `--build-history-user`, `--fetch-job`, `--stale-lock-check`, `--local-db-check`,
-`--install-register`, `--register-ignorepkg`, `--qa-check`). **`--leaf` is
+`--install-register`, `--register-ignorepkg`, `--qa-check`, `--check-recipe-catalog`, `--read-recipe-catalog`,
+`--stage-recipe-catalog`). **`--leaf` is
 mirrored only as the bare flag when true (gap G4): `--leaf=no`/`--leaf=yes`
 are not spellings §B.8 defines and must never appear in `command:` — a
 non-leaf continuation mirrors nothing and the absence IS the negation.**
@@ -1867,7 +1803,6 @@ escape flag**, and both are normative here:
 | Path | Content |
 | --- | --- |
 | `/var/lib/gsa/index/` | the binpkg index (J.4) |
-| `recipes.last-fetch` (in the state root) | the recipe store's fetch/refresh stamp — state, not store: the store itself lives outside the state root (§J.2) |
 | `/var/lib/gsa/standalone/` | standalone-target staging work areas (§B.11, §C.1): one staged one-node workspace per run, rewritten wholesale |
 | `/var/lib/gsa/abi/` | ABI token records and subscription records (`consumer\|version\|provider\|token`), the installed-ELF view `-Qr` reads (live, on demand — F3, 2026-10-28), preserved-lib registry (Phase 4 — nothing writes it yet) |
 | `/var/lib/gsa/world`, `/var/lib/gsa/sets/` | the world file and user sets (`config/sets/` remains the committed source; the state root holds the runtime copy) |
@@ -1881,14 +1816,8 @@ Logs live under the state root, not `/var/log/gsa`: one root means one
 ownership rule (§J.5), one override, and one prune story; these are per-run
 engine artifacts, not syslog material.
 
-*Amendment (2026-10-17, recipe store moved out of the state root).* The former
-`/var/lib/gsa/recipes/` row is gone: the canonical recipe store is build-user
-working data outside the state root (§J.2), and the root keeps only the
-`recipes.last-fetch` refresh stamp. `--state-dir`/`GSA_STATE_DIR` therefore
-relocate engine state only, never the store (§J.3). Pinned by
-`tests/gsa-store-v2.sh` sections a/d/e/f/g and `tests/gsa-sync-v2.sh`
-section 7.
-
+*Amendment (2026-12-16, retire store refresh).* The state root contains
+neither a checkout nor a refresh stamp for a checkout. Historical records remain readable.
 *Amendment (2026-10-23, lane-state markers).* Two run-scoped observability
 files join the state layout — they make "is it stuck?" answerable without the
 event stream:
@@ -1958,28 +1887,13 @@ to the archives by hash wherever they live; archive discovery scans the shared
 another recipe's archive. Per-archive VCS revision baselines stay with their
 archives.
 
-**The canonical recipe store** (2026-10-17 relocation) is also build-user
-working data, never engine state. It resolves `GSA_RECIPES_DIR` env > config
-`recipe_dir` (`~` expands) > `<build-user-home>/.local/share/gsa/recipes`
-(`gsa_model::config::recipe_root`) and is deliberately NOT below the state
-root: build-domain tools (makepkg, `updpkgsums`, recipe-eval bash) run as the
-build user (§B.10) and must be able to write where they run. It is the build
-user's working copy of the recipe repository, fetched from `recipe_url`
-(default: the recipe repository's origin) and refreshed in place by `gsa -Sy`
-(`fetch origin HEAD` + hard reset — hand edits are not preserved); the dev
-checkout is edit-only, `project` its override (§B.11). The engine chowns what
-it lands — after every root-side clone/fetch/reset, after migration — and only
-engine-created directory levels are ever handed over (class-b hardening: a
-user-configured store root or `build_dir` root is never recursively chowned).
-One-shot migration (`gsa_state::recipes::ensure_store`, fired on read paths
-too, so there is never two-store ambiguity): a legacy `<state-dir>/recipes`
-with the resolved store absent is MOVED into place — `rename(2)`, falling back
-to `mv` across devices — preserving `.git` and any dirty worktree byte-for-
-byte, then chowned, with one loud note; when BOTH trees exist the resolved
-store wins, the legacy tree is left in place with a note and never deleted; a
-move failure is a hard error naming the manual remedy (`move it manually or
-run sudo gsa -Sy once`).
-
+*Amendment (2026-12-16, recipe source ownership).* A development workspace
+remains under developer control. The engine never moves or takes ownership of
+a checkout. Use the external migration utility to inventory and retire old stores.
+A catalog run resolves the manifest and stages only the selected recipes and
+required dependencies. A worker stage uses a private `workers = true` marker
+and a record under `config/workers/<id>` for each lane. These records carry
+no edges and cannot serve as a workspace for a new selection.
 ### J.3 State-dir override (first-class)
 
 `--state-dir PATH` beats `GSA_STATE_DIR` beats the `gsa.conf` layers'
@@ -1990,10 +1904,7 @@ naming `--state-dir` as the remedy. There is never a silent fallback to a home
 or workspace-local directory: a split state root is the failure mode §J.5
 exists to prevent. `--build-dir PATH` (or `GSA_BUILD_DIR`, or config
 `build_dir`, §J.2) is the matching override for the build cache — the two roots are relocated
-separately and never silently merged. The canonical recipe store is
-deliberately outside this override: `--state-dir`/`GSA_STATE_DIR` never
-influence it (§J.2) — its twins are `GSA_RECIPES_DIR` and config
-`recipe_dir`.
+separately and never silently merged. A state override cannot select a recipe source.
 
 ### J.4 The binpkg index (hash-bound, manifest-v2 style)
 
@@ -2084,9 +1995,7 @@ Every state file is owned by the **privileged runner** from the moment it is
 created: mutating runs are root (§B.10), so engine state (`index/`, `runs/`,
 `logs/`, `locks/`, `kv/`) is root-owned and `run.lock` root-owned is correct
 state, not corruption (docs/plans/plan-gsa-isolation.md). The gate covers the state root
-ONLY: the canonical recipe store (§J.2) is build-user working data outside it —
-build-user ownership there is correct state, and a root-owned store is the bug
-class the 2026-10-17 relocation removed. The write-time gate quarantines
+ONLY. Development workspaces remain outside it. The write-time gate quarantines
 any file owned by someone the running engine is not as
 `<path>.stale.<epoch>.<pid>` (preserved, announced — never a silent adoption)
 before the write opens it, or fails naming the remedy (`--state-dir`). The
@@ -2314,9 +2223,8 @@ event catalog, until that surface splits.
 
 *Recorded changes (2026-10-28, interface-consistency wave).* (a) H1: `gsa
 --help` regrouped — families and command surfaces in family order (`-Q`,
-`-S`, `-B`, `-U`, `-M`); (b) H4: `-Sy` prints per-recipe status lines (human
-`·`/`✓ id: …` prose; machine `INFO sync pkg=… status=… reason=… old=… new=…` —
-a new `sync` event in the catalog, both vocabularies per rule 9); (c) H3/H6:
+`-S`, `-B`, `-U`, `-M`); (b) H4 was superseded by the database refresh
+amendment of 2026-12-16. (c) H3/H6:
 the human surface speaks per-action prose (fetch verdicts `gsa-fetch: …`, the
 exit summary de-duplicates scalars the record already answers) while the
 `format: 2` rows stay byte-stable; (d) H5: the group roster is discoverable
@@ -2384,7 +2292,7 @@ rationale each.
 | G6 registration target conf | **closed by documentation**: `--config PATH`, default `/etc/pacman.conf` | §B.8 amendment |
 | G8 preflight-refusal block shape | **closed by documentation**: the preflight-refusal and refusing-plan paths emit the FULL block (one plan and one outcome row per selected package, matching `order`) — the strict parser accepts no other shape | §H.2 amendment |
 | G10 `--lane-job` flags grammar | **closed by documentation**: `check_flag_payload` grammar + the three forbidden verification-bypass tokens | §D.1 amendment |
-| G11 workspace discovery | **closed by documentation**: `config/topology.conf` found from the cwd upward; the frozen fish oracle is the one self-located exception | §B.8 amendment |
+| G11 workspace discovery | **closed by documentation**: `config/recipe-store.toml` found from the cwd upward; the frozen fish oracle is the one self-located exception | §B.8 amendment |
 | G12 parser strictness | **closed by documentation**: the strict `format: 2` rules (no blank lines/control characters, no duplicate scalars/rows/continuation keys, plan/outcome rows agree with `order`, `rc` is the status's lane code or `-`, all four sections required, unknown continuation keys rejected, extension scalars accepted) are the normative reading, implemented by `tests/lib/rr-v2.bash rr2_body` | §H.2 amendment |
 | G7 phase mapping | **no action needed**: the phases were the migration plan's, not the contract's; the inventory assigned them and all five have landed | the fixture inventory, now archived in git history |
 | G9 v2 prose spec | **deferred**: prose wording is pinned in exactly one rendering test only (§L.5); a normative prose spec is a design task, not a cutover fix | §L.5 |
@@ -2410,13 +2318,29 @@ of `-Md --fix`. An incomplete local DB read prevents reconciliation. A
 post-transaction bookkeeping failure is reported without changing the
 landed transaction's outcome or replacing the prior snapshot.
 
+*Amendment (2026-11-30, replay of confirmed ownership writes).* After a
+successful pacman transaction, GSA saves an identity-bound ownership receipt
+before rebuilding the dependency snapshot. The shared transaction executor
+holds the GSA pacman mutex through both writes. If reconciliation fails, a later
+`-Md --refresh-ownership` can replay the receipt. It discards receipts for
+removed or replaced entries and clears receipts only after the snapshot is
+saved. Ownership queries, managed build selection and update discovery
+recognize matching receipts before maintenance refreshes the snapshot. This recovery starts once
+the receipt has been saved.
+
+*Amendment (2026-11-30, installed consumer selection in managed stores).*
+For recipe-local stores and catalog-backed work, ordinary consumer expansion
+uses GSA recipe ownership reconciled with live pacman entries. A stock package
+with a matching output name remains part of the live ABI safety view.
+Legacy topology workspaces retain their installed-name selection rule.
+
 *Amendment (2026-11-30, opt-in recipe catalog completion).* When
 `recipe_manifest_url` is configured, recipe target, output and group
 completion use the HTTPS catalog. Only those completion positions consult the
 catalog. The unprivileged invocation uses its own `$XDG_CACHE_HOME/gsa/catalogs`
 or `~/.cache/gsa/catalogs`. Entries are keyed by URL. A missing or hour-old
 entry gets a refresh attempt bounded to one second. An invalid or unavailable
-response leaves any previously validated cache usable. Completion still exits
+response or a catalog that fails publication validation leaves any previously validated cache usable. Completion still exits
 zero and emits no diagnostics on failure.
 
 *Amendment (2026-11-30, pacman database refresh).* `-Sy [--config PATH]`
@@ -2426,7 +2350,7 @@ no GSA build record. Pacman owns the transaction output and process status.
 The pre-build recipe preparation pass remains in the build pipeline.
 
 *Amendment (2026-11-30, recipe catalog publication gate).*
-`--check-recipe-catalog <manifest-path>` validates a local catalog without
+The hidden tooling seam `--check-recipe-catalog <manifest-path>` validates a local catalog without
 evaluating or fetching recipe code. It validates the shared declarative
 policy and uses the recipe-local topology resolver to reject invalid
 records, ambiguous providers, and dependency cycles. It exits 0 on a valid
@@ -2440,6 +2364,12 @@ fetch or reuse the verified archives for the selected lanes. The build user
 expands them in per-run staging and the existing scheduler consumes that
 staging. Source preparation still verifies release inputs. A catalog lane
 with unverifiable upstream inputs defers so independent lanes can proceed.
+With `--no-sync`, the catalog recipe retains its staged versions, pins and
+checksums. The normal source verification still applies.
+The `version-sync=nvchecker` recipe tag still selects the pre-build source
+tracker for stable lanes. Stable update discovery uses the Arch mapping. A
+stock lookup name does not authorize rewriting a newer staged content version
+to older stock sources.
 
 In catalog mode, `-Syu` runs pacman's stock upgrade before checking current
 GSA ownership. `-Su` uses the existing pacman sync databases. Stable output
@@ -2448,6 +2378,17 @@ Development checks use revision evidence copied from digest-bound archive
 sidecars into ownership when an install lands. Weekly snapshot checks use
 the existing Monday-boundary resolver. Once accepted, rebuilds run through
 `-S` with the catalog already selected. A dry run skips the stock transaction
+and weekly snapshot materialization.
+
+*Amendment (2026-12-07, ownership-based updates without a catalog).* A local
+workspace with `config/recipe-store.toml` uses its recipe metadata for the
+same stable, development and weekly snapshot update policies. A recipe
+without an update policy is compared by its staged `.SRCINFO` version.
+For a build, GSA stages the selected local recipe before preparing sources.
+`-Qu` shares the ownership-based selection with `-Su` and `-Syu`. Those
+commands check recorded official and AUR owners even when no recipe
+workspace is available. AUR updates consider the packaging revision and
+the recorded VCS source revisions. A dry run skips the stock transaction
 and weekly snapshot materialization.
 
 *Amendment (2026-11-30, external source builds).* An explicit package target
@@ -2488,3 +2429,59 @@ record recipe provenance and planned dependency bindings in GSA ownership.
 `-Qd` exposes them with the installed runtime dependency graph. This
 amendment adds external resolution to `-S` and its dry run. Completion and
 `-Su/-Syu` keep their existing discovery and upgrade scopes.
+
+
+*Amendment (2026-12-15, external split-output selection).* Official and
+AUR recipes build once per package base. Make and enabled check requirements
+apply to the build. Runtime resolution starts from requested or required
+outputs and follows their dependencies transitively, including siblings
+selected later by other consumers. A build-only edge within the base or a
+runtime edge of an unselected sibling cannot authorize installation,
+ownership or IgnorePkg protection of another output. For these filtered
+transactions rule 9 registers only accepted output names. The package base
+is protected only when it is itself an accepted output.
+
+*Amendment (2026-11-30, external ownership in catalog updates).* In
+catalog mode, an unfiltered `-Su` or `-Syu` checks recorded official
+outputs against the sync version and recorded AUR package bases against
+their packaging revision. Candidates retain the source, package base and
+resolved revision through the build plan. AUR revision approval and the
+normal ABI and transaction gates apply. An accepted AUR revision can
+trigger an install at the existing package version. An explicit installed
+external output or package base narrows discovery to that package. Catalog
+recipe names retain precedence. Index ranges apply to catalog-only scopes.
+After approval succeeds, the continuation records the approved AUR revisions
+as `--aur-pin` arguments. Continuations for explicit official outputs also
+carry `GSA_OFFICIAL_RECIPE_PINS` and refuse if a package's source or packaging
+commit differs on replay. A dry run does not grant or create approval.
+
+
+*Amendment (2026-11-30, external prerequisites of named catalog recipes).*
+A named catalog recipe in an unrestricted, non-leaf selection can pull in
+an AUR source prerequisite. GSA considers authored catalog provider edges,
+installed satisfiers and available official binaries when resolving the
+requirement. A source prerequisite enters the build plan and remains subject
+to normal revision approval, ABI verification and transaction checks.
+
+*Amendment (2026-11-30, catalog group and range prerequisite scope).* When
+all requested roots resolve in the catalog, dependency discovery uses the
+same group, installed consumer and index-range selection as the build.
+Interactive `@app` waits for confirmed app choices before resolving their
+dependencies.
+
+*Amendment (2026-12-01, catalog-backed fetch-only runs).*
+When a catalog is configured, `-Sw` resolves the selected recipes and
+missing prerequisites through the build planner and stages the selected
+bundles and approved external checkouts before verifying sources. It accepts
+`--config PATH` for the dependency database view and `--aur-pin
+PKGBASE=COMMIT` for revision approval. A dry run resolves recipe metadata
+without staging bundles or verifying their sources. A continuation pins the
+catalog digest and any explicitly selected official recipe revisions.
+
+*Amendment (2026-12-01, catalog-backed update queries).*
+With a recipe catalog configured, `-Qu [--config PATH]` checks current
+GSA ownership using the same stable, development, official and AUR
+candidate discovery as the update planner. It lists one rebuild target
+per line and sends evidence and deferred checks to stderr. Like an update
+dry run, it leaves weekly snapshot materialization to an update run.
+It performs no package transaction.

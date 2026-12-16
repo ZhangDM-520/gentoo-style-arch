@@ -17,8 +17,8 @@ use gsa_graph::Graph;
 use gsa_install::LocalDb;
 use gsa_model::{Group, RecipeId, TopologyRecord};
 use gsa_recipe::dependency::{atom, satisfies, CmpOp};
-use gsa_recipe::parse_srcinfo_sections;
 use gsa_recipe::sync::vercmp;
+use gsa_recipe::{parse_srcinfo_sections, srcinfo_output_arches, srcinfo_output_values};
 
 struct Requirement<'a> {
     name: &'a str,
@@ -184,14 +184,22 @@ fn supports_arch(
     fields: &gsa_recipe::SrcinfoFields<'_>,
     base: &gsa_recipe::SrcinfoFields<'_>,
 ) -> bool {
-    fields
-        .get("arch")
-        .or_else(|| base.get("arch"))
-        .is_some_and(|values| {
-            values
-                .iter()
-                .any(|arch| matches!(*arch, "any") || *arch == std::env::consts::ARCH)
-        })
+    srcinfo_output_arches(fields, base).is_some_and(|values| {
+        values
+            .iter()
+            .any(|arch| matches!(*arch, "any") || *arch == std::env::consts::ARCH)
+    })
+}
+
+fn active_output<'a, 's>(
+    sections: &'s gsa_recipe::SrcinfoSections<'a>,
+    output: &str,
+) -> Option<&'s gsa_recipe::SrcinfoFields<'a>> {
+    sections
+        .outputs
+        .iter()
+        .find(|(name, fields)| *name == output && supports_arch(fields, &sections.base))
+        .map(|(_, fields)| fields)
 }
 
 fn package_fields(
@@ -199,21 +207,22 @@ fn package_fields(
     base: &gsa_recipe::SrcinfoFields<'_>,
     key: &str,
 ) -> Vec<String> {
-    [key.to_owned(), format!("{key}_{}", std::env::consts::ARCH)]
-        .into_iter()
-        .flat_map(|key| fields.get(key.as_str()).or_else(|| base.get(key.as_str())))
-        .flatten()
-        .filter(|value| !value.is_empty())
-        .map(|value| (*value).to_owned())
+    srcinfo_output_values(fields, base, key, std::env::consts::ARCH)
+        .map(str::to_owned)
         .collect()
 }
 
 #[derive(Default)]
 pub(crate) struct ExternalPlan {
     pub recipes: BTreeMap<String, Resolved>,
+    world_error: Option<String>,
+    local_db: Option<(PathBuf, LocalDb)>,
+    selected_world: Option<crate::world::InstalledWorld>,
     edges: BTreeMap<String, BTreeSet<String>>,
     bindings: BTreeMap<String, BTreeMap<String, String>>,
     pub outputs: BTreeMap<String, BTreeSet<String>>,
+    stock_dependencies: BTreeSet<String>,
+    pub catalog_selection: Option<Selection>,
 }
 
 impl ExternalPlan {
@@ -234,9 +243,10 @@ impl ExternalPlan {
     }
 
     pub fn source_lane(&self, id: &str) -> bool {
-        self.recipes.contains_key(id)
-            || self.edges.contains_key(id)
-            || self.bindings.contains_key(id)
+        !self.stock_dependencies.contains(id)
+            && (self.recipes.contains_key(id)
+                || self.edges.contains_key(id)
+                || self.bindings.contains_key(id))
     }
 
     pub fn srcinfo(&self, row: &TopologyRecord) -> Option<&str> {
@@ -298,16 +308,30 @@ impl ExternalPlan {
                 source_line: 0,
             });
         }
-        let wire = rows
-            .iter()
-            .map(TopologyRecord::wire)
-            .collect::<Vec<_>>()
-            .join("\n");
-        project.topology =
-            gsa_topo::parse_topology(&wire, "resolved recipes", &gsa_topo::ConstProbe(true))
-                .map_err(|error| error.to_string())?;
+        project.topology = gsa_topo::Topology::from_validated_records(rows, "resolved recipes")
+            .map_err(|error| error.to_string())?;
         Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    pub(crate) fn installed_world(
+        &mut self,
+        inv: &Invocation,
+        graph: &Graph<'_>,
+        db: &gsa_recipe::RecipeDb,
+    ) -> Result<(crate::world::InstalledWorld, LocalDb), String> {
+        use crate::world::InstalledWorld;
+        if let Some(message) = self.world_error.take() {
+            return Err(message);
+        }
+        let Some((db_root, local)) = self.local_db.take() else {
+            return InstalledWorld::load(inv, graph, db);
+        };
+        let world = match self.selected_world.take() {
+            Some(world) => world.with_final_graph(graph, db, &local),
+            None => InstalledWorld::from_local(inv, graph, db, &db_root, &local)?,
+        };
+        Ok((world, local))
     }
 
     pub fn add_prerequisites(&self, selection: &mut Selection, graph: &Graph<'_>) {
@@ -327,6 +351,23 @@ impl ExternalPlan {
             }
         }
         crate::prepare::merge_prerequisites(selection, &additions, graph);
+    }
+
+    pub fn official_replay_pins(&self, inv: &Invocation) -> String {
+        self.recipes
+            .values()
+            .filter_map(|recipe| {
+                let checkout = &recipe.checkout;
+                (checkout.source == Source::Official
+                    && self.outputs.get(&checkout.base).is_some_and(|outputs| {
+                        inv.external_targets
+                            .iter()
+                            .any(|target| outputs.contains(target))
+                    }))
+                .then(|| format!("{}={}", checkout.base, checkout.commit))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     pub fn describe(&self, selection: &Selection, err: &mut dyn Write) {
@@ -356,13 +397,22 @@ struct Provider {
 struct Resolver<'a> {
     gsa: &'a Ctx<'a>,
     catalog: Option<&'a crate::catalog::Catalog>,
-    stock: Vec<Stock>,
+    stock: Option<Vec<Stock>>,
+    conf: Option<&'a Path>,
+    pacman_root: &'a Path,
     installed: LocalDb,
     plan: ExternalPlan,
     explicit: BTreeSet<String>,
 }
 
 impl Resolver<'_> {
+    fn stock(&mut self) -> Result<&[Stock], String> {
+        if self.stock.is_none() {
+            self.stock = Some(official(self.conf, self.pacman_root)?);
+        }
+        Ok(self.stock.as_deref().expect("stock loaded"))
+    }
+
     fn unique(
         &self,
         requirement: &str,
@@ -384,33 +434,41 @@ impl Resolver<'_> {
         Ok(ids.pop_first())
     }
 
-    fn gsa_provider(&self, requirement: &Requirement<'_>) -> Result<Option<Provider>, String> {
+    fn gsa_provider(
+        &self,
+        requirement: &Requirement<'_>,
+        curated: Option<&TopologyRecord>,
+    ) -> Result<Option<Provider>, String> {
         let mut exact = BTreeMap::new();
         let mut provides = BTreeMap::new();
         for row in self.gsa.graph.records() {
-            let Some(meta) = self.gsa.db.get(row.id.as_str()) else {
+            if curated.is_some_and(|consumer| !consumer.edges.contains(&row.id)) {
                 continue;
-            };
-            let version = meta.srcinfo.as_ref().and_then(|info| info.full_version());
-            let names = meta.pkgnames();
-            if names.iter().any(|name| name == requirement.name)
-                && requirement.matches(requirement.name, version.as_deref())?
-            {
-                exact.insert(row.id.to_string(), requirement.name.to_owned());
             }
+
             let Some(srcinfo) = self.gsa_srcinfo(row.id.as_str())? else {
+                if self
+                    .gsa
+                    .db
+                    .get(row.id.as_str())
+                    .is_some_and(|meta| meta.pkgnames().iter().any(|name| name == requirement.name))
+                    && requirement.matches(requirement.name, None)?
+                {
+                    exact.insert(row.id.to_string(), requirement.name.to_owned());
+                }
                 continue;
             };
             let sections =
                 parse_srcinfo_sections(&srcinfo, &row.path).map_err(|error| error.to_string())?;
+            let version = sections.full_version();
             for (name, fields) in &sections.outputs {
-                if supports_arch(fields, &sections.base)
-                    && requirement.provided_by(&package_fields(
-                        fields,
-                        &sections.base,
-                        "provides",
-                    ))?
-                {
+                if !supports_arch(fields, &sections.base) {
+                    continue;
+                }
+                if requirement.matches(name, version.as_deref())? {
+                    exact.insert(row.id.to_string(), (*name).to_owned());
+                }
+                if requirement.provided_by(&package_fields(fields, &sections.base, "provides"))? {
                     provides
                         .entry(row.id.to_string())
                         .or_insert_with(|| (*name).to_owned());
@@ -428,7 +486,9 @@ impl Resolver<'_> {
 
     fn gsa_srcinfo(&self, id: &str) -> Result<Option<String>, String> {
         if let Some(catalog) = self.catalog {
-            return Ok(catalog.source_metadata(id).map(|(srcinfo, _)| srcinfo));
+            return Ok(catalog
+                .source_metadata(id)
+                .map(|recipe| recipe.srcinfo.render()));
         }
         let Some(row) = self.gsa.project.topology.get(id) else {
             return Ok(None);
@@ -437,16 +497,33 @@ impl Resolver<'_> {
         gsa_model::read::optional(&path).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    fn external(&mut self, requirement: &Requirement<'_>) -> Result<Provider, String> {
-        for pkg in &self.stock {
+    fn stock_satisfies(&mut self, requirement: &Requirement<'_>) -> Result<bool, String> {
+        for pkg in self.stock()? {
+            if requirement.matches(&pkg.name, Some(&pkg.version))?
+                || requirement.provided_by(&pkg.provides)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn external(
+        &mut self,
+        requirement: &Requirement<'_>,
+        exclude_base: Option<&str>,
+    ) -> Result<Provider, String> {
+        let candidates = self
+            .stock()?
+            .iter()
+            .filter(|pkg| Some(pkg.base.as_str()) != exclude_base);
+        let mut official = BTreeMap::new();
+        for pkg in candidates {
             if requirement.matches(&pkg.name, Some(&pkg.version))? {
                 let (base, version, name) =
                     (pkg.base.clone(), pkg.version.clone(), pkg.name.clone());
                 return self.fetch(Source::Official, &base, Some(&version), &name, requirement);
             }
-        }
-        let mut official = BTreeMap::new();
-        for pkg in &self.stock {
             if requirement.provided_by(&pkg.provides)? {
                 official
                     .entry(pkg.base.clone())
@@ -458,21 +535,34 @@ impl Resolver<'_> {
             return self.fetch(Source::Official, &base, Some(version), name, requirement);
         }
         for pkg in aur("info", requirement.name)? {
-            if requirement.matches(&pkg.name, Some(&pkg.version))? {
+            if Some(pkg.package_base.as_str()) != exclude_base
+                && requirement.matches(&pkg.name, Some(&pkg.version))?
+            {
                 return self.fetch(Source::Aur, &pkg.package_base, None, &pkg.name, requirement);
             }
+        }
+        if let Some(provider) = self.selected_aur_provider(requirement, exclude_base)? {
+            return Ok(provider);
         }
         let mut candidates = BTreeMap::new();
         for candidate in aur("search", requirement.name)? {
             for pkg in aur("info", &candidate.name)? {
-                if requirement.provided_by(&pkg.provides)? {
+                if Some(pkg.package_base.as_str()) != exclude_base
+                    && requirement.provided_by(&pkg.provides)?
+                {
                     candidates.insert(pkg.package_base, pkg.name);
                 }
             }
         }
         let base = self
             .unique(requirement.name, candidates.keys().cloned().collect())?
-            .ok_or_else(|| format!("no recipe satisfies {}", requirement.name))?;
+            .ok_or_else(|| match exclude_base {
+                Some(base) => format!(
+                    "{base}: build prerequisite {} needs an installed or independent provider",
+                    requirement.name
+                ),
+                None => format!("no recipe satisfies {}", requirement.name),
+            })?;
         self.fetch(Source::Aur, &base, None, &candidates[&base], requirement)
     }
 
@@ -504,10 +594,6 @@ impl Resolver<'_> {
         }
         let sections =
             parse_srcinfo_sections(&recipe.srcinfo, base).map_err(|error| error.to_string())?;
-        let package = sections
-            .outputs
-            .iter()
-            .find(|(name, fields)| *name == output && supports_arch(fields, &sections.base));
         if sections
             .base
             .get("pkgbase")
@@ -519,7 +605,7 @@ impl Resolver<'_> {
                 "{base}: recipe metadata has a different package base"
             ));
         }
-        let (_, fields) = package.ok_or_else(|| {
+        let fields = active_output(&sections, output).ok_or_else(|| {
             format!("{base}: recipe metadata does not describe {output} on this architecture")
         })?;
         let actual = sections
@@ -550,8 +636,60 @@ impl Resolver<'_> {
         })
     }
 
-    fn requirements(&mut self, id: &str) -> Result<(), String> {
+    fn selected_aur_provider(
+        &self,
+        requirement: &Requirement<'_>,
+        exclude_base: Option<&str>,
+    ) -> Result<Option<Provider>, String> {
+        let mut candidates = BTreeMap::new();
+        for (id, outputs) in &self.plan.outputs {
+            let recipe = &self.plan.recipes[id];
+            if Some(id.as_str()) == exclude_base || recipe.checkout.source != Source::Aur {
+                continue;
+            }
+            let sections =
+                parse_srcinfo_sections(&recipe.srcinfo, id).map_err(|error| error.to_string())?;
+            let version = sections.full_version();
+            for (name, fields) in &sections.outputs {
+                if outputs.contains(*name)
+                    && (requirement.matches(name, version.as_deref())?
+                        || requirement.provided_by(&package_fields(
+                            fields,
+                            &sections.base,
+                            "provides",
+                        ))?)
+                {
+                    candidates
+                        .entry(id.clone())
+                        .or_insert_with(|| (*name).to_owned());
+                }
+            }
+        }
+        let recipe = self.unique(requirement.name, candidates.keys().cloned().collect())?;
+        Ok(recipe.and_then(|recipe| {
+            candidates
+                .remove(&recipe)
+                .map(|output| Provider { recipe, output })
+        }))
+    }
+
+    fn requirements(&mut self, id: &str, visited: &mut BTreeSet<String>) -> Result<(), String> {
         let external = self.plan.recipes.get(id);
+        let flat_workspace = gsa_model::config::is_flat_recipe_store(&self.gsa.project.root)
+            && !self.gsa.project.root.as_os_str().is_empty();
+        let curated = if external.is_none() && (self.catalog.is_some() || flat_workspace) {
+            self.gsa.project.topology.get(id)
+        } else {
+            None
+        };
+        let catalog_metadata = self.catalog.and_then(|catalog| catalog.source_metadata(id));
+        let local_metadata = if let Some(row) = curated.filter(|_| self.catalog.is_none()) {
+            let path = self.gsa.project.root.join(&row.path).join("gsa.toml");
+            Some(gsa_topo::read_recipe_declaration(&path).map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+
         let local_srcinfo;
         let (srcinfo, check) = if let Some(recipe) = external {
             (recipe.srcinfo.as_str(), true)
@@ -565,10 +703,8 @@ impl Resolver<'_> {
             local_srcinfo = self.gsa_srcinfo(id)?.ok_or_else(|| {
                 format!("{id}: need committed .SRCINFO to resolve source dependencies")
             })?;
-            let checks = self
-                .catalog
-                .and_then(|catalog| catalog.source_metadata(id))
-                .is_some_and(|(_, checks)| checks);
+            let checks = catalog_metadata.is_some_and(|recipe| recipe.checks_enabled())
+                || local_metadata.as_ref().is_some_and(|recipe| recipe.checks);
             // Honor GSA's authored topology edges when resolving the recipe's dependency graph.
             self.plan.edges.entry(id.to_owned()).or_default().extend(
                 row.edges
@@ -585,7 +721,18 @@ impl Resolver<'_> {
             (local_srcinfo.as_str(), checks)
         };
         let sections = parse_srcinfo_sections(srcinfo, id).map_err(|error| error.to_string())?;
-        let mut required = BTreeSet::new();
+        let extra_requirements = catalog_metadata
+            .map(|recipe| recipe.extra_requirements())
+            .or_else(|| {
+                local_metadata
+                    .as_ref()
+                    .map(|recipe| recipe.depends.as_slice())
+            })
+            .unwrap_or_default();
+        let first_visit = visited.is_empty();
+        let mut runtime = BTreeSet::new();
+        let mut build = BTreeSet::new();
+        let selected = self.plan.outputs.get(id);
         let mut own = Vec::new();
         let version = sections
             .full_version()
@@ -597,58 +744,106 @@ impl Resolver<'_> {
             let mut capabilities = vec![format!("{output}={version}")];
             capabilities.extend(package_fields(fields, &sections.base, "provides"));
             own.push(((*output).to_owned(), capabilities));
-            for field in ["depends", "makedepends", "checkdepends"] {
-                if field == "checkdepends" && !check {
-                    continue;
-                }
-                required.extend(package_fields(fields, &sections.base, field));
+            // All compatible splits share one build. Runtime dependencies
+            // belong only to the selected outputs and their sibling closure.
+            if first_visit {
+                build.extend(
+                    gsa_recipe::srcinfo_build_requirements(
+                        fields,
+                        &sections.base,
+                        std::env::consts::ARCH,
+                        check,
+                    )
+                    .map(str::to_owned),
+                );
+            }
+            if selected.is_none_or(|outputs| outputs.contains(*output))
+                && visited.insert((*output).to_owned())
+            {
+                runtime.extend(package_fields(fields, &sections.base, "depends"));
             }
         }
         if own.is_empty() {
             return Err(format!("{id}: no outputs for {}", std::env::consts::ARCH));
         }
-        for raw in required {
+        runtime.extend(extra_requirements.iter().cloned());
+        for raw in runtime.union(&build).cloned() {
             let requirement = Requirement::parse(&raw).map_err(|error| format!("{id}: {error}"))?;
             let mut own_provider = None;
             for (output, capabilities) in &own {
                 if requirement.provided_by(capabilities)? {
-                    own_provider = Some(output.clone());
-                    break;
+                    if output == requirement.name {
+                        own_provider = Some(output.clone());
+                        break;
+                    }
+                    own_provider.get_or_insert_with(|| output.clone());
                 }
             }
-            if let Some(output) = own_provider {
+            // A sibling archive cannot supply a tool before this build.
+            // Resolve shared tools independently even on a runtime overlap.
+            let needs_tool = build.contains(&raw) && self.plan.recipes.contains_key(id);
+            if let Some(output) = own_provider.filter(|_| runtime.contains(&raw) || !needs_tool) {
                 if let Some(outputs) = self.plan.outputs.get_mut(id) {
                     outputs.insert(output.clone());
                 }
-                self.plan
-                    .bindings
-                    .entry(id.to_owned())
-                    .or_default()
-                    .insert(raw, output);
-                continue;
-            }
-            let mut installed = None;
-            for pkg in self.installed.packages() {
-                if requirement.matches(&pkg.name, Some(&pkg.version))?
-                    || requirement.provided_by(&pkg.provides)?
-                {
-                    installed = Some(pkg.name.clone());
-                    break;
+                if !needs_tool {
+                    // A later runtime edge must preserve the tool used to
+                    // build this base. Runtime truth comes from the archive.
+                    self.plan
+                        .bindings
+                        .entry(id.to_owned())
+                        .or_default()
+                        .entry(raw)
+                        .or_insert(output);
+                    continue;
                 }
             }
-            if let Some(installed) = installed {
-                self.plan
-                    .bindings
-                    .entry(id.to_owned())
-                    .or_default()
-                    .insert(raw, installed);
-                continue;
-            }
-            let provider = match self.gsa_provider(&requirement)? {
-                Some(provider) => provider,
-                None => self
-                    .external(&requirement)
-                    .map_err(|error| format!("{id}: {raw}: {error}"))?,
+            let local_provider = if catalog_metadata
+                .is_some_and(|recipe| recipe.uses_external_provider(requirement.name))
+                || local_metadata
+                    .as_ref()
+                    .is_some_and(|recipe| recipe.external.contains(requirement.name))
+            {
+                None
+            } else {
+                self.gsa_provider(&requirement, curated)?
+            };
+            let provider = if let Some(provider) = local_provider {
+                provider
+            } else {
+                let mut installed = None;
+                for pkg in self.installed.packages() {
+                    if self.plan.outputs.iter().any(|(base, outputs)| {
+                        (!needs_tool || base != id) && outputs.contains(&pkg.name)
+                    }) {
+                        continue;
+                    }
+                    if requirement.matches(&pkg.name, Some(&pkg.version))?
+                        || requirement.provided_by(&pkg.provides)?
+                    {
+                        installed = Some(pkg.name.clone());
+                        break;
+                    }
+                }
+                if let Some(installed) = installed {
+                    self.plan
+                        .bindings
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(raw, installed);
+                    continue;
+                }
+                // makepkg can install stock dependencies from .SRCINFO, but
+                // it cannot see GSA-only requirements.
+                if curated.is_some()
+                    && !extra_requirements.contains(&raw)
+                    && self.stock_satisfies(&requirement)?
+                {
+                    self.plan.stock_dependencies.insert(id.to_owned());
+                    continue;
+                }
+                self.external(&requirement, needs_tool.then_some(id))
+                    .map_err(|error| format!("{id}: {raw}: {error}"))?
             };
             self.plan
                 .bindings
@@ -671,24 +866,6 @@ pub(crate) fn is_external_record(record: &TopologyRecord) -> bool {
     Path::new(&record.path).starts_with(".gsa-external")
 }
 
-pub(crate) fn can_start_without_store(inv: &Invocation) -> bool {
-    !inv.targets.is_empty()
-        && inv
-            .targets
-            .iter()
-            .all(|target| crate::catalog::valid_id(target))
-}
-
-pub(crate) fn empty_project() -> gsa_topo::ProjectConfig {
-    gsa_topo::ProjectConfig {
-        root: PathBuf::new(),
-        topology: Default::default(),
-        defaults: Default::default(),
-        abi_exclusions: Vec::new(),
-        sets: Vec::new(),
-    }
-}
-
 fn missing_targets(ctx: &Ctx<'_>, inv: &Invocation) -> Vec<(usize, String)> {
     inv.targets
         .iter()
@@ -707,16 +884,171 @@ pub(crate) fn has_missing_targets(ctx: &Ctx<'_>, inv: &Invocation) -> bool {
     !missing_targets(ctx, inv).is_empty()
 }
 
+#[derive(Default)]
+pub(crate) struct Updates {
+    by_output: BTreeMap<String, Resolved>,
+}
+
+impl Updates {
+    pub fn targets(&self) -> impl Iterator<Item = &String> {
+        self.by_output.keys()
+    }
+
+    pub fn contains_recipe(&self, id: &str) -> bool {
+        self.by_output
+            .values()
+            .any(|recipe| recipe.checkout.base == id)
+    }
+
+    pub fn discover(
+        owners: &[gsa_install::managed::CurrentOwner],
+        conf: Option<&Path>,
+        root: &Path,
+        err: &mut dyn Write,
+    ) -> Result<Self, String> {
+        let stock = if owners.iter().any(|owner| {
+            owner
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.source == Source::Official.name())
+        }) {
+            official(conf, root)?
+        } else {
+            Vec::new()
+        };
+        let mut updates = Self::default();
+        let mut revisions = BTreeMap::new();
+        let mut resolved = BTreeMap::<(String, String, Option<String>), Resolved>::new();
+        for owner in owners {
+            let Some(origin) = &owner.origin else {
+                continue;
+            };
+            let (source, version) = match origin.source.as_str() {
+                "official" => {
+                    let Some(stock) = stock
+                        .iter()
+                        .find(|pkg| pkg.name == owner.name && pkg.base == origin.base)
+                    else {
+                        let _ = writeln!(
+                            err,
+                            "gsa: {}: official source output is absent from sync metadata for {}",
+                            owner.name, origin.base
+                        );
+                        continue;
+                    };
+                    let order = vercmp(&stock.version, &owner.version).ok_or_else(|| {
+                        format!("{}: cannot compare installed and sync versions", owner.name)
+                    })?;
+                    if order <= 0 {
+                        continue;
+                    }
+                    (Source::Official, Some(stock.version.clone()))
+                }
+                "aur" => (Source::Aur, None),
+                source => return Err(format!("{}: unknown recorded source {source}", owner.name)),
+            };
+            let key = (origin.source.clone(), origin.base.clone(), version.clone());
+            if !resolved.contains_key(&key) {
+                resolved.insert(
+                    key.clone(),
+                    resolve_for_build(source, &origin.base, version.as_deref())
+                        .map_err(|error| format!("{}: {error}", owner.name))?,
+                );
+            }
+            let recipe = &resolved[&key];
+            let sections = parse_srcinfo_sections(&recipe.srcinfo, &origin.base)
+                .map_err(|error| error.to_string())?;
+            let Some(fields) = active_output(&sections, &owner.name) else {
+                let _ = writeln!(
+                    err,
+                    "gsa: {}: {} no longer produces this output on {}",
+                    owner.name,
+                    origin.base,
+                    std::env::consts::ARCH
+                );
+                continue;
+            };
+            let reason = if source == Source::Official || recipe.checkout.commit != origin.commit {
+                format!("{} at {}", source.name(), recipe.checkout.commit)
+            } else {
+                let sources =
+                    srcinfo_output_values(fields, &sections.base, "source", std::env::consts::ARCH)
+                        .filter(|source| gsa_recipe::freshness::source_vcs(source).is_some());
+                match crate::catalog::vcs_update_reason(sources, owner, &mut revisions) {
+                    Ok(Some(reason)) => reason,
+                    Ok(None) => continue,
+                    Err(reason) => {
+                        let _ = writeln!(err, "gsa: {}: {reason}", owner.name);
+                        continue;
+                    }
+                }
+            };
+            let _ = writeln!(err, "gsa: rebuild {} from {reason}", owner.name);
+            updates.by_output.insert(owner.name.clone(), recipe.clone());
+        }
+        Ok(updates)
+    }
+}
+
+pub(crate) const OFFICIAL_REPLAY_PINS: &str = "GSA_OFFICIAL_RECIPE_PINS";
+
+fn verify_official_replay(plan: &ExternalPlan) -> Result<(), String> {
+    let Some(pins) = std::env::var_os(OFFICIAL_REPLAY_PINS) else {
+        return Ok(());
+    };
+    let pins = pins.to_str().ok_or("invalid official recipe replay pins")?;
+    let mut seen = BTreeSet::new();
+    for pin in pins.split(',') {
+        let (base, commit) = pin
+            .split_once('=')
+            .ok_or("invalid official recipe replay pin")?;
+        if !crate::catalog::valid_id(base) || !valid_commit(commit) || !seen.insert(base) {
+            return Err(format!("invalid official recipe replay pin {pin:?}"));
+        }
+        match plan.recipes.get(base) {
+            Some(recipe)
+                if recipe.checkout.source == Source::Official
+                    && recipe.checkout.commit == commit => {}
+            _ => {
+                return Err(format!(
+                    "official recipe {base} no longer resolves to pinned commit {commit}"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct PlanError(pub crate::exit::Exit);
+
+impl PlanError {
+    fn world(message: String) -> Self {
+        use crate::exit::{Exit, Refusal, RefusalClass};
+        Self(Exit::Refuse(Refusal::noted(
+            RefusalClass::StartupRefused,
+            vec![format!("gsa: {message}")],
+        )))
+    }
+}
+
+impl From<String> for PlanError {
+    fn from(message: String) -> Self {
+        Self(crate::exit::Exit::Usage(message))
+    }
+}
+
 pub(crate) fn plan_project(
     project: &gsa_topo::ProjectConfig,
     root: &Path,
     catalog: Option<&crate::catalog::Catalog>,
     user_sets: &[(String, Vec<String>)],
     inv: &mut Invocation,
-) -> Result<ExternalPlan, String> {
+    updates: &Updates,
+    menu: &mut dyn Write,
+) -> Result<ExternalPlan, PlanError> {
     let graph = Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
     let db = ExternalPlan::default().recipe_db(root, &graph, catalog)?;
-    plan(
+    let result = plan(
         &Ctx {
             project,
             graph: &graph,
@@ -725,28 +1057,52 @@ pub(crate) fn plan_project(
         },
         inv,
         catalog,
-    )
+        updates,
+        menu,
+    )?;
+    verify_official_replay(&result)?;
+    Ok(result)
 }
 
 fn plan(
     ctx: &Ctx<'_>,
     inv: &mut Invocation,
     catalog: Option<&crate::catalog::Catalog>,
-) -> Result<ExternalPlan, String> {
+    updates: &Updates,
+    menu: &mut dyn Write,
+) -> Result<ExternalPlan, PlanError> {
     let missing = missing_targets(ctx, inv);
-    if missing.is_empty() {
+    for (index, target) in inv.targets.iter().enumerate() {
+        if updates.by_output.contains_key(target) && !missing.iter().any(|(idx, _)| *idx == index) {
+            return Err(format!(
+                "{target}: recorded external update conflicts with current GSA target resolution"
+            )
+            .into());
+        }
+    }
+    let named_locally = missing.is_empty();
+    // A curated leaf plan is exact. External roots still require their
+    // source lanes, including when a mixed selection requests --leaf.
+    if inv.leaf && named_locally {
         return Ok(ExternalPlan::default());
     }
     let conf = inv.config.as_deref().map(Path::new);
-    let root = gsa_install::pacman_db_root_for(conf)?;
-    let installed = LocalDb::load(&root)?;
-    if let Some(error) = crate::world::completeness_error(&installed) {
-        return Err(error);
-    }
+    let (root, installed) = match crate::world::InstalledWorld::load_local(inv) {
+        Ok(world) => world,
+        Err(message) if named_locally && !inv.leaf => {
+            return Ok(ExternalPlan {
+                world_error: Some(message),
+                ..ExternalPlan::default()
+            });
+        }
+        Err(message) => return Err(PlanError::world(message)),
+    };
     let mut resolver = Resolver {
         gsa: ctx,
         catalog,
-        stock: official(conf, &root)?,
+        stock: None,
+        conf,
+        pacman_root: &root,
         installed,
         plan: ExternalPlan::default(),
         explicit: BTreeSet::new(),
@@ -762,38 +1118,140 @@ fn plan(
             }
         }
     }
-    inv.external_targets = inv.targets.clone();
+    let original_targets = inv.targets.clone();
     for (index, target) in missing {
         let requirement = Requirement::parse(&target)?;
-        inv.targets[index] = match resolver.gsa_provider(&requirement)? {
-            Some(provider) => provider.recipe,
-            None => resolver.external(&requirement)?.recipe,
-        };
+        if let Some(recipe) = updates.by_output.get(&target) {
+            let checkout = &recipe.checkout;
+            let version = if checkout.source == Source::Official {
+                Some(
+                    resolver
+                        .stock()?
+                        .iter()
+                        .find(|pkg| pkg.name == target && pkg.base == checkout.base)
+                        .ok_or_else(|| {
+                            format!("{target}: official source changed during update planning")
+                        })?
+                        .version
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            resolver
+                .plan
+                .recipes
+                .insert(checkout.base.clone(), recipe.clone());
+            inv.targets[index] = resolver
+                .fetch(
+                    checkout.source,
+                    &checkout.base,
+                    version.as_deref(),
+                    &target,
+                    &requirement,
+                )?
+                .recipe;
+        } else {
+            inv.targets[index] = match resolver.gsa_provider(&requirement, None)? {
+                Some(provider) => provider.recipe,
+                None => resolver.external(&requirement, None)?.recipe,
+            };
+        }
         resolver.explicit.insert(inv.targets[index].clone());
     }
-    let mut walked = BTreeSet::new();
+    let catalog_selection = {
+        // Resolve anchors against the named recipes before adding inferred edges.
+        let mut project = ctx.project.clone();
+        resolver.plan.topology(&mut project)?;
+        let graph = Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
+        let db = resolver.plan.recipe_db(&project.root, &graph, catalog)?;
+        let world = if inv.leaf {
+            None
+        } else {
+            match crate::world::InstalledWorld::from_local(
+                inv,
+                &graph,
+                &db,
+                &root,
+                &resolver.installed,
+            ) {
+                Ok(world) => Some(world),
+                Err(message) if named_locally => {
+                    return Ok(ExternalPlan {
+                        world_error: Some(message),
+                        ..ExternalPlan::default()
+                    });
+                }
+                Err(message) => return Err(PlanError::world(message)),
+            }
+        };
+        resolver.plan.selected_world = world;
+        Some(
+            select::build_selection_for_build(
+                &Ctx {
+                    project: &project,
+                    graph: &graph,
+                    db: &db,
+                    user_sets: ctx.user_sets.clone(),
+                },
+                &inv.targets,
+                &inv.ranges,
+                inv.leaf,
+                menu,
+                crate::prompt::interactive(inv.machine_requested()),
+                resolver.plan.selected_world.as_ref(),
+            )
+            .map_err(|error| PlanError(error.into_exit()))?,
+        )
+    };
+    let roots = match &catalog_selection {
+        Some(selection) => selection
+            .listed
+            .iter()
+            .map(|(_, id)| id.to_string())
+            .collect(),
+        None => resolver.plan.recipes.keys().cloned().collect::<Vec<_>>(),
+    };
+    // Another consumer can select an additional split after its base was
+    // visited. Walk each newly selected output once, including sibling cycles.
+    let mut walked = BTreeMap::<String, BTreeSet<String>>::new();
     loop {
-        let next = resolver
-            .plan
-            .recipes
-            .keys()
+        let next = roots
+            .iter()
             .chain(resolver.plan.edges.values().flatten())
-            .find(|id| !walked.contains(*id))
+            .find(|id| match walked.get(*id) {
+                None => true,
+                Some(done) => resolver
+                    .plan
+                    .outputs
+                    .get(*id)
+                    .is_some_and(|outputs| !outputs.is_subset(done)),
+            })
             .cloned();
         let Some(id) = next else { break };
-        resolver.requirements(&id)?;
-        walked.insert(id);
+        resolver.requirements(&id, walked.entry(id.clone()).or_default())?;
     }
-    Ok(resolver.plan)
+    if !resolver.plan.recipes.is_empty() || inv.targets != original_targets {
+        inv.external_targets = original_targets;
+    }
+    let Resolver {
+        mut plan,
+        installed,
+        ..
+    } = resolver;
+    plan.catalog_selection = catalog_selection;
+    plan.local_db = Some((root, installed));
+    Ok(plan)
 }
 
 impl ExternalPlan {
     pub fn authorize(
         &self,
         selection: &Selection,
-        inv: &Invocation,
+        inv: &mut Invocation,
         err: &mut dyn Write,
     ) -> Result<(), String> {
+        let mut approved_pins = BTreeMap::new();
         for (_, id) in &selection.listed {
             let Some(recipe) = self.recipes.get(id.as_str()) else {
                 continue;
@@ -813,6 +1271,7 @@ impl ExternalPlan {
                 continue;
             }
             if recipe.approved {
+                approved_pins.insert(base.to_owned(), commit.to_owned());
                 continue;
             }
             if !crate::prompt::interactive(inv.machine_requested()) {
@@ -842,7 +1301,9 @@ impl ExternalPlan {
                 base,
                 commit,
             ]))?;
+            approved_pins.insert(base.to_owned(), commit.to_owned());
         }
+        inv.aur_pins.extend(approved_pins);
         Ok(())
     }
 }

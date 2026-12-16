@@ -349,7 +349,8 @@ pub fn abi_refusal_rows(
             continue;
         }
         let key = canon(&consumer);
-        if in_run(&key) {
+        // A later base can only repair outputs that will actually install.
+        if coverage.workspace.contains(&consumer) && in_run(&key) {
             if !repairs.contains(&key) {
                 repairs.push(key);
             }
@@ -367,7 +368,6 @@ pub fn abi_refusal_rows(
         .filter(|(pinner, _)| !coverage.workspace.contains(pinner))
         .filter(|(pinner, _)| !in_tx(pinner))
         .filter(|(pinner, _)| !uncovered.iter().any(|c| c == pinner))
-        .filter(|(pinner, _)| !repairs.iter().any(|c| c == &canon(pinner)))
         .filter(|(pinner, _)| {
             if in_with(pinner) {
                 if !with_members.contains(pinner) {
@@ -734,11 +734,37 @@ mod tests {
                 with_names: &[],
                 later_installs: &["consumer-app".to_string()],
                 recipe_of_name: &recipe_of_name,
-                workspace: &Default::default(),
+                workspace: &["consumer-app-libs".to_string()].into(),
             },
         );
         assert!(gate.rows.is_empty(), "covered plans clean");
         assert_eq!(gate.repairs, vec!["consumer-app".to_string()]);
+        // The excluded output is named like its base. Repairing the linked
+        // sibling must not suppress this output's separate stock pin.
+        let view = InstalledView::with_root(
+            dir.clone(),
+            [
+                pkg("consumer-app-libs", &[], &[], &["usr/lib/libconsumer.so.1"]),
+                pkg("consumer-app", &[], &["libfoo.so=1-64"], &[]),
+            ],
+        );
+        let gate = abi_refusal_rows(
+            "abipkg",
+            "/a/abipkg.pkg.tar.zst",
+            &drift,
+            &view,
+            &Coverage {
+                tx_names: &["abipkg".to_string()],
+                with_names: &[],
+                later_installs: &["consumer-app".to_string()],
+                recipe_of_name: &recipe_of_name,
+                workspace: &["consumer-app-libs".to_string()].into(),
+            },
+        );
+        assert!(gate
+            .rows
+            .iter()
+            .any(|row| row.render().contains("abi-stock-pinner")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

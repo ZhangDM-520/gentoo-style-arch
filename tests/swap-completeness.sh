@@ -140,8 +140,8 @@ lint() {
     add_package "$ws" bar-git
 
     # .SRCINFO shape: pkgbase/pkgname at column 0, metadata fields one tab in.
-    printf 'pkgbase = foo-git\npkgname = foo-git\n' >"$ws/packages/foo-git/.SRCINFO"
-    printf 'pkgbase = bar-git\npkgname = bar-git\n' >"$ws/packages/bar-git/.SRCINFO"
+    printf 'pkgbase = foo-git\npkgver = 1.0.0\npkgrel = 1\npkgname = foo-git\n' >"$ws/packages/foo-git/.SRCINFO"
+    printf 'pkgbase = bar-git\npkgver = 1.0.0\npkgrel = 1\npkgname = bar-git\n' >"$ws/packages/bar-git/.SRCINFO"
 
     lint "$ws"
     ((FIXTURE_RC == 0)) ||
@@ -159,9 +159,9 @@ lint() {
         fail "A: wrong finding count, got: $FIXTURE_OUTPUT"
 
     # Green: versioned or bare provides both match by NAME, conflicts bare.
-    printf 'pkgbase = foo-git\npkgname = foo-git\n\tprovides = foo=9.9\n\tconflicts = foo\n' \
+    printf 'pkgbase = foo-git\npkgver = 1.0.0\npkgrel = 1\npkgname = foo-git\n\tprovides = foo=9.9\n\tconflicts = foo\n' \
         >"$ws/packages/foo-git/.SRCINFO"
-    printf 'pkgbase = bar-git\npkgname = bar-git\n\tprovides = bar\n\tconflicts = bar<2\n' \
+    printf 'pkgbase = bar-git\npkgver = 1.0.0\npkgrel = 1\npkgname = bar-git\n\tprovides = bar\n\tconflicts = bar<2\n' \
         >"$ws/packages/bar-git/.SRCINFO"
     lint "$ws"
     ((FIXTURE_RC == 0)) || fail "A: green case failed (rc=$FIXTURE_RC)"
@@ -179,7 +179,7 @@ lint() {
 
     # 'plain' has no VCS suffix (no counterpart to swap) — the empty entries
     # must still be flagged: metadata that names nothing is never valid.
-    printf 'pkgbase = plain\npkgname = plain\n\tprovides = \n\tconflicts = \n' \
+    printf 'pkgbase = plain\npkgver = 1.0.0\npkgrel = 1\npkgname = plain\n\tprovides = \n\tconflicts = \n' \
         >"$ws/packages/plain/.SRCINFO"
 
     lint "$ws"
@@ -207,7 +207,7 @@ lint() {
     # produce a finding. tool-hg/tool-snapshot must be checked for the
     # stripped counterpart `tool`.
     {
-        printf 'pkgbase = guards\n'
+        printf 'pkgbase = guards\npkgver = 1.0.0\npkgrel = 1\n'
         printf 'pkgname = libfoo.so-git\n'
         printf 'pkgname = bare-tool\n'
         printf 'pkgname = tool-hg\n'
@@ -242,7 +242,7 @@ lint() {
 
     # cmake-git's shape: provides/conflicts render in the pkgbase section and
     # makepkg merges them into each output — they must satisfy the rule.
-    printf 'pkgbase = dual-git\n\tprovides = dual=1\n\tconflicts = dual\npkgname = dual-git\n' \
+    printf 'pkgbase = dual-git\npkgver = 1.0.0\npkgrel = 1\n\tprovides = dual=1\n\tconflicts = dual\npkgname = dual-git\n' \
         >"$ws/packages/dual-git/.SRCINFO"
 
     lint "$ws"
@@ -262,7 +262,7 @@ lint() {
     # Split output: only `two-git` declares the swap metadata — `two-extra-git`
     # must still be flagged (a sibling's provides do not cover it).
     {
-        printf 'pkgbase = two-git\n'
+        printf 'pkgbase = two-git\npkgver = 1.0.0\npkgrel = 1\n'
         printf 'pkgname = two-git\n'
         printf '\tprovides = two=1\n'
         printf '\tconflicts = two\n'
@@ -291,7 +291,7 @@ lint() {
     ws=$tmp/audit-ws
     make_workspace "$ws" 1 2 low
     add_package "$ws" foo-git
-    printf 'pkgbase = foo-git\npkgname = foo-git\n' >"$ws/packages/foo-git/.SRCINFO"
+    printf 'pkgbase = foo-git\npkgver = 1.0.0\npkgrel = 1\npkgname = foo-git\n' >"$ws/packages/foo-git/.SRCINFO"
 
     run_engine "$ws" -Ma
     ((FIXTURE_RC == 0)) ||
@@ -350,7 +350,7 @@ fi
     make_workspace "$ws" 1 2 low
     add_package "$ws" libs-git
     {
-        printf 'pkgbase = libs-git\n'
+        printf 'pkgbase = libs-git\npkgver = 1.0.0\npkgrel = 1\n'
         printf 'pkgname = libs-git\n'
         printf '\tprovides = libs=1\n'
         printf '\tprovides = libgreet.so\n'
@@ -384,7 +384,7 @@ fi
     make_workspace "$ws" 1 2 low
     add_package "$ws" libs-git
     {
-        printf 'pkgbase = libs-git\n'
+        printf 'pkgbase = libs-git\npkgver = 1.0.0\npkgrel = 1\n'
         printf 'pkgname = libs-git\n'
         printf '\tprovides = libs=1\n'
         printf '\tprovides = libgreet.so\n'

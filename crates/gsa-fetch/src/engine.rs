@@ -62,7 +62,7 @@ pub fn disk_free_min_gib() -> u64 {
 }
 
 /// Find the recipe repository: walk up from `start` until
-/// `config/topology.conf` exists (same rule as `gsa-build::find_root`).
+/// `config/recipe-store.toml` exists (same rule as `gsa-build::find_root`).
 pub use gsa_model::config::find_root;
 
 /// The shared source cache (SRCDEST) makepkg downloads into. Resolution
@@ -706,12 +706,8 @@ fn recipe_dir_and_meta(
     pkg: &str,
     root: &Path,
 ) -> Result<(PathBuf, gsa_recipe::RecipeMeta), String> {
-    let project = gsa_topo::load_project(root).map_err(|e| format!("configuration error: {e}"))?;
-    let record = project
-        .topology
-        .get(pkg)
-        .ok_or_else(|| format!("unknown recipe '{pkg}'"))?;
-    let db = gsa_recipe::RecipeDb::load(root, std::slice::from_ref(record))
+    let record = gsa_topo::worker_record(root, pkg)?;
+    let db = gsa_recipe::RecipeDb::load(root, std::slice::from_ref(&record))
         .map_err(|e| format!("recipe metadata error: {e}"))?;
     let meta = db
         .get(pkg)
@@ -722,11 +718,7 @@ fn recipe_dir_and_meta(
 
 /// The recipe directory of one topology id (read-only).
 pub fn recipe_dir_for(pkg: &str, root: &Path) -> Result<PathBuf, String> {
-    let project = gsa_topo::load_project(root).map_err(|e| format!("configuration error: {e}"))?;
-    let record = project
-        .topology
-        .get(pkg)
-        .ok_or_else(|| format!("unknown recipe '{pkg}'"))?;
+    let record = gsa_topo::worker_record(root, pkg)?;
     Ok(root.join(&record.path))
 }
 
@@ -739,16 +731,7 @@ pub fn candidacy_for(pkg: &str, root: &Path) -> Result<FetchCandidacy, String> {
 /// One recipe's loaded metadata (read-only): the shared input of candidacy
 /// and the integrity checks above.
 pub fn meta_for(pkg: &str, root: &Path) -> Result<gsa_recipe::RecipeMeta, String> {
-    let project = gsa_topo::load_project(root).map_err(|e| format!("configuration error: {e}"))?;
-    let record = project
-        .topology
-        .get(pkg)
-        .ok_or_else(|| format!("unknown recipe '{pkg}'"))?;
-    let db = gsa_recipe::RecipeDb::load(root, std::slice::from_ref(record))
-        .map_err(|e| format!("recipe metadata error: {e}"))?;
-    db.get(pkg)
-        .map(|meta| (*meta).clone())
-        .ok_or_else(|| format!("recipe metadata missing for '{pkg}'"))
+    recipe_dir_and_meta(pkg, root).map(|(_, meta)| meta)
 }
 
 /// `gsa --fetch-job <pkg> <result-path>` (contract §D.1): the one-shot
@@ -789,7 +772,7 @@ pub fn run_fetch_job(args: &[String], err: &mut dyn Write) -> i32 {
     let Some(root) = find_root(&cwd) else {
         let _ = writeln!(
             err,
-            "gsa --fetch-job: cannot find config/topology.conf from the current directory upward — {}",
+            "gsa --fetch-job: cannot find config/recipe-store.toml from the current directory upward — {}",
             gsa_model::config::WORKSPACE_HINT
         );
         return 2;
@@ -1373,11 +1356,13 @@ mod tests {
         let recipe = dir.join("packages/git/demo");
         std::fs::create_dir_all(&recipe).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config/recipe-store.toml"), "version = 1\n").unwrap();
         std::fs::write(
-            dir.join("config/topology.conf"),
-            "demo|packages/git/demo|git|\n",
+            recipe.join("gsa.toml"),
+            "id = \"demo\"\ngroups = [\"git\"]\n",
         )
         .unwrap();
+        std::fs::write(recipe.join(".SRCINFO"), "pkgbase = demo\npkgver = 1\npkgrel = 1\nsource = https://example.invalid/a.tar.gz\nsha256sums = abc\npkgname = demo\n").unwrap();
         std::fs::write(dir.join("config/build-defaults.conf"), "").unwrap();
         std::fs::write(dir.join("config/abi-exclusions.conf"), "").unwrap();
         std::fs::write(

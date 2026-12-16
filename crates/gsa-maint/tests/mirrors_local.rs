@@ -38,17 +38,17 @@ fn mirrors_fixture(name: &str) -> (common::Fixture, std::path::PathBuf, std::pat
     let mut fx = common::Fixture::new(name);
     let malpha = fx.add_recipe(
         "malpha",
-        "git",
-        "git",
+        "",
+        "core",
         "",
         &srcinfo("malpha", &["malpha"], "1.0", "1", &[MIRROR_URL]),
     );
     let mbeta = fx.add_recipe(
-        "mbeta",
-        "misc",
-        "misc",
+        "aabeta",
         "",
-        &srcinfo("mbeta", &["mbeta"], "1.0", "1", &[MIRROR_URL]),
+        "app",
+        "",
+        &srcinfo("aabeta", &["aabeta"], "1.0", "1", &[MIRROR_URL]),
     );
     (fx, malpha.join("widget"), mbeta.join("widget"))
 }
@@ -82,7 +82,7 @@ fn a_missing_twin_is_linked_only_when_applied() {
     assert!(meta.file_type().is_symlink());
     let target = std::fs::read_link(&twin).unwrap();
     assert!(
-        target.ends_with("git/malpha/widget"),
+        target.ends_with("malpha/widget"),
         "a relative link to the canonical: {}",
         target.display()
     );

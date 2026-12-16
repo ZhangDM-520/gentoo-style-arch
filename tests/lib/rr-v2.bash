@@ -531,11 +531,6 @@ rr2_invoke() {
 #   W4 build-cache isolation: the engine creates its build cache at the
 #   resolved root (default: the build user's ~/.cache/gsa). A fixture run
 #   must never create real home directories.
-#   Recipe-store isolation (design B, 2026-10-17): the store default is the
-#   build user's ~/.local/share/gsa/recipes. A fixture run must never read
-#   or write the live store — an unguarded negative test (missing
-#   config/topology.conf) resolved the real migrated store and passed
-#   against it.
 rr2_engine_argv() {
     local mode=${1:?rr2_engine_argv: mode (sudo|user) required}
     local ws=${2:?rr2_engine_argv: WORKSPACE argument required}
@@ -551,9 +546,6 @@ rr2_engine_argv() {
     fi
     if [[ -z ${GSA_BUILD_DIR:-} ]]; then
         guard+=(GSA_BUILD_DIR="$ws/../.rr2-build")
-    fi
-    if [[ -z ${GSA_RECIPES_DIR:-} ]]; then
-        guard+=(GSA_RECIPES_DIR="$ws/../.rr2-recipes")
     fi
     # Engine configuration (§B.11): one directory for gsa.conf and the
     # per-compiler makepkg bodies, so the HOST's /etc/gsa (and its retired

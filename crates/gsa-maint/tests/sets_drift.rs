@@ -27,7 +27,7 @@ fn sets_fixture(name: &str) -> Fixture {
     );
     fx.add_recipe(
         "gamma",
-        "misc",
+        "",
         "misc",
         "",
         &srcinfo("gamma", &["gamma"], "1.0", "1", &[]),

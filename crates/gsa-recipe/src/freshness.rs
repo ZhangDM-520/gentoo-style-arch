@@ -1837,17 +1837,16 @@ pub fn archive_payload_ok(archive: &Path) -> bool {
 /// doubt rebuilds, never skips. Without git metadata the file's mtime is the
 /// only evidence left (conservative direction: doubt rebuilds).
 pub fn recipe_changed_since_build(recipe_dir: &Path, archive: &Path) -> bool {
-    let log = git_output(&[
-        "-C",
-        &recipe_dir.display().to_string(),
-        "log",
-        "-1",
-        "--format=%ct",
-        "--",
-        "PKGBUILD",
-    ]);
-    let commit = log
+    let commit = gsa_model::privilege::build_command("git")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(recipe_dir)
+        .args(["log", "-1", "--format=%ct", "--", "PKGBUILD"])
+        .output()
         .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
     if let Some(commit) = commit {

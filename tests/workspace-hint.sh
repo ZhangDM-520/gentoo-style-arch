@@ -4,17 +4,17 @@ set -euo pipefail
 # tests/workspace-hint.sh — an engine checkout is not a recipe workspace.
 #
 # The recipe half lives in its own repository (contract §B.8), so this
-# repository has no `config/topology.conf` and must never look like a
+# repository has no `config/recipe-store.toml` and must never look like a
 # workspace. Every command that needs one has to fail with the SAME remedy:
-# `WORKSPACE_HINT` (`gsa-model`), a single string with three rungs — set
-# `project`, run inside the recipe repository, or fetch the store. The retired
+# `WORKSPACE_HINT` (`gsa-model`), a single string with two rungs — set
+# `project`, or run inside the recipe repository. The retired
 # cwd-only advice taught a workflow the store replaced, and a second copy of the
 # sentence drifts from the first, so both the CLI's discovery error and the
 # hidden `--fetch-job` child error must render that one constant.
 #
 # Two cases, one $TMPDIR tree:
-#   a. no store, no `project`  → rc 2, the hint names all three remedies, and
-#      the message names the missing file (`config/topology.conf`);
+#   a. no store, no `project`  → rc 2, the hint names both remedies, and
+#      the message names the missing file (`config/recipe-store.toml`);
 #   b. `project` in gsa.conf   → `-Qt` resolves the synthetic workspace and
 #      lists its records, proving the hint's first rung is real advice;
 #   plus the `--fetch-job` child, which owns its own preamble but not its own
@@ -45,19 +45,21 @@ hint_store='fetch the store with `sudo gsa -Sy`'
 mkdir -p "$fixture/empty"
 : >"$fixture/empty.conf"
 
-# ─── a. no store, no project: the shared hint, with all three rungs ─────────
+# ─── a. no store, no project: the shared hint, with all two rungs ─────────
 (
     set -euo pipefail
-    run_engine "$fixture/empty" -Qt
+    printf 'project = %s\n' "$fixture/empty" >"$fixture/missing.conf"
+    GSA_CONF="$fixture/missing.conf" run_engine "$fixture/empty" -Qt
     ((FIXTURE_RC == 2)) ||
         fail "a: a directory with no workspace must be a usage error (rc 2, §G.1), got $FIXTURE_RC: $FIXTURE_OUTPUT"
-    for clause in "$hint_project" "$hint_inside" "$hint_store"; do
+    [[ $FIXTURE_OUTPUT != *"$hint_store"* ]] || fail "obsolete sync advice: $FIXTURE_OUTPUT"
+    for clause in "$hint_project" "$hint_inside"; do
         [[ $FIXTURE_OUTPUT == *"$clause"* ]] ||
             fail "a: the hint drops '$clause': $FIXTURE_OUTPUT"
     done
-    [[ $FIXTURE_OUTPUT == *'config/topology.conf'* ]] ||
+    [[ $FIXTURE_OUTPUT == *'config/recipe-store.toml'* ]] ||
         fail "a: the error never names the file it looked for: $FIXTURE_OUTPUT"
-    printf 'a: the shared workspace hint names all three remedies\n'
+    printf 'a: the shared workspace hint names both remedies\n'
 )
 
 # ─── b. `project` resolves a real tree: the hint's first rung is advice ─────
@@ -78,19 +80,19 @@ mkdir -p "$fixture/empty"
 
 # ─── c. a BROKEN gsa.conf names its own error, never a missing topolog ─────
 # A typo'd key used to be answered with "cannot find a recipe workspace
-# (missing config/topology.conf)": the parse error was discarded by the
+# (missing config/recipe-store.toml)": the parse error was discarded by the
 # discovery seam and the reader chased a file that was never the problem
 # (blind review, 2026-11-11).
 (
     set -euo pipefail
     printf 'projekt = %s\n' "$fixture/ws" >"$fixture/typo.conf"
     GSA_CONF="$fixture/typo.conf" GSA_STATE_DIR="$fixture/state" \
-        run_engine "$fixture/empty" -Qt
+    run_engine "$fixture/empty" -Qt
     ((FIXTURE_RC == 2)) ||
         fail "c: a malformed gsa.conf must be a usage error (rc 2), got $FIXTURE_RC: $FIXTURE_OUTPUT"
     [[ $FIXTURE_OUTPUT == *'unknown gsa.conf key'* && $FIXTURE_OUTPUT == *projekt* ]] ||
         fail "c: the real config error is discarded: $FIXTURE_OUTPUT"
-    [[ $FIXTURE_OUTPUT != *'missing config/topology.conf'* ]] ||
+    [[ $FIXTURE_OUTPUT != *'missing config/recipe-store.toml'* ]] ||
         fail "c: the workspace prose still masks the config error: $FIXTURE_OUTPUT"
     printf 'c: a malformed gsa.conf reports its own error\n'
 )
@@ -102,7 +104,7 @@ mkdir -p "$fixture/empty"
 (
     set -euo pipefail
     GSA_CONF="$fixture/nope.conf" GSA_STATE_DIR="$fixture/state" \
-        run_engine "$fixture/empty" -Qt
+    run_engine "$fixture/empty" -Qt
     ((FIXTURE_RC == 2)) ||
         fail "d: a missing GSA_CONF must be a usage error (rc 2), got $FIXTURE_RC: $FIXTURE_OUTPUT"
     [[ $FIXTURE_OUTPUT == *"cannot read $fixture/nope.conf"* ]] ||
@@ -124,7 +126,7 @@ mkdir -p "$fixture/empty"
     mkdir -p "$locked"
     chmod 0555 "$locked"
     GSA_CONF="$fixture/empty.conf" GSA_STATE_DIR="$locked/state" \
-        GSA_RECIPES_DIR="$locked/store" run_engine_user "$fixture/empty" -S @core
+        run_engine_user "$fixture/empty" -S @core
     ((FIXTURE_RC == 3)) ||
         fail "e: an unprivileged first run must refuse with rc 3 (§B.10), got $FIXTURE_RC: $FIXTURE_OUTPUT"
     [[ $FIXTURE_OUTPUT == *'you cannot perform this operation unless you are root'* ]] ||
@@ -132,11 +134,11 @@ mkdir -p "$fixture/empty"
     [[ $FIXTURE_OUTPUT != *'cannot create'* ]] ||
         fail "e: a raw OS error answered before the gate: $FIXTURE_OUTPUT"
 
-    GSA_CONF="$fixture/empty.conf" GSA_STATE_DIR="$locked/state" \
-        GSA_RECIPES_DIR="$locked/store" run_engine_user "$fixture/empty" -Sl
+    GSA_CONF="$fixture/missing.conf" GSA_STATE_DIR="$locked/state" \
+        run_engine_user "$fixture/empty" -Sl
     ((FIXTURE_RC == 2)) ||
         fail "e: a read verb with no store must stay a usage error (rc 2), got $FIXTURE_RC: $FIXTURE_OUTPUT"
-    [[ $FIXTURE_OUTPUT == *"$hint_store"* ]] ||
+    [[ $FIXTURE_OUTPUT == *"$hint_inside"* ]] ||
         fail "e: the read verb lost the shared hint: $FIXTURE_OUTPUT"
     [[ $FIXTURE_OUTPUT != *'cannot create'* ]] ||
         fail "e: a read verb tried to create the state root: $FIXTURE_OUTPUT"
@@ -150,9 +152,9 @@ mkdir -p "$fixture/empty"
         run_engine "$fixture/empty" --fetch-job hint-pkg "$fixture/verdict"
     ((FIXTURE_RC == 2)) ||
         fail "fetch-job: no workspace must be a usage error (rc 2), got $FIXTURE_RC: $FIXTURE_OUTPUT"
-    [[ $FIXTURE_OUTPUT == *'cannot find config/topology.conf'* ]] ||
+    [[ $FIXTURE_OUTPUT == *'cannot find config/recipe-store.toml'* ]] ||
         fail "fetch-job: the child lost its own preamble: $FIXTURE_OUTPUT"
-    [[ $FIXTURE_OUTPUT == *"$hint_project"* && $FIXTURE_OUTPUT == *"$hint_store"* ]] ||
+    [[ $FIXTURE_OUTPUT == *"$hint_project"* && $FIXTURE_OUTPUT == *"$hint_inside"* ]] ||
         fail "fetch-job: the child carries its own copy of the remedy instead of WORKSPACE_HINT: $FIXTURE_OUTPUT"
     printf 'fetch-job: one remedy string, two call sites\n'
 )

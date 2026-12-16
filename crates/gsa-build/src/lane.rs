@@ -271,19 +271,16 @@ pub fn run_lane_job(args: &[String], err: &mut dyn Write) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let Some(root) = crate::find_root(&cwd) else {
         return usage(
-            concat!(
-                "cannot find config/topology.conf from the current directory upward — ",
-                "set `project` in gsa.conf, run inside the recipe repository, or fetch the store with `sudo gsa -Sy`"
+            &format!(
+                "cannot find a recipe workspace: {}",
+                gsa_model::config::WORKSPACE_HINT
             ),
             err,
         );
     };
-    let project = match gsa_topo::load_project(&root) {
-        Ok(project) => project,
+    let record = match gsa_topo::worker_record(&root, pkg) {
+        Ok(record) => record,
         Err(error) => return usage(&format!("configuration error: {error}"), err),
-    };
-    let Some(record) = project.topology.get(pkg) else {
-        return usage(&format!("unknown recipe '{pkg}'"), err);
     };
     let recipe_dir = root.join(&record.path);
 
@@ -364,7 +361,7 @@ pub fn run_lane_job(args: &[String], err: &mut dyn Write) -> i32 {
     // A decision (the run's --toolchain, the record's tag) always beats the
     // PKGBUILD guess; two families with no decision refuse the lane rather
     // than configure half its build with the wrong flag set.
-    let (selected, pkgbuild) = match lane_toolchain(pkg, record, &recipe_dir) {
+    let (selected, pkgbuild) = match lane_toolchain(pkg, &record, &recipe_dir) {
         Ok(selected) => selected,
         Err(message) => {
             let _ = writeln!(err, "gsa --lane-job: {message}");
@@ -390,7 +387,7 @@ pub fn run_lane_job(args: &[String], err: &mut dyn Write) -> i32 {
     // the lane fails naming `mirror-unusable` and the path instead of running
     // a build that cannot succeed. An ABSENT mirror is makepkg's own first
     // clone — not a fault — so only a present-but-unreadable one refuses.
-    // The repair is `-Sy`'s (self-heal) and `-Md --fix`'s: a build must never
+    // Repair belongs to `-Md --fix`: a build must never
     // write into a shared source cache another lane may be reading.
     if let Some(srcdest) = gsa_model::config::resolve_srcdest() {
         for (name, mirror) in gsa_recipe::sync::build_mirror_paths(&recipe_dir, &srcdest) {
@@ -400,7 +397,7 @@ pub fn run_lane_job(args: &[String], err: &mut dyn Write) -> i32 {
                 let message = format!(
                     "mirror-unusable: the source mirror '{name}' at {} is present but not a \
                      usable git repository ({detail}) — repair it with 'sudo gsa -Md --fix' \
-                     (or from the next 'sudo gsa -Sy'), or delete it to re-fetch",
+                     or delete it to re-fetch",
                     mirror.display()
                 );
                 let _ = writeln!(err, "gsa --lane-job: {pkg}: {message}");

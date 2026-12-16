@@ -27,7 +27,7 @@ use crate::{MaintCtx, Row};
 #[derive(Clone, Debug)]
 struct Member {
     recipe: String,
-    dir: PathBuf,
+    core: bool,
     path: PathBuf,
 }
 
@@ -106,8 +106,10 @@ fn relpath(from: &Path, to: &Path) -> PathBuf {
 /// one mirror serves several refs), exactly as the fish scan does.
 fn groups(ctx: &MaintCtx<'_>) -> BTreeMap<String, Vec<Member>> {
     let mut out: BTreeMap<String, Vec<Member>> = BTreeMap::new();
-    for (id, dir) in ctx.recipe_dirs() {
-        let Some(meta) = ctx.db.get(&id) else {
+    for record in ctx.graph.records() {
+        let id = record.id.as_str();
+        let dir = ctx.root.join(&record.path);
+        let Some(meta) = ctx.db.get(id) else {
             continue;
         };
         for source in meta.sources() {
@@ -143,8 +145,8 @@ fn groups(ctx: &MaintCtx<'_>) -> BTreeMap<String, Vec<Member>> {
             }
             let path = dir.join(&name);
             out.entry(effective).or_default().push(Member {
-                recipe: id.clone(),
-                dir: dir.clone(),
+                recipe: id.to_owned(),
+                core: record.groups.contains(&gsa_model::Group::Core),
                 path,
             });
         }
@@ -153,7 +155,7 @@ fn groups(ctx: &MaintCtx<'_>) -> BTreeMap<String, Vec<Member>> {
 }
 
 /// The rank key of one member (lower wins): valid real mirror 0, valid
-/// symlink mirror 1, missing 2, populated non-git 3; core paths win ties
+/// symlink mirror 1, missing 2, populated non-git 3; core recipes win ties
 /// (fish `link_sources` ranking).
 fn rank(path: &Path, core_preferred: bool) -> u32 {
     let base = if valid_source_mirror(path) {
@@ -196,13 +198,8 @@ pub fn run(ctx: &MaintCtx<'_>, apply: bool) -> Result<Vec<Row>, String> {
         return Ok(rows);
     }
     for (url, members) in groups {
-        let mut ranked: Vec<(u32, &Member)> = members
-            .iter()
-            .map(|m| {
-                let core = m.dir.starts_with(ctx.root.join("packages/core"));
-                (rank(&m.path, core), m)
-            })
-            .collect();
+        let mut ranked: Vec<(u32, &Member)> =
+            members.iter().map(|m| (rank(&m.path, m.core), m)).collect();
         ranked.sort_by_key(|(key, m)| (*key, m.path.clone()));
         let (_, canonical) = ranked[0];
         rows.push(Row::new(

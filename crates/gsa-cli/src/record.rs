@@ -109,6 +109,9 @@ pub const NOT_MIRRORED: &[&str] = &[
     "--install-register",
     "--register-ignorepkg",
     "--qa-check",
+    "--check-recipe-catalog",
+    "--read-recipe-catalog",
+    "--stage-recipe-catalog",
 ];
 
 /// The cluster spelling the continuation `command:` mirrors (§H.2): the
@@ -123,6 +126,34 @@ fn command_prefix(inv: &Invocation) -> &'static str {
         "gsa "
     } else {
         "sudo gsa "
+    }
+}
+
+pub(crate) fn pin_recipe_replay(
+    record: &mut RunRecord,
+    inv: &Invocation,
+    catalog: Option<&crate::catalog::Catalog>,
+    external: &crate::external::ExternalPlan,
+) {
+    let command = &mut record.continuation.command;
+    if command.is_empty() {
+        return;
+    }
+    let mut assignments = String::new();
+    if let Some(catalog) = catalog {
+        assignments.push_str(&format!("GSA_RECIPE_CATALOG_SHA256={} ", catalog.digest));
+    }
+    let official = external.official_replay_pins(inv);
+    if !official.is_empty() {
+        assignments.push_str(&format!(
+            "{}={official} ",
+            crate::external::OFFICIAL_REPLAY_PINS
+        ));
+    }
+    if let Some(replay) = command.strip_prefix("sudo ") {
+        *command = format!("sudo {assignments}{replay}");
+    } else {
+        command.insert_str(0, &assignments);
     }
 }
 

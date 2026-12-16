@@ -308,8 +308,7 @@ EOF
         run_engine_user "$ws" -Qu --color=always
     [[ $FIXTURE_OUTPUT == *$'\e['* ]] || fail "e: human -Qu has no colour"
     plain=$(sed -E $'s/\e\\[[0-9;]*m//g' <<<"$FIXTURE_OUTPUT")
-    grep -Fx 'stale-demo    tracked=2.0.0-1  installed=-          built=1.0.0-1' <<<"$plain" >/dev/null ||
-        fail "e: human -Qu columns do not align: $plain"
+    [[ $plain == "No GSA rebuild candidates found." ]] || fail "e: unowned archives selected for rebuild: $plain"
 
     printf '%%NAME%%\nrefused-demo\n\n%%VERSION%%\n1.0.0-1\n\n%%DEPENDS%%\nmissing=1\n' \
         >"$db/local/refused-demo-1.0.0-1/desc"

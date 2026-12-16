@@ -652,10 +652,10 @@ fn run_upgrade_inner(
     }
 
     // ── workspace, topology (usage class: rc 2) ─────────────────────────
-    let root = crate::resolve_workspace_for_run(inv, err)?;
+    let root = crate::resolve_workspace(inv)?;
     let project = load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
     let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
+        .map_err(|error| Exit::Usage(format!("recipe workspace: {error}")))?;
     let db =
         RecipeDb::load(&root, graph.records()).map_err(|error| Exit::Usage(error.to_string()))?;
     let ctx = Ctx {
@@ -1336,6 +1336,7 @@ fn run_upgrade_inner(
                 archives: archives.clone(),
                 pacman_args: inv.pacman_args.clone().unwrap_or_default(),
                 repairs: repairs.clone(),
+                ownership: Some((run_id.clone(), ownership)),
             };
             let (txn, was_interrupted, sig) =
                 execute_supervised(&request, &state_dir, &run_id, out, err);
@@ -1345,9 +1346,7 @@ fn run_upgrade_inner(
                 break;
             }
             let fate = txn_reason(&txn);
-            if matches!(fate, GroupFate::Landed) {
-                gsa_install::managed::record_landed(&state_dir, &db_root, ownership, &run_id, err);
-            } else {
+            if !matches!(fate, GroupFate::Landed) {
                 halted = true;
             }
             fate
@@ -2028,7 +2027,7 @@ fn run_install_decide_inner(
     }
     // ONE read-only workspace resolution for both fields below (round-2
     // audit, F-R2-C-09: it ran twice, so the two consumers could disagree).
-    let workspace_root = crate::resolve_root(false, None);
+    let workspace_root = crate::resolve_root();
     let ctx = DecisionContext {
         mode,
         empty_list: match mode {
@@ -2086,9 +2085,6 @@ fn run_install_decide_inner(
             Err(err) => {
                 let msg = match err {
                     crate::RootFailure::Usage(m) | crate::RootFailure::NotFound(m) => m.clone(),
-                    crate::RootFailure::NeedsRoot => {
-                        "workspace resolution requires root".to_string()
-                    }
                 };
                 let _ = write!(
                     out,
@@ -2199,7 +2195,7 @@ fn run_register_ignorepkg_inner(
             .cloned()
             .unwrap_or_else(|| DEFAULT_CONF.to_string()),
     );
-    let root = crate::resolve_root(true, None).map_err(|failure| Exit::Usage(failure.message()))?;
+    let root = crate::resolve_root().map_err(|failure| Exit::Usage(failure.message()))?;
     let db = RecipeDb::load(&root, &[]).map_err(|error| Exit::Usage(error.to_string()))?;
     // Privilege gate (contract §B.10) AFTER the usage fences — §G.1 ranks
     // usage (2) above refusal (3).

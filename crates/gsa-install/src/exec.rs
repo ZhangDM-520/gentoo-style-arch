@@ -29,6 +29,8 @@ pub struct TxnRequest {
     /// whose forced-rebuild markers the transaction stages BEFORE pacman
     /// runs (§E.3 gap-G1) — fail-closed, nothing mutated on failure.
     pub repairs: Vec<(String, String)>,
+    /// Ownership evidence captured for this install group.
+    pub ownership: Option<(String, Result<Vec<crate::managed::Incoming>, String>)>,
 }
 
 /// The outcome vocabulary of one transaction attempt.
@@ -259,6 +261,15 @@ pub fn execute_txn(req: &TxnRequest) -> TxnOutcome {
         Ok(output) => {
             let rc = output.status.code().unwrap_or(-1);
             if rc == 0 {
+                if let Some((run_id, incoming)) = &req.ownership {
+                    crate::managed::record_landed(
+                        &req.state_dir,
+                        &db_root,
+                        incoming.clone(),
+                        run_id,
+                        &mut std::io::stderr(),
+                    );
+                }
                 return TxnOutcome::Ok;
             }
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -369,6 +380,7 @@ mod tests {
             archives: Vec::new(),
             pacman_args: Vec::new(),
             repairs: Vec::new(),
+            ownership: None,
         };
         match execute_txn(&req) {
             TxnOutcome::Failed { rc, message } => {
@@ -394,6 +406,7 @@ mod tests {
             archives: vec![PathBuf::from("/a.pkg.tar.zst")],
             pacman_args: vec!["--overwrite".to_string(), "*".to_string()],
             repairs: Vec::new(),
+            ownership: None,
         };
         let txn = sudo_pacman_command(&req);
         assert!(

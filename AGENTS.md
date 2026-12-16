@@ -6,8 +6,8 @@ Operational detail stays where it belongs and is not restated here: build, test,
 
 ## Mental model
 
-- **Engine/recipe split.** The recipe repository owns `packages/`, `config/{topology,build-defaults,abi-exclusions}.conf`, `lib/` and recipe policy; none of it is restated here. The engine consumes the build-user recipe store (`gsa -Sy` hard-resets it) or a dev checkout via `GSA_CONF` `project` / `GSA_RECIPE_CHECKOUT` (read-only input).
-- **Three runtime owners, never mixed.** Root-owned `/var/lib/gsa`; the build user's `~/.cache/gsa`; the build-user recipe store. `SRCDEST` belongs to `gsa.conf`, never an environment variable.
+- **Engine/recipe split.** The recipe repository owns recipe declarations, packages, build defaults, ABI exclusions and shared helpers. The engine consumes the HTTPS catalog or a flat development workspace selected via `project` or cwd.
+- **Runtime ownership.** Root owns `/var/lib/gsa`. The build user owns the cache and staged recipes. `SRCDEST` belongs to `gsa.conf`.
 - **Five invariants.** (1) Mandatory selection and one topological order. (2) `-S` installs each package before its consumers through one `pacman -U --noconfirm --ask 4` executor. (3) Cone-stop failure policy: rc 4 default, `--fail-fast` 1, deferral 5, interrupt 130. (4) One `format: 2` record, three views projected from one `Progress` fold. (5) Typed `Exit::Refuse` + `RecordOwed` own exit codes and error notes.
 - **Change shape.** One decision site per question. A change that adds a second decision site, a second counter or a second config ladder is the change to reject in review.
 
@@ -44,9 +44,9 @@ Rule numbers are preserved forever: ~190 code comments and contract §L.3 cite t
 | 57 | Build, layout, config seams | `build_command`, `build_layout_for_run`, `makepkg_conf`; `LC_ALL=C` prose parsing |
 | 58 | Living docs | Teach how to probe/verify; retired spellings only in contract §B.9 |
 | 59 | Lane signal receipt | Never spawn with a pending signal; TERM mid-build, SIGKILL on `park-marker-unwritable` |
-| 60 | Build domain vs engine state | Keep the store outside `--state-dir`; `ensure_store` migrates fatally |
+| 60 | Build domain vs engine state | Keep developer inputs outside engine control. Retire legacy checkouts with the external utility. |
 | 61 | Installed `/usr/bin/gsa` battery | Validate the installed binary; `GSA_TEST_GSA_BIN` is a reported deviation |
-| 63 | Volatile `-Sy` store | It hard-resets the store; copy rewrites out and verify sums independently |
+| 63 | Recipe preparation | Preserve authored inputs and verify any staged rewrites independently. `-Sy` refreshes pacman databases. |
 | 65 | Hash inputs first | `sha256sum` + `ls --time-style=full-iso` before debugging parallel variance |
 | 66 | Scoped link truth | Scope `provide_covers` by ELF class; map split pkgnames via `workspace_recipe_of_name` |
 | 67 | Workspace precedence | `project` > cwd > store; real-tree checks read `GSA_RECIPE_CHECKOUT` and SKIP when unset |
@@ -67,7 +67,7 @@ One line per mechanism; the full explanations and probe commands live in the mai
 
 **Sources, refs, freshness** — an unreadable `SRCDEST` mirror is `mirror-unusable`, never a bad ref; snapshot pins walk `--first-parent` mainline only; `scheme_vcs` strips `+`; checksums match contiguous same-algorithm runs with `name::url` overrides; mirror VCS with `git clone --bare`; a `?signed` failure is usually injected `GIT_CONFIG_*` or a full `$TMPDIR`; VCS `--skip` verifies every declared ref; freshness reads `$srcdir` first and never pins `pkgrel >= N`.
 
-**Store, workspace, builders** — `-Sy` refreshes only from a neutral cwd; `makepkg --nobuild` dirties trees; keep scratch out of the repo and `/tmp`; sync `config/` alongside packages; update moved `SRCDEST` `alternates`; resolve absolute child paths; re-assert `GSA_LANE_*` last in a `--config` composite and pass the same `--config` to `--verifysource`; pin `GSA_RECIPES_DIR` in every fixture.
+**Store, workspace, builders** — `-Sy` refreshes pacman databases independently of cwd; `makepkg --nobuild` dirties trees; keep scratch out of the repo and `/tmp`; sync `config/` alongside packages; update moved `SRCDEST` `alternates`; resolve absolute child paths; re-assert `GSA_LANE_*` last in a `--config` composite and pass the same `--config` to `--verifysource`.
 
 **Install, ABI, record** — a stock consumer of a moved soname joins the transaction or the refusal stands (`--with`; install-stock-first is impossible, and `-U` cannot carry the in-run repair); every resolved `--with` member is announced once and a step that does not need it transacts nothing (no per-step row); the drop-side hook scan is gated on an actual soname drop (22.8k candidates ≈ 5 s) and is narrowed to executables and `*.so*` — the engine's `-Qr` remains the exhaustive report; a step's refusal rows collapse to the FIRST reason in the record, so a repair hint needs notes; a new `--print-*` seam owes a `gsa-pm` `install` line; zero expected archives return `nothing-built` and globs must exclude `.sig` and prefix twins; `--leaf` keeps the `:=` wave diagnostic (rows render, no addition, no refusal); a recipe installed nowhere cannot link, so neither expansion site may add it or the prerequisites it drags in (`-Sl` names the skip; runs stay silent); map `DT_NEEDED` by exact `host ∪ shipped` path; stop the GUI session before a major `libLLVM*` move; ALPM `NeedsTargets` hooks need `AbortOnFail`; index `ldconfig -p` + `binpkg.jsonl` once on failure; key `kv.jsonl` rows per `(recipe_id, output)`; a torn tail is repaired by the printed `truncate -s` offset, never automatically.
 

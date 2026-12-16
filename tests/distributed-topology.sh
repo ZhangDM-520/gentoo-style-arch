@@ -8,11 +8,8 @@ fixture=$(mktemp -d "${TMPDIR:-/tmp}/gsa-distributed-fixture.XXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 workspace="$fixture/workspace"
 make_workspace "$workspace"
-rm "$workspace/config/topology.conf"
-printf 'version = 1\n' >"$workspace/config/recipe-store.toml"
-
 for id in a-consumer z-provider; do
-    recipe="$workspace/packages/stable/$id"
+    recipe="$workspace/packages/$id"
     mkdir -p "$recipe"
     printf 'pkgname=%s\npkgver=1\npkgrel=1\narch=(any)\n' "$id" >"$recipe/PKGBUILD"
     printf 'pkgbase = %s\npkgver = 1\npkgrel = 1\narch = any\n' "$id" >"$recipe/.SRCINFO"
@@ -36,7 +33,8 @@ if [[ $FIXTURE_RC != 0 || $FIXTURE_OUTPUT != *'order: z-provider a-consumer'* ]]
     printf 'expected dry-run order with an empty cache, got rc=%s\n%s\n' "$FIXTURE_RC" "$FIXTURE_OUTPUT" >&2
     exit 1
 fi
-GSA_RECIPES_DIR="$workspace" run_engine_user "$fixture" --complete -S z-pro
+printf 'project = %s\n' "$workspace" >"$fixture/project.conf"
+GSA_CONF="$fixture/project.conf" run_engine_user "$fixture" --complete -S z-pro
 if [[ $FIXTURE_RC != 0 || $FIXTURE_OUTPUT != z-provider* ]]; then
     printf 'expected completion from the recipe store, got rc=%s\n%s\n' "$FIXTURE_RC" "$FIXTURE_OUTPUT" >&2
     exit 1

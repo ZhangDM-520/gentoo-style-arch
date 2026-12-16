@@ -4,7 +4,6 @@
 //! `--qa-check` seam's rc classes. Scratch workspaces live under the test
 //! process's temp dir and are removed at the end — nothing here is mutating.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -40,18 +39,12 @@ impl Scratch {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".SRCINFO"), srcinfo).unwrap();
         std::fs::write(dir.join("PKGBUILD"), format!("pkgname={id}\n")).unwrap();
-        let record = format!("{id}|packages/{id}|git|\n");
-        let mut conf = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.root.join("config/topology.conf"))
-            .or_else(|_| {
-                std::fs::write(self.root.join("config/topology.conf"), "")?;
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(self.root.join("config/topology.conf"))
-            })
-            .unwrap();
-        conf.write_all(record.as_bytes()).unwrap();
+        std::fs::write(self.root.join("config/recipe-store.toml"), "version = 1\n").unwrap();
+        std::fs::write(
+            dir.join("gsa.toml"),
+            format!("id = \"{id}\"\ngroups = [\"git\"]\n"),
+        )
+        .unwrap();
     }
 
     /// One built archive beside its recipe (`.PKGINFO` truth only).
@@ -198,7 +191,7 @@ fn run_seam(argv: &[&str], root: &Path) -> (i32, String, String) {
     let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = gsa_qa::seam::run_qa_check(&argv, root, &[], &mut out, &mut err);
+    let code = gsa_qa::seam::run_qa_check(&argv, Ok(root), &[], &mut out, &mut err);
     (
         code,
         String::from_utf8_lossy(&out).into_owned(),
@@ -240,7 +233,7 @@ fn the_five_lints_can_never_produce_a_refuse_row() {
     let scratch = Scratch::new("report-only");
     scratch.recipe(
         "kit-git",
-        "pkgbase = kit-git\npkgname = kit-git\npkgver = 1.0.0\npkgrel = 1\n\
+        "pkgbase = kit-git\npkgver = 1.0.0\npkgrel = 1\npkgname = kit-git\n\
          provides = libx.so.1\nmakedepends = cuda\n",
     );
     scratch.archive_with_member(
@@ -316,13 +309,13 @@ fn the_refusing_check_emits_exactly_its_rows() {
     let scratch = Scratch::new("refusing");
     scratch.recipe(
         "stale",
-        "pkgbase = stale\npkgname = stale\npkgver = 1.0.0\npkgrel = 1\n",
+        "pkgbase = stale\npkgver = 1.0.0\npkgrel = 1\npkgname = stale\n",
     );
     scratch.archive("stale", "stale-ghost", "stale");
     // A second recipe breaking a lint next door: it must add NO rows.
     scratch.recipe(
         "noisy",
-        "pkgbase = noisy\npkgname = noisy\nmakedepends = cuda\n",
+        "pkgbase = noisy\npkgver = 1\npkgrel = 1\npkgname = noisy\nmakedepends = cuda\n",
     );
     scratch.archive("noisy", "noisy", "noisy");
 
@@ -356,11 +349,11 @@ fn the_qa_check_seam_runs_one_named_check_and_classifies_rc_per_g() {
     let scratch = Scratch::new("seam");
     scratch.recipe(
         "viol",
-        "pkgbase = viol\npkgname = viol\npkgver = 1.0.0\npkgrel = 1\nmakedepends = cuda\n",
+        "pkgbase = viol\npkgver = 1.0.0\npkgrel = 1\npkgname = viol\nmakedepends = cuda\n",
     );
     scratch.recipe(
         "clean",
-        "pkgbase = clean\npkgname = clean\npkgver = 1.0.0\npkgrel = 1\n",
+        "pkgbase = clean\npkgver = 1.0.0\npkgrel = 1\npkgname = clean\n",
     );
     scratch.archive("viol", "viol-ghost", "viol");
 
@@ -409,7 +402,7 @@ fn report_lines_render_the_prose_shape() {
     let scratch = Scratch::new("prose");
     scratch.recipe(
         "viol",
-        "pkgbase = viol\npkgname = viol\npkgver = 1.0.0\npkgrel = 1\nmakedepends = cuda\n",
+        "pkgbase = viol\npkgver = 1.0.0\npkgrel = 1\npkgname = viol\nmakedepends = cuda\n",
     );
     let workspace = load_workspace(&scratch.root).unwrap();
     let archives: Vec<QaArchive> = Vec::new();
@@ -434,7 +427,7 @@ fn collect_archives_prefers_the_higher_version_over_the_newer_mtime() {
     let scratch = Scratch::new("version-rank");
     scratch.recipe(
         "qafoo",
-        "pkgbase = qafoo\npkgname = qafoo\npkgver = 2.0\npkgrel = 1\n",
+        "pkgbase = qafoo\npkgver = 2.0\npkgrel = 1\npkgname = qafoo\n",
     );
     // The lower-version archive is the newer rebuild (mtime 200 vs 100):
     // mtime ranking probes the shadow and misses the higher-version archive
@@ -458,7 +451,7 @@ fn collect_archives_finds_archives_in_shared_pkgdest() {
     let scratch = Scratch::new("shared-pkgdest");
     scratch.recipe(
         "qafoo",
-        "pkgbase = qafoo\npkgname = qafoo\npkgver = 1.0\npkgrel = 1\n",
+        "pkgbase = qafoo\npkgver = 1.0\npkgrel = 1\npkgname = qafoo\n",
     );
     let workspace = load_workspace(&scratch.root).unwrap();
     let build_dir = scratch.root.join("build-cache");
@@ -506,7 +499,7 @@ fn load_workspace_fails_on_unreadable_srcinfo() {
     let scratch = Scratch::new("unreadable-srcinfo");
     scratch.recipe(
         "qafoo",
-        "pkgbase = qafoo\npkgname = qafoo\npkgver = 1.0\npkgrel = 1\n",
+        "pkgbase = qafoo\npkgver = 1.0\npkgrel = 1\npkgname = qafoo\n",
     );
     let srcinfo = scratch.root.join("packages/qafoo/.SRCINFO");
     std::fs::set_permissions(&srcinfo, std::fs::Permissions::from_mode(0o000)).unwrap();

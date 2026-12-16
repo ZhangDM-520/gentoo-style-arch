@@ -28,6 +28,7 @@ export GSA_STATE_DIR="$fixture/state" GSA_BUILD_DIR="$fixture/build" GSA_CONF="$
 export GSA_BUILD_HISTORY=off
 export GIT_CONFIG_COUNT=0
 mkdir -p "$fixture"/{bin,db/{local,sync},descs,remotes,sysroot,outside,build}
+make_workspace "$fixture/outside"
 touch "$GSA_CONF"
 printf '[options]\nDBPath = %s/db\n[core]\n' "$fixture" >"$fixture/pacman.conf"
 
@@ -49,6 +50,16 @@ PKG
         [[ -z $provides ]] || printf 'provides = %s\n' "$provides"
         printf 'pkgname = %s\n' "$output"
     } >"$dir/.SRCINFO"
+    if [[ $base == external-aur ]]; then
+        sed -i '/^pkgname = external-aur/i checkdepends = external-split' "$dir/.SRCINFO"
+        printf 'pkgname = sibling-b\nprovides = external-split\ndepends = sibling-c\ndepends = external-split\npkgname = sibling-c\ndepends = fixture-installed>=3\n' >>"$dir/.SRCINFO"
+        sed -i 's/^pkgname=.*/pkgname=(external-aur sibling-b sibling-c)/' "$dir/PKGBUILD"
+    fi
+    if [[ $base == tool-suite ]]; then
+        sed -i '/^pkgname =/i makedepends = tool-runner' "$dir/.SRCINFO"
+        printf 'pkgname = tool-runner\n' >>"$dir/.SRCINFO"
+        sed -i 's/^pkgname=.*/pkgname=(tool-client tool-runner)/' "$dir/PKGBUILD"
+    fi
     /usr/bin/git -C "$dir" init -q
     /usr/bin/git -C "$dir" add .
     /usr/bin/git -C "$dir" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm recipe
@@ -64,8 +75,18 @@ sync_package() {
 
 recipe external-aur external-aur 1 'fixture-provider>=2'
 recipe external-stock external-split 2 'fixture-installed>=3' 'fixture-provider=2'
-recipe external-bad external-bad 1
+recipe external-bad external-bad 1 '' fixture-provider=2
+recipe alternate-aur alternate-aur 1 '' external-aur
 recipe external-parent external-parent 1 external-aur
+recipe late-parent late-parent 1 sibling-b
+recipe tool-suite tool-client 1
+recipe tool-bootstrap tool-bootstrap 1 '' tool-runner
+sync_package tool-client tool-suite 1-1
+sync_package tool-runner tool-suite 1-1
+for name in tool-client tool-runner; do echo >>"$fixture/descs/$name-1-1/desc"; done
+sync_package tool-bootstrap tool-bootstrap 1-1
+printf '\n%%PROVIDES%%\ntool-runner\n' >>"$fixture/descs/tool-bootstrap-1-1/desc"
+recipe external-exact external-exact 1 external-split
 recipe external-cycle-a external-cycle-a 1 external-cycle-b
 recipe external-cycle-b external-cycle-b 1 external-cycle-a
 recipe external-ambiguous external-ambiguous 1 fixture-ambiguous
@@ -80,7 +101,7 @@ for pkg in external-alt-one external-alt-two; do
     printf '\n%%PROVIDES%%\nfixture-ambiguous\n' >>"$fixture/descs/$pkg-1-1/desc"
 done
 tar -cf "$fixture/db/sync/core.db" -C "$fixture/descs" external-split-2-1 fixture-curated-1-1 \
-    external-alt-one-1-1 external-alt-two-1-1
+    external-alt-one-1-1 external-alt-two-1-1 tool-client-1-1 tool-runner-1-1 tool-bootstrap-1-1
 mkdir "$fixture/db/local/fixture-installed-3-1"
 printf '%%NAME%%\nfixture-installed\n\n%%VERSION%%\n3-1\n' >"$fixture/db/local/fixture-installed-3-1/desc"
 
@@ -101,17 +122,28 @@ done
 exec /usr/bin/git "${args[@]}"
 STUB
 
+cat >"$fixture/bin/svn" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $* == '--non-interactive info --show-item revision --revision HEAD https://example.invalid/source' ]]
+cat "$GSA_FAKE_EXTERNAL_ROOT/svn-revision"
+STUB
+
 cat >"$fixture/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'rpc %s\n' "$*" >>"$GSA_FAKE_EXTERNAL_ROOT/log"
 for arg; do
     case "$arg" in
-        'arg[]=external-aur'|'arg[]=external-bad'|'arg[]=external-parent'|'arg[]=external-cycle-'*|'arg[]=external-ambiguous')
+        'arg[]=sibling-b')
+            printf '{"results":[{"Name":"sibling-b","PackageBase":"external-aur","Version":"1-1"}]}\n'
+            exit 0 ;;
+        'arg[]=late-parent'|'arg[]=alternate-aur'|'arg[]=external-aur'|'arg[]=external-bad'|'arg[]=external-parent'|'arg[]=external-exact'|'arg[]=external-cycle-'*|'arg[]=external-ambiguous')
             name=${arg#*=}
             printf '{"results":[{"Name":"%s","PackageBase":"%s","Version":"1-1"}]}\n' "$name" "$name"
             exit 0
             ;;
+        https://example.invalid/manifest.json) cat "$GSA_FAKE_EXTERNAL_ROOT/catalog.json"; exit 0 ;;
         'arg[]=outage')
             printf 'simulated AUR outage\n' >&2
             exit 22
@@ -140,16 +172,20 @@ id=${PWD##*/}
 printf 'build %s %s\n' "$id" "$*" >>"$root/log"
 [[ $1 == -f && " $* " == *" --check "* ]] || exit 42
 case "$id" in
-    external-stock) output=external-split; version=2 ;;
+    external-stock) output=external-split; version=$(sed -n 's/^pkgver = //p' .SRCINFO) ;;
     external-aur) output=$id; version=1
-        [[ -f "$root/db/local/external-split-2-1/desc" ]] || exit 43 ;;
-    external-bad) output=$id; version=1 ;;
+        [[ ! -e $root/fail-aur-update ]] || exit 45
+        compgen -G "$root/db/local/external-split-*/desc" >/dev/null || exit 43 ;;
+    external-bad|late-parent) output=$id; version=1 ;;
     *) exit 44 ;;
 esac
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 printf 'pkgbase = %s\npkgname = %s\npkgver = %s-1\narch = any\n' \
     "$id" "$output" "$version" >"$stage/.PKGINFO"
+if [[ $id == external-stock ]]; then
+    printf 'provides = fixture-provider=%s\n' "$version" >>"$stage/.PKGINFO"
+fi
 if [[ $id == external-bad ]]; then
     mkdir -p "$stage/usr/lib"
     cp "$root/bad.so" "$stage/usr/lib/"
@@ -158,12 +194,31 @@ else
     [[ $id != external-aur ]] || printf 'depend = external-split>=2\n' >>"$stage/.PKGINFO"
     tar --zstd -cf "$PKGDEST/$output-$version-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 fi
+if [[ $id == external-aur ]]; then
+    for other in sibling-b sibling-c; do
+        printf 'pkgbase = external-aur\npkgname = %s\npkgver = 1-1\narch = any\n' "$other" >"$stage/.PKGINFO"
+        if [[ $other == sibling-b ]]; then
+            echo 'provides = external-split' >>"$stage/.PKGINFO"
+            printf 'depend = sibling-c\ndepend = external-split\n' >>"$stage/.PKGINFO"
+        else
+            echo 'depend = fixture-installed>=3' >>"$stage/.PKGINFO"
+        fi
+        tar --zstd -cf "$PKGDEST/$other-1-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+    done
+fi
 STUB
 
 cat >"$fixture/bin/pacman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 root=$GSA_FAKE_EXTERNAL_ROOT
+if [[ $1 == -Sy ]]; then
+    printf '%s\n' "$@" >>"$root/refresh-argv"
+    printf 'pacman refresh output\n'
+    [[ ! -e $root/fail-refresh ]] || exit 42
+    exit 0
+fi
+[[ $1 != -Syu ]] || exit 0
 [[ $1 == -U ]] || exit 1
 for archive; do
     [[ $archive == *.pkg.tar.zst ]] || continue
@@ -172,10 +227,21 @@ for archive; do
     version=$(sed -n 's/^pkgver = //p' <<<"$info")
     printf 'install %s\n' "$name" >>"$root/log"
     entry="$root/db/local/$name-$version"
+    for old in "$root/db/local/$name-"*; do
+        if [[ -d $old ]]; then
+            mv "$old" "$(mktemp -d "$root/state/retired.XXXXXX")/entry"
+        fi
+    done
     mkdir -p "$entry"
     printf '%%NAME%%\n%s\n\n%%VERSION%%\n%s\n' "$name" "$version" >"$entry/desc"
     depends=$(sed -n 's/^depend = //p' <<<"$info")
     [[ -z $depends ]] || printf '\n%%DEPENDS%%\n%s\n' "$depends" >>"$entry/desc"
+    if [[ $name == external-aur && -e $root/bad-ownership-graph ]]; then
+        cp "$entry/desc" "$root/clean-ownership-desc"
+        printf 'invalid dependency\n' >>"$entry/desc"
+    fi
+    provides=$(sed -n 's/^provides = //p' <<<"$info")
+    [[ -z $provides ]] || printf '\n%%PROVIDES%%\n%s\n' "$provides" >>"$entry/desc"
     printf '%%FILES%%\n' >"$entry/files"
 done
 STUB
@@ -202,6 +268,20 @@ opts=(--leaf --machine --config "$fixture/pacman.conf" --no-build-dir-prompt --n
 grep -q 'gsa: recipe dependency external-stock fixture-installed>=3 fixture-installed' "$fixture/notes"
 grep -q '^fetch external-stock.git https://gitlab.archlinux.org/' "$fixture/log"
 grep -q '^fetch external-aur.git https://aur.archlinux.org' "$fixture/log"
+# The unselected sibling-b alone requires sibling-c. A later consumer can
+# select sibling-b after external-aur has already been visited.
+assert_absent 'dependency external-aur fixture-installed' "$fixture/notes"
+assert_absent 'dependency external-aur sibling-c ' "$fixture/notes"
+"$engine" -S --dry-run "${opts[@]}" external-aur late-parent >"$fixture/late" 2>&1 || fail "$(cat "$fixture/late")"
+grep -q 'dependency external-aur fixture-installed>=3 fixture-installed' "$fixture/late" || fail "$(cat "$fixture/late")"
+grep -q 'dependency external-aur sibling-c sibling-c' "$fixture/late" || fail "$(cat "$fixture/late")"
+"$engine" -S --dry-run "${opts[@]}" tool-client >"$fixture/bootstrap" 2>&1 || fail "$(cat "$fixture/bootstrap")"
+grep -qx 'order: tool-bootstrap tool-suite' "$fixture/bootstrap" || fail "$(cat "$fixture/bootstrap")"
+grep -q 'dependency external-aur external-split external-split' "$fixture/late" || fail 'later sibling replaced independent tool binding'
+# A requested AUR recipe cannot displace an official dependency provider.
+"$engine" -S --dry-run "${opts[@]}" external-aur external-bad >"$fixture/provider-tier" 2>&1
+grep -Eq '^order: .*external-stock .*external-aur' "$fixture/provider-tier" \
+    || fail "$(cat "$fixture/provider-tier")"
 assert_absent '^build |^install ' "$fixture/log"
 test ! -e "$GSA_STATE_DIR/ownership.json"
 
@@ -211,11 +291,26 @@ grep -qx 'order: external-stock' "$fixture/official-plan"
 
 make_workspace "$fixture/curated"
 mkdir -p "$fixture/curated/packages/fixture-curated"
-printf 'fixture-curated|packages/fixture-curated|misc|\n' >"$fixture/curated/config/topology.conf"
+set_topology_record "$fixture/curated" fixture-curated misc
 printf 'pkgname=fixture-curated\npkgver=1\npkgrel=1\narch=(any)\n' >"$fixture/curated/packages/fixture-curated/PKGBUILD"
 (cd "$fixture/curated" && "$engine" -S --dry-run "${opts[@]}" fixture-curated) >"$fixture/curated-plan" 2>&1
 grep -qx 'order: fixture-curated' "$fixture/curated-plan"
 assert_absent '^fetch fixture-curated[.]git' "$fixture/log"
+cat >"$fixture/curated/packages/fixture-curated/.SRCINFO" <<'SRC'
+pkgbase = fixture-curated
+pkgver = 1
+pkgrel = 1
+arch = any
+pkgname = fixture-curated
+pkgname = external-split
+arch = aarch64
+SRC
+(cd "$fixture/curated" && "$engine" -S --dry-run "${opts[@]}" external-exact) >"$fixture/arch-plan" 2>&1
+if ! grep -qx 'order: external-stock external-exact' "$fixture/arch-plan"; then
+    cat "$fixture/arch-plan" >&2
+    fail 'an architecture-ineligible split output masked the official recipe'
+fi
+
 
 if "$engine" -S --dry-run "${opts[@]}" outage >"$fixture/error" 2>&1; then
     fail 'expected a transport failure'
@@ -234,6 +329,22 @@ grep -q 'ambiguous recipe providers: external-alt-one, external-alt-two' "$fixtu
 grep -qx 'order: external-alt-one external-ambiguous' "$fixture/chosen"
 
 
+# A flat recipe's authored dependency resolves through the AUR exact name
+# even when an explicitly selected AUR recipe advertises it virtually.
+flat="$fixture/flat"
+make_workspace "$flat"
+printf 'version = 1\n' >"$flat/config/recipe-store.toml"
+mkdir -p "$flat/packages/app"
+printf 'id = "app"\ngroups = ["misc"]\ndepends = ["external-aur"]\n' >"$flat/packages/app/gsa.toml"
+printf 'pkgname=app\npkgver=1\npkgrel=1\narch=(any)\n' >"$flat/packages/app/PKGBUILD"
+printf 'pkgbase = app\npkgver = 1\npkgrel = 1\narch = any\npkgname = app\n' >"$flat/packages/app/.SRCINFO"
+(cd "$flat" && "$engine" -S --dry-run "${opts[@]}" app alternate-aur) >"$fixture/flat-plan" 2>&1 \
+    || fail "$(cat "$fixture/flat-plan")"
+grep -q 'recipe external-aur aur external-aur ' "$fixture/flat-plan" \
+    || fail "$(cat "$fixture/flat-plan")"
+grep -Eq '^order: .*external-stock .*external-aur .*app( |$)' "$fixture/flat-plan" \
+    || fail "$(cat "$fixture/flat-plan")"
+
 if ! /usr/bin/sudo -n true 2>/dev/null; then
     printf '%s\n' 'external recipes: planning checks passed, privileged checks skipped (sudo -n unavailable)'
     exit 0
@@ -244,6 +355,21 @@ root_run() {
         "GSA_STATE_DIR=$GSA_STATE_DIR" "GSA_BUILD_DIR=$GSA_BUILD_DIR" "GSA_CONF=$GSA_CONF" \
         GSA_BUILD_HISTORY=off "$engine" "$@"
 }
+# -Sy works even when recipe configuration cannot be read.
+printf 'invalid_config_key = yes\n' >"$fixture/unusable-gsa.conf"
+GSA_CONF="$fixture/unusable-gsa.conf" root_run -Sy --config "$fixture/pacman.conf" \
+    >"$fixture/refresh-output" 2>&1 || fail "$(cat "$fixture/refresh-output")"
+expected_refresh=$(printf '%s\n' -Sy --noconfirm --config "$fixture/pacman.conf")
+[[ $(cat "$fixture/refresh-argv") == "$expected_refresh" ]] \
+    || fail "unexpected pacman refresh argv: $(cat "$fixture/refresh-argv")"
+grep -qx 'pacman refresh output' "$fixture/refresh-output"
+assert_absent '^--- run record begin ---$' "$fixture/refresh-output"
+touch "$fixture/fail-refresh"
+refresh_rc=0
+GSA_CONF="$fixture/unusable-gsa.conf" root_run -Sy --config "$fixture/pacman.conf" \
+    >"$fixture/refresh-failure" 2>&1 || refresh_rc=$?
+[[ $refresh_rc == 42 ]] || fail "pacman refresh exit status changed to $refresh_rc"
+
 pin=$(/usr/bin/git -C "$fixture/remotes/external-aur" rev-parse HEAD)
 if root_run -S "${opts[@]}" external-aur >"$fixture/unapproved" 2>&1; then
     fail 'expected an unapproved AUR revision to be refused'
@@ -259,14 +385,56 @@ grep -q "AUR external-aur: review revision $pin" "$fixture/transitive"
 assert_absent '^build |^install ' "$fixture/log"
 
 
+touch "$fixture/bad-ownership-graph"
 if ! root_run -S "${opts[@]}" --aur-pin "external-aur=$pin" external-aur >"$fixture/installed" 2>&1; then
     fail "$(cat "$fixture/installed")"
 fi
 [[ $(grep '^install ' "$fixture/log") == $'install external-split\ninstall external-aur' ]]
+grep -q 'install landed; ownership bookkeeping incomplete' "$fixture/installed"
+# Repair dependency metadata in place, retaining the landed package identity.
+entry="$fixture/db/local/external-aur-1-1"
+/usr/bin/sudo -n cp "$fixture/clean-ownership-desc" "$entry/desc"
+managed="$fixture/managed"
+make_workspace "$managed"
+printf 'version = 1\n' >"$managed/config/recipe-store.toml"
+for id in base-lib fixture-installed external-aur; do
+    dir="$managed/packages/$id"
+    mkdir -p "$dir"
+    printf 'id = "%s"\ngroups = ["misc"]\n' "$id" >"$dir/gsa.toml"
+    printf 'pkgname=%s\npkgver=1\npkgrel=1\narch=(any)\n' "$id" >"$dir/PKGBUILD"
+    {
+        printf 'pkgbase = %s\npkgver = 1\npkgrel = 1\narch = any\n' "$id"
+        [[ $id == base-lib ]] || printf 'depends = base-lib\n'
+        printf 'pkgname = %s\n' "$id"
+    } >"$dir/.SRCINFO"
+done
+cp "$GSA_CONF" "$fixture/managed.conf"
+printf 'project = %s\n' "$managed" >>"$fixture/managed.conf"
+GSA_CONF="$fixture/managed.conf" root_run -Sl base-lib >"$fixture/managed-selection" 2>&1 || fail "$(cat "$fixture/managed-selection")"
+if ! grep -Eq '^ *[0-9]+[.)]? +external-aur([[:space:]]|$)' "$fixture/managed-selection"; then
+    fail "consumer with a confirmed ownership receipt missing from selection: $(cat "$fixture/managed-selection")"
+fi
+assert_absent '^ *[0-9]+[.)]? +fixture-installed([[:space:]]|$)' "$fixture/managed-selection"
+root_run -Qd --config "$fixture/pacman.conf" external-aur >"$fixture/receipt-query"
+grep -q "origin external-aur aur external-aur $pin" "$fixture/receipt-query" \
+    || fail "ownership query omitted the confirmed receipt: $(cat "$fixture/receipt-query")"
+root_run -Md --refresh-ownership --config "$fixture/pacman.conf" >"$fixture/recovery" 2>&1 || fail "$(cat "$fixture/recovery")"
+if ! grep -q 'record external-aur' "$fixture/recovery"; then
+    fail "ownership refresh did not recover the landed install: $(cat "$fixture/recovery")"
+fi
 root_run -Qd --config "$fixture/pacman.conf" external-aur >"$fixture/ownership"
 grep -q "origin external-aur aur external-aur $pin" "$fixture/ownership"
 
 grep -q 'build-dependency external-aur fixture-provider>=2 external-split' "$fixture/ownership"
+grep -q 'build-dependency external-aur external-split external-split' "$fixture/ownership" || fail 'missing independent check tool'
+grep -q 'external-split' "$fixture/pacman.conf" || fail 'missing selected output protection'
+assert_absent 'sibling-[bc]|external-stock' "$fixture/pacman.conf"
+root_run -Qd --config "$fixture/pacman.conf" >"$fixture/all-owners"
+assert_absent 'owner sibling-[bc] ' "$fixture/all-owners"
+root_run -Md --refresh-ownership --config "$fixture/pacman.conf" >"$fixture/second-refresh" 2>&1
+grep -q 'ownership clean no dependency or ownership drift' "$fixture/second-refresh"
+
+
 "$engine" --approve-external-recipe external-aur "$pin"
 printf '%s\n' 'new revision' >"$fixture/remotes/external-aur/README"
 repo="$fixture/remotes/external-aur"
@@ -285,6 +453,191 @@ grep -q "review revision $new" "$fixture/unapproved"
 grep -q '^+new revision$' "$fixture/review"
 assert_absent '^diff --git a/PKGBUILD ' "$fixture/review"
 [[ $(grep -c '^install ' "$fixture/log") == 2 ]]
+cat >"$fixture/catalog.json" <<'JSON'
+{
+  "format": 1,
+  "shared": {
+    "config/build-defaults.conf": ""
+  },
+  "recipes": [
+    {
+      "id": "unrelated",
+      "path": "packages/unrelated",
+      "groups": [
+        "misc",
+        "app"
+      ],
+      "update_mode": "stable",
+      "stock": {},
+      "topology": {
+        "depends": ["external-parent"]
+      },
+      "srcinfo": {
+        "base": {
+          "pkgbase": [
+            "unrelated"
+          ],
+          "pkgver": [
+            "1"
+          ],
+          "pkgrel": [
+            "1"
+          ],
+          "arch": [
+            "any"
+          ]
+        },
+        "outputs": {
+          "unrelated": {}
+        }
+      },
+      "bundle": {
+        "url": "https://example.invalid/unrelated.tar.gz",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "id": "stock-prerequisite",
+      "path": "packages/stock-prerequisite",
+      "groups": ["stable"],
+      "update_mode": "stable",
+      "stock": {},
+      "topology": {"depends": ["external-alt-one"]},
+      "srcinfo": {
+        "base": {
+          "pkgbase": ["stock-prerequisite"],
+          "pkgver": ["1"],
+          "pkgrel": ["1"],
+          "arch": ["any"]
+        },
+        "outputs": {"stock-prerequisite": {}}
+      },
+      "bundle": {
+        "url": "https://example.invalid/stock-prerequisite.tar.gz",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "id": "zz-excluded",
+      "path": "packages/zz-excluded",
+      "groups": [
+        "misc",
+        "app"
+      ],
+      "update_mode": "stable",
+      "stock": {},
+      "srcinfo": {
+        "base": {
+          "pkgbase": [
+            "zz-excluded"
+          ],
+          "pkgver": [
+            "1"
+          ],
+          "pkgrel": [
+            "1"
+          ],
+          "arch": [
+            "any"
+          ]
+        },
+        "outputs": {
+          "zz-excluded": {
+            "depends": [
+              "outage"
+            ]
+          }
+        }
+      },
+      "bundle": {
+        "url": "https://example.invalid/zz-excluded.tar.gz",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  ]
+}
+JSON
+printf 'recipe_manifest_url = https://example.invalid/manifest.json\n' >"$fixture/catalog.conf"
+if ! GSA_CONF="$fixture/catalog.conf" root_run -S --dry-run --machine --config "$fixture/pacman.conf" \
+    --no-build-dir-prompt --no-prefetch unrelated >"$fixture/mixed-plan" 2>&1; then
+    fail "$(cat "$fixture/mixed-plan")"
+fi
+if ! grep -qx 'order: external-parent unrelated' "$fixture/mixed-plan"; then
+    fail "catalog root did not plan its AUR prerequisite: $(cat "$fixture/mixed-plan")"
+fi
+GSA_CONF="$fixture/catalog.conf" root_run -S --dry-run --machine --config "$fixture/pacman.conf" \
+    --no-build-dir-prompt --no-prefetch @misc 1..1 >"$fixture/mixed-group" 2>&1 \
+    || fail "$(cat "$fixture/mixed-group")"
+if ! grep -qx 'order: external-parent unrelated' "$fixture/mixed-group"; then
+    fail "catalog group range did not plan its AUR prerequisite: $(cat "$fixture/mixed-group")"
+fi
+GSA_CONF="$fixture/catalog.conf" root_run -S --dry-run --machine --config "$fixture/pacman.conf" \
+    --no-build-dir-prompt --no-prefetch unrelated external-split 1..1 >"$fixture/mixed-range" 2>&1 \
+    || fail "$(cat "$fixture/mixed-range")"
+grep -qx 'order: external-parent unrelated' "$fixture/mixed-range" \
+    || fail "mixed range did not plan its selected recipe: $(cat "$fixture/mixed-range")"
+GSA_CONF="$fixture/catalog.conf" root_run -S --dry-run --machine --config "$fixture/pacman.conf" \
+    --no-build-dir-prompt --no-prefetch stock-prerequisite >"$fixture/catalog-stock-plan" 2>&1 \
+    || fail "$(cat "$fixture/catalog-stock-plan")"
+grep -qx 'order: external-alt-one stock-prerequisite' "$fixture/catalog-stock-plan" \
+    || fail "catalog-only official prerequisite was omitted: $(cat "$fixture/catalog-stock-plan")"
+GSA_CONF="$fixture/catalog.conf" root_run -Sw --dry-run --machine --config "$fixture/pacman.conf" \
+    stock-prerequisite >"$fixture/catalog-fetch-plan" 2>&1 \
+    || fail "$(cat "$fixture/catalog-fetch-plan")"
+grep -qx 'order: external-alt-one stock-prerequisite' "$fixture/catalog-fetch-plan" \
+    || fail "fetch plan omitted the catalog prerequisite: $(cat "$fixture/catalog-fetch-plan")"
+GSA_CONF="$fixture/catalog.conf" root_run -Sw --dry-run --machine --config "$fixture/pacman.conf" \
+    external-alt-one >"$fixture/catalog-fetch-replay" 2>&1 || fail "$(cat "$fixture/catalog-fetch-replay")"
+catalog_digest=$(sha256sum "$fixture/catalog.json" | cut -d ' ' -f 1)
+official_revision=$(/usr/bin/git -C "$fixture/remotes/external-alt-one" rev-parse HEAD)
+grep '^command:' "$fixture/catalog-fetch-replay" \
+    | grep -Fq "GSA_RECIPE_CATALOG_SHA256=$catalog_digest GSA_OFFICIAL_RECIPE_PINS=external-alt-one=$official_revision gsa -Sw --dry-run" \
+    || fail "fetch continuation omitted a recipe revision: $(cat "$fixture/catalog-fetch-replay")"
+GSA_CONF="$fixture/catalog.conf" root_run -Sw --machine --config "$fixture/pacman.conf" \
+    external-alt-one >"$fixture/catalog-fetch" 2>&1 || fail "$(cat "$fixture/catalog-fetch")"
+grep -qx 'order: external-alt-one' "$fixture/catalog-fetch" \
+    || fail "fetch did not stage the official recipe: $(cat "$fixture/catalog-fetch")"
+if command -v script >/dev/null; then
+    {
+        printf 'exec'
+        printf ' %q' "$engine" -S --dry-run --config "$fixture/pacman.conf" \
+            --no-build-dir-prompt --no-prefetch @app
+        printf '\n'
+    } >"$fixture/run-app.sh"
+    printf '1\n\n' | GSA_CONF="$fixture/catalog.conf" timeout 15 env -u CI TERM=dumb \
+        script -qec "/bin/bash $(printf %q "$fixture/run-app.sh")" /dev/null \
+        >"$fixture/app-plan" 2>&1 || fail "$(cat "$fixture/app-plan")"
+    tr -d '\r' <"$fixture/app-plan" | grep -qx 'order: external-parent unrelated' \
+        || fail "confirmed app did not plan its AUR prerequisite: $(cat "$fixture/app-plan")"
+fi
+
+
+
+repo="$fixture/remotes/external-stock"
+sed -i 's/^pkgver = 2$/pkgver = 3/' "$repo/.SRCINFO"
+/usr/bin/git -C "$repo" add .SRCINFO
+/usr/bin/git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm update
+/usr/bin/git -C "$repo" tag 3-1
+stock_revision=$(/usr/bin/git -C "$repo" rev-parse HEAD)
+sync_package external-split external-stock 3-1
+printf '\n%%PROVIDES%%\nfixture-provider=3\n' >>"$fixture/descs/external-split-3-1/desc"
+tar -cf "$fixture/db/sync/core.db" -C "$fixture/descs" external-split-3-1 fixture-curated-1-1
+if ! GSA_CONF="$fixture/catalog.conf" root_run -Syu --dry-run --machine --config "$fixture/pacman.conf"     --no-build-dir-prompt --no-prefetch >"$fixture/update-plan" 2>&1; then
+    fail "$(cat "$fixture/update-plan")"
+fi
+if ! grep -q "recipe external-stock official external-stock $stock_revision" "$fixture/update-plan"; then
+    fail "official upgrade missing: $(cat "$fixture/update-plan")"
+fi
+grep -q "recipe external-aur aur external-aur $new" "$fixture/update-plan"
+for target in external-stock external-split; do
+    GSA_CONF="$fixture/catalog.conf" root_run -Syu --dry-run --machine --config "$fixture/pacman.conf" \
+        --no-build-dir-prompt --no-prefetch "$target" >"$fixture/scoped-update" 2>&1 || fail "$(cat "$fixture/scoped-update")"
+    grep -q "recipe external-stock official external-stock $stock_revision" "$fixture/scoped-update"
+    assert_absent '^gsa: recipe external-aur aur' "$fixture/scoped-update"
+done
+
+[[ $(grep -c '^install ' "$fixture/log") == 2 ]]
+
 
 printf 'void unrelated(void) {}\n' | gcc -x c -shared -fPIC -nostdlib \
     -Wl,-soname,libgsa-fixture-absent.so.1 -o "$fixture/libabsent.so" -
@@ -296,4 +649,122 @@ if root_run -S "${opts[@]}" --aur-pin "external-bad=$bad_pin" external-bad >"$fi
 fi
 grep -q 'libgsa-fixture-absent.so.1' "$fixture/abi"
 assert_absent '^install external-bad' "$fixture/log"
+GSA_CONF="$fixture/catalog.conf" root_run -Qu --machine --config "$fixture/pacman.conf" \
+    >"$fixture/query-updates" 2>"$fixture/query-update-notes" || fail "$(cat "$fixture/query-update-notes")"
+grep -qx 'external-split' "$fixture/query-updates"
+grep -qx 'external-aur' "$fixture/query-updates"
+[[ $(grep -c '^install ' "$fixture/log") == 2 ]]
+update_opts=(--machine --config "$fixture/pacman.conf" --no-build-dir-prompt --no-prefetch)
+if GSA_CONF="$fixture/catalog.conf" root_run -Syu "${update_opts[@]}" >"$fixture/update-refused" 2>&1; then
+    fail 'update accepted an unapproved AUR revision'
+fi
+grep -q "review revision $new" "$fixture/update-refused"
+[[ $(grep -c '^install ' "$fixture/log") == 2 ]]
+"$engine" --approve-external-recipe external-aur "$new"
+/usr/bin/unlink "$fixture/bad-ownership-graph"
+touch "$fixture/fail-aur-update"
+if GSA_CONF="$fixture/catalog.conf" root_run -Syu "${update_opts[@]}" >"$fixture/interrupted-update" 2>&1; then
+    fail 'expected the AUR build failure to produce a continuation'
+fi
+if ! grep '^command:' "$fixture/interrupted-update" | grep -q -- "--aur-pin external-aur=$new"; then
+    fail 'update continuation dropped the approved AUR revision'
+fi
+if ! grep '^command:' "$fixture/interrupted-update" | grep -q "GSA_OFFICIAL_RECIPE_PINS=external-stock=$stock_revision"; then
+    fail 'update continuation dropped the official packaging revision'
+fi
+if GSA_CONF="$fixture/catalog.conf" GSA_OFFICIAL_RECIPE_PINS="external-stock=$pin" \
+    "$engine" -S --dry-run "${opts[@]}" external-split >"$fixture/official-pin" 2>&1; then
+    fail 'official replay accepted a different packaging revision'
+fi
+grep -q "official recipe external-stock no longer resolves to pinned commit $pin" "$fixture/official-pin"
+
+/usr/bin/unlink "$fixture/fail-aur-update"
+GSA_CONF="$fixture/catalog.conf" root_run -Syu "${update_opts[@]}" >"$fixture/updated" 2>&1 || fail "$(cat "$fixture/updated")"
+[[ $(grep -c '^install ' "$fixture/log") == 4 ]]
+
+
+root_run -Qd --config "$fixture/pacman.conf" external-split external-aur >"$fixture/updated-ownership"
+grep -q "origin external-split official external-stock $stock_revision" "$fixture/updated-ownership"
+grep -q "origin external-aur aur external-aur $new" "$fixture/updated-ownership"
+GSA_CONF="$fixture/catalog.conf" root_run -Syu --dry-run "${update_opts[@]}" >"$fixture/current-update" 2>&1
+grep -qx 'No GSA-owned recipes need rebuilding.' "$fixture/current-update"
+
+
+# An unchanged AUR recipe can still track a moving upstream source.
+repo="$fixture/remotes/external-aur"
+upstream="$fixture/remotes/external-parent"
+source="git+file://$upstream"
+svn_source="svn+https://example.invalid/source"
+printf '41\n' >"$fixture/svn-revision"
+old_upstream=$(/usr/bin/git -C "$upstream" rev-parse HEAD)
+sed -i "/^pkgname = external-aur$/i source = $svn_source\\nsource = $source" "$repo/.SRCINFO"
+/usr/bin/git -C "$repo" add .SRCINFO
+/usr/bin/git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm vcs-source
+devel_pin=$(/usr/bin/git -C "$repo" rev-parse HEAD)
+/usr/bin/sudo -n python3 - "$fixture/state/ownership.json" "$fixture/db" "$devel_pin" "$source" "$old_upstream" "$svn_source" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+path, db_root, commit, source, revision, svn_source = sys.argv[1:]
+path = Path(path)
+database = json.loads(path.read_text())
+owner = database["targets"][db_root]["owners"]["external-aur"]
+owner["origin"]["commit"] = commit
+owner["vcs_revisions"] = {
+    hashlib.sha256(source.encode()).hexdigest(): revision,
+    hashlib.sha256(svn_source.encode()).hexdigest(): "41",
+}
+path.write_text(json.dumps(database))
+PYTHON
+GSA_CONF="$fixture/catalog.conf" root_run -Qu --machine --config "$fixture/pacman.conf" \
+    >"$fixture/vcs-current" 2>"$fixture/vcs-current-notes"
+[[ ! -s $fixture/vcs-current ]]
+/usr/bin/git -C "$upstream" -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -qm advance
+new_upstream=$(/usr/bin/git -C "$upstream" rev-parse HEAD)
+GSA_CONF="$fixture/catalog.conf" root_run -Qu --machine --config "$fixture/pacman.conf" \
+    >"$fixture/vcs-update" 2>"$fixture/vcs-update-notes"
+grep -qx external-aur "$fixture/vcs-update"
+grep -q "VCS revision advanced to $new_upstream" "$fixture/vcs-update-notes"
+
+printf '42\n' >"$fixture/svn-revision"
+GSA_CONF="$fixture/catalog.conf" root_run -Qu --machine --config "$fixture/pacman.conf" \
+    >"$fixture/svn-update" 2>"$fixture/svn-update-notes"
+grep -qx external-aur "$fixture/svn-update"
+grep -q 'VCS revision advanced to 42' "$fixture/svn-update-notes"
+
+# Missing catalog/workspace metadata must not hide an installed external owner.
+mv "$managed/packages/external-aur" "$fixture/managed-external-aur"
+for config in "$fixture/managed.conf" "$fixture/gsa.conf"; do
+    GSA_CONF="$config" root_run -Qu --machine --config "$fixture/pacman.conf" \
+        >"$fixture/external-only-query" 2>"$fixture/external-only-query-notes"
+    grep -qx external-aur "$fixture/external-only-query" || fail "$(cat "$fixture/external-only-query" "$fixture/external-only-query-notes")"
+    GSA_CONF="$config" root_run -Su --dry-run "${update_opts[@]}" external-aur \
+        >"$fixture/external-only-plan" 2>&1 || fail "$(cat "$fixture/external-only-plan")"
+    grep -qx 'order: external-aur' "$fixture/external-only-plan" || fail "$(cat "$fixture/external-only-plan")"
+done
+
+# A later consumer adds sibling-b to an already selected base. Its runtime
+# dependency sibling-c must land in the same transaction.
+late_pin=$(/usr/bin/git -C "$fixture/remotes/late-parent" rev-parse HEAD)
+root_run -Sf "${opts[@]}" --aur-pin "external-aur=$devel_pin" --aur-pin "late-parent=$late_pin" external-aur late-parent >"$fixture/late-install" 2>&1 || fail "$(cat "$fixture/late-install")"
+root_run -Qd --config "$fixture/pacman.conf" sibling-b sibling-c >"$fixture/late-owners"
+grep -q 'build-dependency sibling-b external-split external-split' "$fixture/late-owners" || fail "$(cat "$fixture/late-owners")"
+grep -q 'stored depends sibling-b sibling-c sibling-c' "$fixture/late-owners" || fail "$(cat "$fixture/late-owners")"
+
+# Owned outputs can disappear without making the entire update inventory unusable.
+repo="$fixture/remotes/external-aur"
+sed -i 's/^pkgname = external-aur$/pkgname = external-renamed/' "$repo/.SRCINFO"
+/usr/bin/git -C "$repo" add .SRCINFO
+/usr/bin/git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm remove-output
+tar -cf "$fixture/db/sync/core.db" -C "$fixture/descs" fixture-curated-1-1
+GSA_CONF="$fixture/catalog.conf" root_run -Qu --machine --config "$fixture/pacman.conf" \
+    >"$fixture/removed-updates" 2>"$fixture/removed-update-notes" \
+    || fail "$(cat "$fixture/removed-update-notes")"
+# The revision changed for the two still-published siblings only.
+[[ $(sort "$fixture/removed-updates") == $'sibling-b\nsibling-c' ]] || fail "$(cat "$fixture/removed-updates")"
+grep -q 'external-split: official source output is absent' "$fixture/removed-update-notes"
+grep -q 'external-aur: external-aur no longer produces this output' "$fixture/removed-update-notes"
+
 printf '%s\n' 'external recipes: source precedence, sparse Git cache, source dependency order, AUR review, ownership, and ABI refusal verified'

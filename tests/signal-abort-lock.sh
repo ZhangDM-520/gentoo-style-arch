@@ -788,6 +788,7 @@ done
 dead_runs=$(find "$state/runs" -mindepth 1 -maxdepth 1 -type d | wc -l)
 [[ $dead_runs -eq 1 ]] ||
     fail "expected exactly the dead run's directory before the sweep, saw: $(ls "$state/runs" 2>/dev/null)"
+dead_dir=$(find "$state/runs" -mindepth 1 -maxdepth 1 -type d -print -quit)
 mk_env "$state" 0.5
 run_engine "$fixture" -B --leaf --no-prefetch --lanes 1 --jobs 1 p3
 {
@@ -799,7 +800,6 @@ run_engine "$fixture" -B --leaf --no-prefetch --lanes 1 --jobs 1 p3
 # are the only evidence a recovery user has, so the sweep dates the death
 # instead of deleting it (`run.died`, contract §J.1), `-Mh` reports it, and
 # `-Mh --prune` retires it (blind-review finding, 2026-11-11).
-dead_dir=$(find "$state/runs" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -n "$dead_dir" ] || fail "the dead run's directory vanished: $(ls "$state/runs" 2>/dev/null)"
 [ -f "$dead_dir/p1.result" ] ||
     fail "the dead run's result must survive the sweep:" "$(ls "$dead_dir" 2>/dev/null)"

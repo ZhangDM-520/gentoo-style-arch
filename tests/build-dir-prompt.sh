@@ -71,7 +71,7 @@ run_dir() {
     local runner=$fixture/runner.sh
     local -a renv=(-u GSA_BUILD_DIR -u CI
         "HOME=$fixture/home" "TMPDIR=$fixture/tmp" "GSA_CONF=$conf"
-        "GSA_STATE_DIR=$fixture/state" "GSA_RECIPES_DIR=$fixture/recipes")
+        "GSA_STATE_DIR=$fixture/state")
     if ((${#RUN_ENV[@]})); then
         renv+=("${RUN_ENV[@]}")
     fi
@@ -104,7 +104,6 @@ run_pipe() {
         cd "$ws" &&
             env -u GSA_BUILD_DIR HOME="$fixture/home" TMPDIR="$fixture/tmp" \
                 GSA_CONF="$fixture/gsa.conf" GSA_STATE_DIR="$fixture/state" \
-                GSA_RECIPES_DIR="$fixture/recipes" \
                 "$gsa_bin" "$@"
     ) >"$out" 2>&1 </dev/null
     RC=$?
@@ -124,7 +123,7 @@ run_dir_quiet_stderr() {
         printf 'cd %q || exit 127\n' "$ws"
         printf 'exec env -u GSA_BUILD_DIR -u CI HOME=%q TMPDIR=%q GSA_CONF=%q ' \
             "$fixture/home" "$fixture/tmp" "$fixture/gsa.conf"
-        printf 'GSA_STATE_DIR=%q GSA_RECIPES_DIR=%q ' "$fixture/state" "$fixture/recipes"
+        printf 'GSA_STATE_DIR=%q ' "$fixture/state"
         printf '%q' "$gsa_bin"
         printf ' %q' "$@"
         printf ' 2>%q\n' "$errfile"
@@ -230,7 +229,6 @@ esac
     cd "$ws" &&
         env -u GSA_BUILD_DIR HOME="$fixture/home" TMPDIR="$fixture/tmp" \
             GSA_CONF="$fixture/gsa.conf" GSA_STATE_DIR="$fixture/state" \
-            GSA_RECIPES_DIR="$fixture/recipes" \
             bash -c "$g2cmd"
 ) >"$fixture/g2-replay.out" 2>&1 && replay_rc=0 || replay_rc=$?
 [ "$replay_rc" = 0 ] ||

@@ -614,6 +614,8 @@ EOF
         printf '%%FILES%%\n' >"$fixture/prose-db/local/$id-1-1/files"
     done
     export GSA_FAKE_DB_PATH="$fixture/prose-db"
+    export GSA_STATE_DIR="$fixture/prose-owners"
+    fixture_owners "$GSA_STATE_DIR"
     export PATH="$ws/bin:$PATH"
     export GSA_CPU_THREADS=8 GSA_MEMORY_GIB=16
 

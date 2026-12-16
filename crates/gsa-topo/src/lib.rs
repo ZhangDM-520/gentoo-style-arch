@@ -14,7 +14,9 @@
 //! panic.
 
 mod distributed;
-pub use distributed::{inspect_catalog, CatalogRecipe};
+pub use distributed::{
+    inspect_catalog, read_recipe_declaration, CatalogRecipe, RecipeDeclaration, UpdateMode,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -112,9 +114,71 @@ impl Topology {
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
+
+    /// Index records whose paths and per-row fields have already been validated.
+    pub fn from_validated_records(
+        records: Vec<TopologyRecord>,
+        file: &str,
+    ) -> Result<Self, TopologyError> {
+        let mut topology = Self::default();
+        for record in records {
+            topology.push_record(record, file)?;
+        }
+        topology.validate_edge_targets(file)?;
+        Ok(topology)
+    }
+
+    fn push_record(&mut self, record: TopologyRecord, file: &str) -> Result<(), TopologyError> {
+        if self.by_id.contains_key(record.id.as_str()) {
+            return Err(duplicate_record(
+                file,
+                record.source_line,
+                record.id.as_str(),
+            ));
+        }
+        for group in &record.groups {
+            self.group_members
+                .entry(*group)
+                .or_default()
+                .push(record.id.clone());
+        }
+        self.by_id.insert(record.id.to_string(), self.records.len());
+        self.records.push(record);
+
+        Ok(())
+    }
+
+    fn validate_edge_targets(&self, file: &str) -> Result<(), TopologyError> {
+        // Deferred pass: every id is now known, so edge targets are validated.
+        // An edge names a build-order prerequisite — an unknown target is drift,
+        // not a hint to be ignored.
+        for record in &self.records {
+            for edge in &record.edges {
+                if !self.by_id.contains_key(edge.as_str()) {
+                    return Err(TopologyError::at(
+                        file,
+                        record.source_line,
+                        format!(
+                            "topology record for {} names an unknown build-order edge target: {}",
+                            record.id, edge
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Parse `config/topology.conf` content with full strict-loader semantics.
+fn duplicate_record(file: &str, line: usize, id: &str) -> TopologyError {
+    TopologyError::at(
+        file,
+        line,
+        format!("duplicate package id in topology record: {id}"),
+    )
+}
+
+/// Parse resolved tooling or worker records with full strict-loader semantics.
 ///
 /// Rules, in order (each names the offender and its line):
 /// `id|path|groups|edges[|tags]` with 4 or 5 `|`-fields; id charset
@@ -152,11 +216,7 @@ pub fn parse_topology(
             )
         })?;
         if topo.by_id.contains_key(id) {
-            return Err(TopologyError::at(
-                file,
-                line_no,
-                format!("duplicate package id in topology record: {id}"),
-            ));
+            return Err(duplicate_record(file, line_no, id));
         }
         let path = fields[1];
         if path.starts_with('/')
@@ -311,33 +371,9 @@ pub fn parse_topology(
             tags,
             source_line: line_no,
         };
-        for group in &record.groups {
-            topo.group_members
-                .entry(*group)
-                .or_default()
-                .push(record.id.clone());
-        }
-        topo.by_id.insert(id.to_string(), topo.records.len());
-        topo.records.push(record);
+        topo.push_record(record, file)?;
     }
-
-    // Deferred pass: every id is now known, so edge targets are validated.
-    // An edge names a build-order prerequisite — an unknown target is drift,
-    // not a hint to be ignored.
-    for record in &topo.records {
-        for edge in &record.edges {
-            if !topo.by_id.contains_key(edge.as_str()) {
-                return Err(TopologyError::at(
-                    file,
-                    record.source_line,
-                    format!(
-                        "topology record for {} names an unknown build-order edge target: {}",
-                        record.id, edge
-                    ),
-                ));
-            }
-        }
-    }
+    topo.validate_edge_targets(file)?;
     Ok(topo)
 }
 
@@ -380,7 +416,7 @@ pub const STORE_FORMAT_MAX: u32 = 1;
 
 fn store_format_too_new(found: u32) -> String {
     format!(
-        "recipe store format {found} needs a newer gsa (this build supports {STORE_FORMAT_MAX}) — run 'sudo pacman -Syu gsa-pm', then 'sudo gsa -Sy'"
+        "recipe store format {found} needs a newer gsa (this build supports {STORE_FORMAT_MAX}) — run 'sudo pacman -Syu gsa-pm'"
     )
 }
 
@@ -679,6 +715,35 @@ pub fn inspect_distributed(root: &Path) -> Result<TopologyInspection, TopologyEr
     distributed::inspect(root, &marker, &read_file(&marker)?)
 }
 
+/// Sparse stages carry one edge-free job description per selected recipe.
+/// Only workers consume them. Full workspaces always resolve declarations.
+pub const WORKER_MARKER: &str = "version = 1\nworkers = true\n";
+
+pub fn worker_record(root: &Path, id: &str) -> Result<TopologyRecord, String> {
+    if matches!(id, "." | "..") || RecipeId::new(id).is_err() {
+        return Err(format!("invalid recipe ID '{id}'"));
+    }
+    let marker = root
+        .join("config")
+        .join(gsa_model::config::RECIPE_STORE_MARKER);
+    let topology = if gsa_model::read::optional(&marker)?.as_deref() == Some(WORKER_MARKER) {
+        let file = root.join("config/workers").join(id);
+        let row = read_file(&file).map_err(|e| e.to_string())?;
+        let parsed = parse_topology(&row, &file.to_string_lossy(), &FsProbe { root })
+            .map_err(|e| e.to_string())?;
+        if parsed.records.len() != 1 || !parsed.records[0].edges.is_empty() {
+            return Err(format!("invalid worker description for '{id}'"));
+        }
+        parsed
+    } else {
+        load_project(root).map_err(|e| e.to_string())?.topology
+    };
+    topology
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("unknown recipe '{id}'"))
+}
+
 /// Load the whole `config/` directory with strict-loader semantics: one
 /// malformed record anywhere breaks every command. `abi-exclusions.conf` and
 /// `config/sets/` may be absent (empty registry / no sets); the two required
@@ -688,38 +753,28 @@ pub fn load_project(root: &Path) -> Result<ProjectConfig, TopologyError> {
     let marker = config_dir.join(gsa_model::config::RECIPE_STORE_MARKER);
     let marker_text = gsa_model::read::optional(&marker)
         .map_err(|reason| TopologyError::whole(&marker.to_string_lossy(), reason))?;
-    let (distributed, topology_text) = match marker_text {
-        Some(text) => (true, text),
-        None => {
-            let path = config_dir.join("topology.conf");
-            let text = gsa_model::read::optional(&path)
-                .map_err(|reason| TopologyError::whole(&path.to_string_lossy(), reason))?
-                .ok_or_else(|| {
-                    TopologyError::whole(
-                        &path.to_string_lossy(),
-                        format!(
-                            "topology file not found ({})",
-                            gsa_model::config::WORKSPACE_HINT
-                        ),
-                    )
-                })?;
-            (false, text)
-        }
-    };
+    let topology_text = marker_text.ok_or_else(|| {
+        let legacy = config_dir.join("topology.conf");
+        let message = match legacy.try_exists() {
+            Ok(true) => gsa_model::config::LEGACY_HINT.to_owned(),
+            Ok(false) => format!(
+                "missing recipe store marker ({})",
+                gsa_model::config::WORKSPACE_HINT
+            ),
+            Err(error) => format!("cannot inspect {}: {error}", legacy.display()),
+        };
+        TopologyError::whole(&marker.to_string_lossy(), message)
+    })?;
 
     // Check store compatibility before parsing topology records.
     let defaults_path = config_dir.join("build-defaults.conf");
     let defaults = parse_build_defaults(&read_file(&defaults_path)?, "config/build-defaults.conf")?;
 
-    let topology = if distributed {
-        let inspection = distributed::inspect(root, &marker, &topology_text)?;
-        if let Some(error) = inspection.blockers.into_iter().next() {
-            return Err(error);
-        }
-        inspection.topology
-    } else {
-        parse_topology(&topology_text, "config/topology.conf", &FsProbe { root })?
-    };
+    let inspection = distributed::inspect(root, &marker, &topology_text)?;
+    if let Some(error) = inspection.blockers.into_iter().next() {
+        return Err(error);
+    }
+    let topology = inspection.topology;
 
     let exclusions_path = config_dir.join("abi-exclusions.conf");
     let abi_exclusions = match gsa_model::read::optional(&exclusions_path) {
@@ -822,6 +877,22 @@ delta|packages/app/delta|app|beta|app-cluster=qt5,version-sync=nvchecker
             topo.get("alpha").unwrap().wire(),
             "alpha|packages/git/alpha|git||"
         );
+    }
+
+    #[test]
+    fn validated_records_preserve_source_locations_and_reject_unknown_edges() {
+        let parsed = parse_topology(VALID, "fixture", &ConstProbe(true)).unwrap();
+        let mut rows = parsed.records;
+        let indexed = Topology::from_validated_records(rows.clone(), "fixture").unwrap();
+        assert_eq!(indexed.get("gamma").unwrap().source_line, 4);
+        assert_eq!(indexed.members(Group::BuildTools)[0].as_str(), "gamma");
+
+        rows.remove(0);
+        let error = Topology::from_validated_records(rows, "fixture").unwrap_err();
+        assert_eq!(error.line, Some(3));
+        assert!(error
+            .message
+            .contains("unknown build-order edge target: alpha"));
     }
 
     fn reject(content: &str, needle: &str) -> TopologyError {
@@ -982,7 +1053,7 @@ delta|packages/app/delta|app|beta|app-cluster=qt5,version-sync=nvchecker
             parse_build_defaults("store_format=2\n", "config/build-defaults.conf").unwrap_err();
         assert_eq!(
             err.message,
-            "recipe store format 2 needs a newer gsa (this build supports 1) — run 'sudo pacman -Syu gsa-pm', then 'sudo gsa -Sy'"
+            "recipe store format 2 needs a newer gsa (this build supports 1) — run 'sudo pacman -Syu gsa-pm'"
         );
         // Named like every other build-defaults refusal: file and line.
         assert_eq!(err.file, "config/build-defaults.conf");
@@ -1077,7 +1148,7 @@ delta|packages/app/delta|app|beta|app-cluster=qt5,version-sync=nvchecker
     fn missing_workspace_reports_topology_discovery_before_defaults() {
         let dir = std::env::temp_dir().join(format!("gsa-topo-absent-{}", std::process::id()));
         let err = load_project(&dir).unwrap_err();
-        assert!(err.file.ends_with("config/topology.conf"));
+        assert!(err.file.ends_with("config/recipe-store.toml"));
         assert!(err.message.contains(gsa_model::config::WORKSPACE_HINT));
     }
 
@@ -1089,7 +1160,17 @@ delta|packages/app/delta|app|beta|app-cluster=qt5,version-sync=nvchecker
         std::fs::create_dir_all(dir.join("packages/a")).unwrap();
         std::fs::write(dir.join("packages/a/PKGBUILD"), "pkgname=a\n").unwrap();
         std::fs::write(dir.join("config/build-defaults.conf"), "store_format = 1\n").unwrap();
-        std::fs::write(dir.join("config/topology.conf"), "a|packages/a|core|\n").unwrap();
+        std::fs::write(dir.join("config/recipe-store.toml"), "version = 1\n").unwrap();
+        std::fs::write(
+            dir.join("packages/a/gsa.toml"),
+            "id = \"a\"\ngroups = [\"core\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/a/.SRCINFO"),
+            "pkgbase = a\npkgver = 1\npkgrel = 1\npkgname = a\n",
+        )
+        .unwrap();
         std::os::unix::fs::symlink(dir.join("missing"), dir.join("config/abi-exclusions.conf"))
             .unwrap();
 

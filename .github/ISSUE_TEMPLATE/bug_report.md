@@ -15,7 +15,7 @@ assignees: ''
 - [ ] Not sure — here is what I ran and what came out
 
 Recipes are not authoritative here; if the bug is a `PKGBUILD` or a
-`config/topology.conf` record, the other repository owns it. If the engine did
+`gsa.toml` record, the other repository owns it. If the engine did
 the wrong thing *because* of a recipe, say so — that is an engine bug.
 
 ## What did you run, and what happened?

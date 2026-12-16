@@ -73,6 +73,7 @@ struct Owner {
     origin: Option<RecipeOrigin>,
 }
 
+#[derive(Clone, Debug)]
 pub struct Incoming {
     previous: Option<EntryIdentity>,
     name: String,
@@ -170,16 +171,44 @@ pub struct CurrentOwner {
 
 /// Read ownership against the live pacman database after the stock transaction.
 pub fn current(state: &Path, root: &Path) -> Result<Vec<CurrentOwner>, String> {
-    let database = Database::load(&state.join("ownership.json"))?;
+    let (mut snapshot, receipts) = read_ownership(state, root)?;
+    let installed = complete_db(root, !snapshot.owners.is_empty() || receipts.is_some())?;
+    if let Some(receipts) = receipts {
+        replay_receipts(&installed, &mut snapshot, receipts)?;
+    }
+    reconcile_owners(&snapshot, &installed)
+}
+
+/// Reconcile ownership against the caller's installed package view.
+pub fn current_from_db(
+    state: &Path,
+    root: &Path,
+    installed: &LocalDb,
+) -> Result<Vec<CurrentOwner>, String> {
+    let (mut snapshot, receipts) = read_ownership(state, root)?;
+    if let Some(receipts) = receipts {
+        replay_receipts(installed, &mut snapshot, receipts)?;
+    }
+    reconcile_owners(&snapshot, installed)
+}
+
+fn read_ownership(state: &Path, root: &Path) -> Result<(Snapshot, Option<Snapshot>), String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let Some(snapshot) = database.targets.get(&root) else {
-        return Ok(Vec::new());
-    };
-    let installed = complete_db(&root, !snapshot.owners.is_empty())?;
+    // A writer saves the snapshot before it clears receipts. Read in reverse
+    // order so a reader racing that clear still sees the confirmed owner.
+    let mut receipts = Database::load(&state.join("ownership-receipts.json"))?;
+    let mut database = Database::load(&state.join("ownership.json"))?;
+    Ok((
+        database.targets.remove(&root).unwrap_or_default(),
+        receipts.targets.remove(&root),
+    ))
+}
+
+fn reconcile_owners(snapshot: &Snapshot, installed: &LocalDb) -> Result<Vec<CurrentOwner>, String> {
     let mut owners = Vec::new();
     for (name, owner) in &snapshot.owners {
         if let Some(recipe) = &owner.recipe {
-            if owner_status(&installed, name, owner)? == OwnerStatus::Current {
+            if owner_status(installed, name, owner)? == OwnerStatus::Current {
                 owners.push(CurrentOwner {
                     name: name.clone(),
                     version: owner.version.clone(),
@@ -250,7 +279,10 @@ impl Database {
             serde_json::to_writer(&mut file, self).map_err(|error| error.to_string())?;
             file.write_all(b"\n").map_err(|error| error.to_string())?;
             file.sync_all().map_err(|error| error.to_string())?;
-            fs::rename(&temp, path).map_err(|error| error.to_string())
+            fs::rename(&temp, path).map_err(|error| error.to_string())?;
+            fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| error.to_string())
         })();
         if result.is_err() {
             let _ = fs::remove_file(temp);
@@ -361,20 +393,17 @@ fn current_owners(db: &LocalDb, snapshot: &Snapshot) -> Result<Vec<(String, Owne
 }
 
 /// Caller holds the engine run lock for writes.
-pub fn refresh(
-    state: &Path,
-    root: &Path,
-    incoming: Vec<Incoming>,
-    run_id: &str,
-    apply: bool,
-) -> Result<Vec<String>, String> {
+pub fn refresh(state: &Path, root: &Path, apply: bool) -> Result<Vec<String>, String> {
     let root = root
         .canonicalize()
         .map_err(|error| format!("{}: {error}", root.display()))?;
     let path = state.join("ownership.json");
     let mut database = Database::load(&path)?;
+    let receipt_path = state.join("ownership-receipts.json");
+    let mut receipts = Database::load(&receipt_path)?;
+    let replay = receipts.targets.remove(&root);
     let snapshot = database.targets.entry(root.clone()).or_default();
-    let db = complete_db(&root, !snapshot.owners.is_empty())?;
+    let db = complete_db(&root, !snapshot.owners.is_empty() || replay.is_some())?;
     let mut rows = Vec::new();
     for (name, status) in current_owners(&db, snapshot)? {
         if status != OwnerStatus::Current {
@@ -382,38 +411,43 @@ pub fn refresh(
             rows.push(format!("retire {name} {status}"));
         }
     }
-    for item in incoming {
-        let identity = db
-            .entry_identity(&item.name)
-            .filter(|_| {
-                db.get(&item.name)
-                    .is_some_and(|pkg| pkg.version == item.version)
-            })
-            .ok_or_else(|| format!("cannot verify installed {} {}", item.name, item.version))?;
-        if item.previous == Some(identity) {
-            continue;
-        }
-        rows.push(format!("record {} {}", item.name, item.version));
-        snapshot.owners.insert(
-            item.name,
-            Owner {
-                version: item.version,
-                recipe: item.recipe,
-                archive_sha256: item.archive_sha256,
-                vcs_revisions: item.vcs_revisions,
-                snapshot_commit: item.snapshot_commit,
-                origin: item.origin,
-                run_id: run_id.into(),
-                identity,
-            },
-        );
+    let had_receipts = replay.is_some();
+    if let Some(replay) = replay {
+        rows.extend(replay_receipts(&db, snapshot, replay)?);
     }
 
     let graph = runtime_graph(&db, snapshot.owners.keys().cloned())?;
     rows.extend(graph_changes(&snapshot.graph, &graph));
     snapshot.graph = graph;
-    if apply && !rows.is_empty() {
-        Database::save(&database, &path)?;
+    if apply {
+        if !rows.is_empty() {
+            Database::save(&database, &path)?;
+        }
+        if had_receipts {
+            receipts.save(&receipt_path)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn replay_receipts(
+    db: &LocalDb,
+    snapshot: &mut Snapshot,
+    replay: Snapshot,
+) -> Result<Vec<String>, String> {
+    let mut rows = Vec::new();
+    for (name, owner) in replay.owners {
+        let status = owner_status(db, &name, &owner)?;
+        if status != OwnerStatus::Current {
+            rows.push(format!("discard receipt {name} {status}"));
+        } else if !snapshot.owners.get(&name).is_some_and(|stored| {
+            stored.identity == owner.identity
+                && stored.archive_sha256 == owner.archive_sha256
+                && stored.run_id == owner.run_id
+        }) {
+            rows.push(format!("record {name} {}", owner.version));
+            snapshot.owners.insert(name, owner);
+        }
     }
     Ok(rows)
 }
@@ -479,13 +513,13 @@ fn chain_rows(rows: &mut Vec<String>, label: &str, graph: &Graph, target: &str, 
 }
 
 pub fn report(state: &Path, root: &Path, targets: &[String]) -> Result<Vec<String>, String> {
-    let database = Database::load(&state.join("ownership.json"))?;
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let empty = Snapshot::default();
-    let snapshot = database.targets.get(&root).unwrap_or(&empty);
+    let (mut snapshot, receipts) = read_ownership(state, root)?;
     let live = (|| {
-        let db = complete_db(&root, !snapshot.owners.is_empty())?;
-        let statuses: BTreeMap<_, _> = current_owners(&db, snapshot)?.into_iter().collect();
+        let db = complete_db(root, !snapshot.owners.is_empty() || receipts.is_some())?;
+        if let Some(receipts) = receipts {
+            replay_receipts(&db, &mut snapshot, receipts)?;
+        }
+        let statuses: BTreeMap<_, _> = current_owners(&db, &snapshot)?.into_iter().collect();
         let graph = runtime_graph(
             &db,
             statuses
@@ -544,15 +578,72 @@ pub fn report(state: &Path, root: &Path, targets: &[String]) -> Result<Vec<Strin
     Ok(rows)
 }
 
+/// Persist only confirmed transaction results, bound to the landed local DB identity.
+fn save_receipts(
+    state: &Path,
+    root: &Path,
+    incoming: Vec<Incoming>,
+    run_id: &str,
+) -> Result<(), String> {
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", root.display()))?;
+    let path = state.join("ownership-receipts.json");
+    let mut receipts = Database::load(&path)?;
+    let pending = receipts.targets.entry(root.clone()).or_default();
+    let db = LocalDb::load(&root)?;
+    let mut failures = Vec::new();
+    for item in incoming {
+        let Some(identity) = db.entry_identity(&item.name).filter(|_| {
+            db.get(&item.name)
+                .is_some_and(|pkg| pkg.version == item.version)
+        }) else {
+            failures.push(format!(
+                "cannot verify installed {} {}",
+                item.name, item.version
+            ));
+            continue;
+        };
+        if item.previous == Some(identity) {
+            continue;
+        }
+        pending.owners.insert(
+            item.name,
+            Owner {
+                version: item.version,
+                recipe: item.recipe,
+                archive_sha256: item.archive_sha256,
+                vcs_revisions: item.vcs_revisions,
+                snapshot_commit: item.snapshot_commit,
+                origin: item.origin,
+                run_id: run_id.into(),
+                identity,
+            },
+        );
+    }
+    receipts.save(&path)?;
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 /// Report a bookkeeping error without changing the outcome of the transaction.
-pub fn record_landed(
+pub(crate) fn record_landed(
     state: &Path,
     root: &Path,
     incoming: Result<Vec<Incoming>, String>,
     run_id: &str,
     err: &mut dyn Write,
 ) {
-    if let Err(error) = incoming.and_then(|incoming| refresh(state, root, incoming, run_id, true)) {
+    let result = incoming
+        .and_then(|incoming| save_receipts(state, root, incoming, run_id))
+        .and_then(|()| refresh(state, root, true));
+    if let Err(error) = result {
         let _ = writeln!(
             err,
             "gsa: install landed; ownership bookkeeping incomplete: {error}"

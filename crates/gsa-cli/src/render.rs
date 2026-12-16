@@ -282,7 +282,7 @@ pub fn render_listing_with(
         if !skipped.is_empty() {
             let names: Vec<&str> = skipped.iter().map(|id| id.as_str()).collect();
             out.push_str(&format!(
-                "Not expanded on a run ({} consumer(s) not installed): {}\n",
+                "Not expanded on a run ({} consumer(s) without current GSA ownership): {}\n",
                 skipped.len(),
                 names.join(" ")
             ));

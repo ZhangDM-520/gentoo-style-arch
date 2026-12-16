@@ -23,6 +23,5 @@ pub mod shim;
 /// `<run>/<pkg>.started` lane-state markers resolve the same path).
 pub use gsa_model::log_path;
 
-/// Find the recipe repository: walk up from `start` until `config/topology.conf`
-/// exists (the strict loader's home).
+/// Find a development workspace or the boundary of a retired store.
 pub use gsa_model::config::find_root;

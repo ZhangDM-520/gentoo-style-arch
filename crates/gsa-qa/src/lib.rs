@@ -59,7 +59,7 @@ pub enum Scope {
     Archive,
     /// The pacman installed database (names, provides, depends).
     InstalledDb,
-    /// `config/topology.conf` records and build-order edges.
+    /// `gsa.toml` records and build-order edges.
     Topology,
 }
 

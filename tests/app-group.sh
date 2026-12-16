@@ -11,7 +11,7 @@ set -euo pipefail
 #
 # Pins (decisions recorded in the maintainer's private warehouse 2026-09-23;
 # bracket = the surface that pins each today):
-#   1. loader demands config/topology.conf (a missing file = rc 2 naming it;
+#   1. loader demands config/recipe-store.toml (a missing file = rc 2 naming it;
 #      a record naming no group is rc 2 naming the record and its line; the
 #      roster is the builder's six names — git, stable, core, misc, app,
 #      build-tools)      [gsa 1]
@@ -147,6 +147,9 @@ printf '%%FILES%%\n' >"$fixture/db/local/extdep-1-1/files"
 } >"$fixture/db/local/app3-1-1/desc"
 printf '%%FILES%%\n' >"$fixture/db/local/app3-1-1/files"
 export GSA_FAKE_DB_PATH="$fixture/db"
+for phase in g7 5 5n 6p 7p 7c 8p 9 10 11 12 13 13m; do
+    fixture_owners "$fixture/state-$phase"
+done
 export PATH="$fixture/bin:$PATH"
 
 # pkgver=1 (not the helper's $gsa_meta_any default) keeps these PKGBUILDs
@@ -320,17 +323,18 @@ run_pty_gsa_user() {
 
 # ── gsa 1. Loader: a missing topology file is an error; the roster is six
 # names (flipped: `--list` -> `gsa -Sl` as the loader driver; rc 2 §G.1) ────
-mv "$fixture/config/topology.conf" "$fixture/topology.conf.bak"
-run_engine "$fixture" -Sl
+printf 'project = %s\n' "$fixture" >"$fixture/project.conf"
+mv "$fixture/config/recipe-store.toml" "$fixture/recipe-store.toml.bak"
+GSA_CONF="$fixture/project.conf" run_engine "$fixture" -Sl
 printf '%s\n' "$FIXTURE_OUTPUT" >"$fixture/o1"
 if [ "$FIXTURE_RC" = 0 ]; then
-    fail "loader accepted a workspace without config/topology.conf" "$fixture/o1"
+    fail "loader accepted a workspace without config/recipe-store.toml" "$fixture/o1"
 fi
 [ "$FIXTURE_RC" = 2 ] \
     || fail "missing-config error is not a usage error (rc=$FIXTURE_RC, want 2 §G.1)" "$fixture/o1"
-grep -q 'config/topology.conf' "$fixture/o1" \
-    || fail "loader error does not name the missing config/topology.conf" "$fixture/o1"
-mv "$fixture/topology.conf.bak" "$fixture/config/topology.conf"
+grep -q 'config/recipe-store.toml' "$fixture/o1" \
+    || fail "loader error does not name the missing config/recipe-store.toml" "$fixture/o1"
+mv "$fixture/recipe-store.toml.bak" "$fixture/config/recipe-store.toml"
 # The loader's roster wording is its own closed six-name list — pin the text
 # it prints, not just "some roster" (KEEP cell :143-157; gsa prints the same
 # list — measured 2026-10-12).
@@ -344,10 +348,8 @@ fi
     || fail "no-group refusal is not a usage error (rc=$FIXTURE_RC, want 2 §G.1)" "$fixture/o1g"
 grep -q 'gitp1' "$fixture/o1g" \
     || fail "loader error does not name the offending record gitp1" "$fixture/o1g"
-# §G.1/§C.5 name the offender WITH its line — derived from the file itself.
-want_line=$(grep -n '^gitp1|' "$fixture/config/topology.conf" | cut -d: -f1)
-grep -q "topology.conf:$want_line:" "$fixture/o1g" \
-    || fail "loader error does not name the offending record's line $want_line" "$fixture/o1g"
+grep -qF 'packages/gitp1/gsa.toml' "$fixture/o1g" \
+    || fail "loader error does not identify the recipe declaration" "$fixture/o1g"
 grep -qF 'names no group (allowed: git,stable,core,misc,app,build-tools)' "$fixture/o1g" \
     || fail "loader roster wording is not the six-name list" "$fixture/o1g"
 set_topology_record "$fixture" gitp1 git ''

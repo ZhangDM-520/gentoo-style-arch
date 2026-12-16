@@ -25,30 +25,7 @@ use crate::select::Ctx;
 use crate::style;
 use gsa_state::{verify_row, wire_row, BinpkgIndex, Match, StateRoot};
 
-/// `gsa -Qb [ref…]` — the binpkg index rows (retained built instances,
-/// §B.3/§J.4). With no ref every live row prints; refs resolve like every
-/// other query (§C.1) and filter to their recipes. Rows print in index
-/// order (registration order), so the surface is stable and parseable.
-pub fn query_binpkg(
-    ctx: &Ctx<'_>,
-    inv: &Invocation,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<(), String> {
-    if !inv.ranges.is_empty() {
-        return Err("index ranges address an -S/-B selection (see 'gsa -Sl')".to_string());
-    }
-    let wanted: Option<std::collections::BTreeSet<String>> = if inv.targets.is_empty() {
-        None
-    } else {
-        let indices = crate::resolve_records(ctx, &inv.targets, err)?;
-        Some(
-            indices
-                .iter()
-                .map(|&i| ctx.graph.record(i).id.as_str().to_string())
-                .collect(),
-        )
-    };
+pub fn binpkg_index(inv: &Invocation) -> Result<BinpkgIndex, String> {
     let state_dir = gsa_state::resolve_state_root(inv.state_dir.as_deref())?;
     // A query NEVER creates or chowns state (2026-11-11): a -Q verb must
     // run unprivileged against a pristine root and report an empty side-car.
@@ -57,6 +34,41 @@ pub fn query_binpkg(
     if let Some(message) = gsa_state::CorruptLine::refusal(&index.corrupt, "the binpkg index") {
         return Err(message);
     }
+    Ok(index)
+}
+
+/// `gsa -Qb [ref…]` — the binpkg index rows (retained built instances,
+/// §B.3/§J.4). With no ref every live row prints; refs resolve like every
+/// other query (§C.1) and filter to their recipes. Rows print in index
+/// order (registration order), so the surface is stable and parseable.
+/// Return false without output when a reference needs a recipe context.
+pub fn query_binpkg(
+    index: &BinpkgIndex,
+    ctx: Option<&Ctx<'_>>,
+    inv: &Invocation,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<bool, String> {
+    if !inv.ranges.is_empty() {
+        return Err("index ranges address an -S/-B selection (see 'gsa -Sl')".to_string());
+    }
+    let wanted: Option<std::collections::BTreeSet<String>> = if inv.targets.is_empty() {
+        None
+    } else {
+        let mut ids = std::collections::BTreeSet::new();
+        for token in &inv.targets {
+            if index.rows.iter().any(|row| row.recipe_id == *token) {
+                ids.insert(token.clone());
+            } else {
+                let Some(ctx) = ctx else { return Ok(false) };
+                for i in crate::resolve_records(ctx, std::slice::from_ref(token), err)? {
+                    ids.insert(ctx.graph.record(i).id.as_str().to_string());
+                }
+            }
+        }
+        Some(ids)
+    };
+
     let mut printed = 0usize;
     for row in &index.rows {
         if let Some(wanted) = &wanted {
@@ -80,7 +92,7 @@ pub fn query_binpkg(
         };
         let _ = writeln!(out, "{message}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A package archive starts with the zstd frame magic. Reading the four
@@ -341,17 +353,12 @@ fn run_local_db_check_inner(
 /// `.SRCINFO` declared provides (`source=declared` — no shipped payload was
 /// scanned). Read-only; rc 0.
 pub fn query_abi(
+    repo: Option<&Path>,
     ctx: &Ctx<'_>,
     inv: &Invocation,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), String> {
-    if !inv.ranges.is_empty() {
-        return Err("index ranges address an -S/-B selection (see 'gsa -Sl')".to_string());
-    }
-    if inv.targets.is_empty() {
-        return Err("requires at least one reference".to_string());
-    }
     let indices = crate::resolve_records(&ctx, &inv.targets, err)?;
     let state_dir = gsa_state::resolve_state_root(inv.state_dir.as_deref())?;
     // A query NEVER creates or chowns state (2026-11-11): a -Q verb must
@@ -372,12 +379,17 @@ pub fn query_abi(
     // with a token for a package pacman no longer had). An unreadable local
     // DB is "unknown", never a false "not installed".
     let db = LocalDb::load(&pacman_db_root()).ok();
-    let repo = crate::find_root_opt(inv.state_dir.as_deref());
     for &idx in &indices {
         let record = ctx.graph.record(idx);
         let id = record.id.as_str();
         let rev = gsa_abi::abi_rev_of(&record.tags);
-        let recipe_dir = repo.as_ref().map(|r| r.join(&record.path));
+        let recipe_dir = repo.map(|r| r.join(&record.path));
+        let meta = ctx.db.get(id);
+        let declared = meta
+            .as_ref()
+            .and_then(|meta| meta.srcinfo.as_ref())
+            .map(|info| info.provides.as_slice())
+            .unwrap_or_default();
 
         // Token truth: archive-derived when an archive exists (the shipped
         // surface), declared otherwise; the index row's recorded token is
@@ -391,14 +403,10 @@ pub fn query_abi(
                 Ok(token) => (token, "archive"),
                 Err(error) => {
                     let _ = writeln!(err, "gsa: note: {id}: archive unreadable ({error})");
-                    let declared = declared_provides(recipe_dir.as_deref());
-                    (gsa_abi::token_declared(&declared, rev), "declared")
+                    (gsa_abi::token_declared(declared, rev), "declared")
                 }
             },
-            None => {
-                let declared = declared_provides(recipe_dir.as_deref());
-                (gsa_abi::token_declared(&declared, rev), "declared")
-            }
+            None => (gsa_abi::token_declared(declared, rev), "declared"),
         };
         // Roles only: an `abi-rev=` override is a manual decision (warn),
         // the hash is for the eye to skip (dim). The words never change, and
@@ -448,20 +456,6 @@ pub fn query_abi(
         }
     }
     Ok(())
-}
-
-/// The committed `.SRCINFO` provides of one recipe (the declared fallback).
-fn declared_provides(recipe_dir: Option<&Path>) -> Vec<String> {
-    let Some(dir) = recipe_dir else {
-        return Vec::new();
-    };
-    let path = dir.join(".SRCINFO");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    gsa_recipe::parse_srcinfo(&text, &path.to_string_lossy())
-        .map(|info| info.provides)
-        .unwrap_or_default()
 }
 
 /// Fit a headerless human query table. Compute widths on sanitized text
@@ -973,12 +967,6 @@ pub fn query_info(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), String> {
-    if !inv.ranges.is_empty() {
-        return Err("index ranges address an -S/-B selection (see 'gsa -Sl')".to_string());
-    }
-    if inv.targets.is_empty() {
-        return Err("requires at least one reference".to_string());
-    }
     let db = LocalDb::load(&pacman_db_root()).map_err(|e| e.to_string())?;
     // `-Qi` is MERGED info (§B.3), so an INSTALLED name resolves even when no
     // recipe owns it: refusing `bash` with "unknown reference (nearest
@@ -1138,65 +1126,57 @@ pub fn query_info(
     Ok(())
 }
 
-/// `gsa -Qu` (§B.3, I3): the stale set — recipes whose tracked (committed)
-/// version moved past what the host actually has
-/// (`prepare::stale_set`'s definition: the installed record when one exists,
-/// else the newest complete built instance). Rows:
-/// `id tracked=<ver> installed=<ver|-> built=<ver|->`.
-pub fn query_updates(
+pub(crate) fn query_owned_updates(
+    catalog: Option<&crate::catalog::Catalog>,
     ctx: &Ctx<'_>,
-    root: &Path,
     inv: &Invocation,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), String> {
-    if !inv.ranges.is_empty() {
-        return Err("index ranges address an -S/-B selection (see 'gsa -Sl')".to_string());
+    if !inv.targets.is_empty() || !inv.ranges.is_empty() {
+        return Err("gsa -Qu takes no references (it reports the whole stale set)".into());
     }
-    if !inv.targets.is_empty() {
-        return Err("gsa -Qu takes no references (it reports the whole stale set)".to_string());
-    }
-    let ids: Vec<gsa_model::RecipeId> = ctx.graph.records().iter().map(|r| r.id.clone()).collect();
-    let installed = LocalDb::load(&pacman_db_root()).map_err(|e| e.to_string())?;
-    let rows = crate::prepare::stale_set(root, ctx.graph, ctx.db, &installed, &ids);
-    if crate::output::is_human() {
-        if rows.is_empty() {
-            return writeln!(
-                out,
-                "{} no stale recipes",
-                style::paint(style::Role::Ok, "stale clean"),
-            )
-            .map_err(|e| e.to_string());
+    let conf = inv.config.as_deref().map(Path::new);
+    let root = gsa_install::pacman_db_root_for(conf)?;
+    let state = gsa_state::resolve_state_root(inv.state_dir.as_deref())?;
+    let owners = gsa_install::managed::current(&state, &root)?;
+    let (external, curated): (Vec<_>, Vec<_>) =
+        owners.into_iter().partition(|owner| owner.origin.is_some());
+    let allowed = ctx
+        .project
+        .topology
+        .records
+        .iter()
+        .map(|record| record.id.as_str())
+        .collect();
+    let mut recipes = match catalog {
+        Some(catalog) => {
+            catalog.rebuild_targets(curated, &allowed, &ctx.project.topology, conf, true, err)
         }
-        return write_query_table(
-            out,
-            rows.into_iter().map(|row| {
-                [
-                    row.id.to_string(),
-                    format!("tracked={}", row.tracked),
-                    format!("installed={}", row.installed.as_deref().unwrap_or("-")),
-                    format!("built={}", row.built.as_deref().unwrap_or("-")),
-                ]
-            }),
-            [
-                style::Role::Bold,
-                style::Role::Warn,
-                style::Role::Dim,
-                style::Role::Dim,
-            ],
-            false,
-        )
-        .map_err(|e| e.to_string());
-    }
-    for row in &rows {
+        None => crate::catalog::local_rebuild_targets(ctx, curated, &allowed, conf, true, err)?,
+    };
+    recipes.extend(
+        crate::external::Updates::discover(&external, conf, &root, err)?
+            .targets()
+            .cloned(),
+    );
+    recipes.sort_unstable();
+    recipes.dedup();
+    render_owned_update_targets(recipes, out)
+}
+
+fn render_owned_update_targets(recipes: Vec<String>, out: &mut dyn Write) -> Result<(), String> {
+    if recipes.is_empty() && crate::output::is_human() {
         writeln!(
             out,
-            "{} tracked={} installed={} built={}",
-            row.id.as_str(),
-            row.tracked,
-            row.installed.as_deref().unwrap_or("-"),
-            row.built.as_deref().unwrap_or("-"),
+            "{}",
+            style::paint(style::Role::Dim, "No GSA rebuild candidates found.")
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
+    }
+    for recipe in recipes {
+        writeln!(out, "{}", style::paint(style::Role::Warn, &recipe))
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

@@ -77,7 +77,10 @@ pub const REAL_INSTALL_FLAGS: [&str; 14] = [
 /// `gsa -B <targets…> [ranges…]` — run the selection build-only. Returns the
 /// process exit code (§G.1) and writes every rendering through `out`/`err`.
 pub fn run_build(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    exit::render(run_build_with(inv, out, err, None, None), err)
+    exit::render(
+        run_build_with(inv, out, err, None, None, &Default::default()),
+        err,
+    )
 }
 
 /// `gsa -S <targets…> [ranges…]` (contract §B.4): the build pipeline plus
@@ -91,7 +94,10 @@ pub fn run_build_install(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Wr
     } else {
         DecideMode::Checked
     };
-    exit::render(run_build_with(inv, out, err, Some(mode), None), err)
+    exit::render(
+        run_build_with(inv, out, err, Some(mode), None, &Default::default()),
+        err,
+    )
 }
 
 /// `Ok(code)` is a computed run code (§G.1's outcome classes); `Err(exit)` is
@@ -102,6 +108,7 @@ fn run_build_with(
     err: &mut dyn Write,
     install: Option<DecideMode>,
     locked_catalog: Option<crate::catalog::Catalog>,
+    updates: &crate::external::Updates,
 ) -> Result<i32, Exit> {
     // ── the run's compiler family (§B.11) ────────────────────────────────
     pin_toolchain(inv)?;
@@ -130,9 +137,7 @@ fn run_build_with(
     // nothing, so the gate answers rc 3 instead of dying in an unprivileged
     // state write (round-2 audit, F-R2-C-01).
     let catalog_url = if inv.standalone_root.is_none() {
-        gsa_model::config::load()
-            .map_err(Exit::Usage)?
-            .recipe_manifest_url
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
     } else {
         None
     };
@@ -141,44 +146,30 @@ fn run_build_with(
             "a pinned build requires recipe_manifest_url".into(),
         ));
     }
-    let allow_external = install.is_some()
-        && inv.action.is_none()
-        && inv.standalone_root.is_none()
-        && locked_catalog.is_none();
+    let allow_external = install.is_some() && inv.action.is_none() && inv.standalone_root.is_none();
     let mut draft: Option<select::SelectionDraft> = None;
-    let probe = if catalog_url.is_some() {
-        Err(crate::RootFailure::NeedsRoot)
-    } else {
-        match &inv.standalone_root {
-            Some(root) => Ok(root.clone()),
-            None => crate::resolve_root(false, inv.state_dir.as_deref()),
+    if catalog_url.is_none() {
+        let root = crate::resolve_workspace(inv)?;
+        let project =
+            gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
+        let graph = Graph::build(&project.topology.records)
+            .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))?;
+        let db = RecipeDb::load(&root, graph.records())
+            .map_err(|error| Exit::Usage(error.to_string()))?;
+        let ctx = Ctx {
+            project: &project,
+            graph: &graph,
+            db: &db,
+            user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        };
+        // ── usage preflight: resolve the selection (§G.1 rc 2 class) ─
+        if !allow_external || !crate::external::has_missing_targets(&ctx, inv) {
+            let resolved = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
+                .map_err(|error| error.into_exit())?;
+            crate::write_notes(err, resolved.notes());
+            draft = Some(resolved);
         }
-    };
-    match probe {
-        Ok(root) => {
-            let project =
-                gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-            let graph = Graph::build(&project.topology.records)
-                .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-            let db = RecipeDb::load(&root, graph.records())
-                .map_err(|error| Exit::Usage(error.to_string()))?;
-            let ctx = Ctx {
-                project: &project,
-                graph: &graph,
-                db: &db,
-                user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
-            };
-            // ── usage preflight: resolve the selection (§G.1 rc 2 class) ─
-            if !allow_external || !crate::external::has_missing_targets(&ctx, inv) {
-                let resolved = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
-                    .map_err(|error| error.into_exit())?;
-                crate::write_notes(err, resolved.notes());
-                draft = Some(resolved);
-            }
-            let _ = resolve_budget(inv, &project, 0).map_err(Exit::Usage)?;
-        }
-        Err(crate::RootFailure::Usage(message)) => return Err(Exit::Usage(message)),
-        Err(crate::RootFailure::NotFound(_) | crate::RootFailure::NeedsRoot) => {}
+        let _ = resolve_budget(inv, &project, 0).map_err(Exit::Usage)?;
     }
     let prefetch_ahead = resolve_prefetch(inv).map_err(Exit::Usage)?;
     let mut cfg = prepare::pass_config(inv).map_err(Exit::Usage)?;
@@ -207,27 +198,32 @@ fn run_build_with(
     }
     let root = if catalog.is_some() {
         std::path::PathBuf::new()
-    } else if allow_external && crate::external::can_start_without_store(inv) {
-        crate::resolve_root_readonly().unwrap_or_default()
     } else {
-        crate::resolve_workspace(inv, err)?
+        crate::resolve_workspace(inv)?
     };
     let mut project = match &catalog {
         Some(catalog) => catalog.project(&root).map_err(Exit::Usage)?,
-        None if root.as_os_str().is_empty() => crate::external::empty_project(),
         None => gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?,
     };
     let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
-    let external = if allow_external {
-        crate::external::plan_project(&project, &root, catalog.as_ref(), &user_sets, inv)
-            .map_err(Exit::Usage)?
+    let mut external = if allow_external {
+        crate::external::plan_project(
+            &project,
+            &root,
+            catalog.as_ref(),
+            &user_sets,
+            inv,
+            updates,
+            err,
+        )
+        .map_err(|error| error.0)?
     } else {
         crate::external::ExternalPlan::default()
     };
     external.topology(&mut project).map_err(Exit::Usage)?;
     cfg.external.extend(external.recipes.keys().cloned());
     let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
+        .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))?;
     let db = external
         .recipe_db(&root, &graph, catalog.as_ref())
         .map_err(Exit::Usage)?;
@@ -260,7 +256,7 @@ fn run_build_with(
     let (world, installed) = if inv.leaf {
         (None, gsa_install::LocalDb::default())
     } else {
-        match crate::world::InstalledWorld::load(inv, &graph, &db) {
+        match external.installed_world(inv, &graph, &db) {
             Ok((world, local)) => (Some(world), local),
             Err(message) => {
                 world_error = Some(message);
@@ -271,14 +267,18 @@ fn run_build_with(
 
     // ── §C.4 prompt, AFTER the gate: an unprivileged run must refuse
     //    (rc 3) before any interactive input is rendered or consumed ──────
-    let mut selection = draft
-        .finish_for_build(
-            &ctx,
-            err,
-            crate::prompt::interactive(inv.machine_requested()),
-            world.as_ref(),
-        )
-        .map_err(|error| error.into_exit())?;
+    let mut selection = if let Some(selection) = &external.catalog_selection {
+        selection.clone()
+    } else {
+        draft
+            .finish_for_build(
+                &ctx,
+                err,
+                crate::prompt::interactive(inv.machine_requested()),
+                world.as_ref(),
+            )
+            .map_err(|error| error.into_exit())?
+    };
 
     // ── build-cache root (§J.2): asked AFTER the selection prompt, before
     //    anything resolves the layout ─────────────────────────────────────
@@ -507,10 +507,57 @@ fn run_build_with(
     // Startup orphan sweep (§K.3): dead runs' lane jobs and stale artifacts.
     lock::sweep_orphans(&state_dir, &run_id, err);
 
-    let staged = if catalog.is_some() || !external.recipes.is_empty() {
+    // Local remediation candidates (owner rule 2026-10-02): every possible
+    //    remediation target not already in the selection, in force-queue
+    //    order — the broken consumer first, then the `core` roster (the
+    //    escalated chain's order, fish `_GROUP_core`).
+    let core_members: Vec<String> = graph
+        .records()
+        .iter()
+        .filter(|record| record.groups.contains(&Group::Core))
+        .map(|record| record.id.as_str().to_string())
+        .collect();
+    let mut latents: Vec<String> = Vec::new();
+    let triggers = ["llvm-git", "llvm-libs-git"];
+    if install.is_some()
+        && selection
+            .listed
+            .iter()
+            .any(|(_, id)| triggers.contains(&id.as_str()))
+    {
+        for id in std::iter::once("rust-git".to_string()).chain(core_members.iter().cloned()) {
+            if catalog.is_none()
+                && external.recipes.is_empty()
+                && graph.index_of(id.as_str()).is_some()
+                && !selection.listed.iter().any(|(_, sel)| sel.as_str() == id)
+                && !latents.contains(&id)
+            {
+                latents.push(id);
+            }
+        }
+    }
+
+    let flat_workspace = inv.standalone_root.is_none()
+        && !root.as_os_str().is_empty()
+        && gsa_model::config::is_flat_recipe_store(&root);
+    if flat_workspace {
+        cfg.workspace = Some(root.clone());
+        cfg.catalog = crate::catalog::local_policies(
+            &root,
+            &project.topology,
+            &db,
+            selection.listed.iter().map(|(_, id)| id.to_string()),
+        )
+        .map_err(Exit::Usage)?;
+    }
+    let staged = if catalog.is_some() || flat_workspace || !external.recipes.is_empty() {
         crate::catalog::stage(
             catalog.as_ref(),
-            selection.listed.iter().map(|(_, id)| id.to_string()),
+            selection
+                .listed
+                .iter()
+                .map(|(_, id)| id.to_string())
+                .chain(latents.iter().cloned()),
             &project.topology,
             &external,
             (catalog.is_none() && !root.as_os_str().is_empty()).then_some(root.as_path()),
@@ -708,30 +755,6 @@ fn run_build_with(
             ));
         }
     }
-    // 6. the remediation latent set (owner rule 2026-10-02): every possible
-    //    remediation target not already in the selection, in force-queue
-    //    order — the broken consumer first, then the `core` roster (the
-    //    escalated chain's order, fish `_GROUP_core`).
-    let core_members: Vec<String> = graph
-        .records()
-        .iter()
-        .filter(|record| record.groups.contains(&Group::Core))
-        .map(|record| record.id.as_str().to_string())
-        .collect();
-    let mut latents: Vec<String> = Vec::new();
-    if install.is_some() {
-        for id in std::iter::once("rust-git".to_string()).chain(core_members.iter().cloned()) {
-            if catalog.is_none()
-                && external.recipes.is_empty()
-                && graph.index_of(id.as_str()).is_some()
-                && !selection.listed.iter().any(|(_, sel)| sel.as_str() == id)
-                && !latents.contains(&id)
-            {
-                latents.push(id);
-            }
-        }
-    }
-
     // ── dispatch nodes: the selection in canonical build order ────────────
     let mut nodes = build_nodes(&root, &graph, &selection, &pre, &latents, err);
     for node in &mut nodes {
@@ -779,19 +802,32 @@ fn run_build_with(
             let pacman_args = inv.pacman_args.clone().unwrap_or_default();
             let register_ignorepkg = !inv.no_register_ignorepkg;
             let origins = external.origins();
+            let external_upgrades = origins
+                .keys()
+                .filter(|id| updates.contains_recipe(id))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
             let outputs = external.outputs.clone();
             let order = build_order_ids(&graph, &ids);
             // Settled-lane ledger for `later_after_settled`: the hook fires
             // per settled lane, so this is the run's landed set.
             let mut settled: Vec<String> = Vec::new();
-            let workspace_names: Vec<String> = crate::install::workspace_output_names(&db)
-                .into_iter()
-                .collect();
             // The canonical repair-marker key map (rule 25(d), §E.3 gap-G1):
             // the run order names recipe ids, link truth names pkgnames —
             // this map is the ONE boundary that lets the ABI gate compare
             // them and stage markers the consume side can read back.
             let recipe_of_name = crate::install::workspace_recipe_of_name(&db);
+            // An excluded split is neither a future ABI repair nor a
+            // workspace pinner exemption, even if named like its base.
+            let workspace_names: Vec<String> = crate::install::workspace_output_names(&db)
+                .into_iter()
+                .filter(|name| {
+                    let id = recipe_of_name.get(name).unwrap_or(name);
+                    outputs
+                        .get(id)
+                        .is_none_or(|selected| selected.contains(name))
+                })
+                .collect();
             Box::new(
                 move |pkg: &str, recipe_dir: &std::path::Path, forced: bool| {
                     // Rule 25(d) coverage reads the ORDER, minus what has
@@ -800,7 +836,11 @@ fn run_build_with(
                     settled.push(pkg.to_string());
                     // A remediation force build installs in force mode (fish
                     // `lane_force_install=1`): never the same-version skip.
-                    let mode = if forced { DecideMode::Force } else { mode };
+                    let mode = if forced || external_upgrades.contains(pkg) {
+                        DecideMode::Force
+                    } else {
+                        mode
+                    };
                     let run = InstallRun {
                         origin: origins.get(pkg).cloned(),
                         outputs: outputs.get(pkg).cloned(),
@@ -1001,11 +1041,13 @@ fn run_build_with(
     // only — the mid-run trigger is a real ABI mismatch and engages even
     // under `--allow-broken-rustc` (that flag is a PREFLIGHT escape hatch,
     // contract §B.8). The topology oracles come from the one graph view.
-    let staged_for_lane =
-        |id: &str| catalog.is_none() || ids.iter().any(|candidate| candidate.as_str() == id);
+    let staged_for_lane = |id: &str| {
+        latents.iter().any(|candidate| candidate == id)
+            || ids.iter().any(|candidate| candidate.as_str() == id)
+    };
     let remediation = install.map(|_| supervisor::RemediationSetup {
         scratch_base: probe_scratch(),
-        trigger_installs: vec!["llvm-git".to_string(), "llvm-libs-git".to_string()],
+        trigger_installs: triggers.map(str::to_owned).to_vec(),
         broken_consumer: "rust-git".to_string(),
         known: graph
             .records()
@@ -1022,7 +1064,7 @@ fn run_build_with(
         },
         toolchain_consumers: {
             let mut map = std::collections::HashMap::new();
-            for trigger in ["llvm-git", "llvm-libs-git"] {
+            for trigger in triggers {
                 if let Some(idx) = graph.index_of(trigger) {
                     map.insert(
                         trigger.to_string(),
@@ -1160,12 +1202,7 @@ fn run_build_with(
         &run_outcome,
         prefetch_warnings,
     );
-    if let Some(catalog) = &catalog {
-        if let Some(replay) = record.continuation.command.strip_prefix("sudo ") {
-            record.continuation.command =
-                format!("sudo GSA_RECIPE_CATALOG_SHA256={} {replay}", catalog.digest,);
-        }
-    }
+    record::pin_recipe_replay(&mut record, inv, catalog.as_ref(), &external);
     // Which compiler built this, under which identity, and when (§H.2).
     let (toolchain, toolchain_identity) = record_toolchain(&graph, &record_root, &selection, true);
     record.stamp = gsa_model::RecordStamp {
@@ -1275,7 +1312,7 @@ pub(crate) fn plan_only(
     inv: &Invocation,
     project: &ProjectConfig,
     root: &std::path::Path,
-    external: &crate::external::ExternalPlan,
+    external: &mut crate::external::ExternalPlan,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, Exit> {
@@ -1301,7 +1338,7 @@ pub(crate) fn plan_only(
     let (world, installed) = if inv.leaf {
         (None, gsa_install::LocalDb::default())
     } else {
-        match crate::world::InstalledWorld::load(inv, ctx.graph, ctx.db) {
+        match external.installed_world(inv, ctx.graph, ctx.db) {
             Ok((world, local)) => (Some(world), local),
             Err(message) => {
                 world_error = Some(message);
@@ -1309,16 +1346,20 @@ pub(crate) fn plan_only(
             }
         }
     };
-    let mut selection = select::build_selection_for_build(
-        ctx,
-        &inv.targets,
-        &inv.ranges,
-        inv.leaf,
-        err,
-        crate::prompt::interactive(inv.machine_requested()),
-        world.as_ref(),
-    )
-    .map_err(|error| error.into_exit())?;
+    let mut selection = if let Some(selection) = &external.catalog_selection {
+        selection.clone()
+    } else {
+        select::build_selection_for_build(
+            ctx,
+            &inv.targets,
+            &inv.ranges,
+            inv.leaf,
+            err,
+            crate::prompt::interactive(inv.machine_requested()),
+            world.as_ref(),
+        )
+        .map_err(|error| error.into_exit())?
+    };
     crate::write_notes(err, &selection.notes);
     // The expansion rows describe THIS selection, so both halves are read
     // from it before prerequisites and the ABI wave extend the plan: those
@@ -1480,46 +1521,7 @@ fn refuse_startup(
     }
 }
 
-/// The `-Syu` sync step's routing (§B.4): a refusal is a fail-closed STARTUP
-/// gate — it owes the same prose summary + `format: 2` record + persisted
-/// history as every other refusal (§G.1 rc 3, §H.1) and carries the sync
-/// class key, never a bare rc. `None` means "continue to the stale set".
-///
-/// The deferral half needs no row of its own: a deferred recipe the stale
-/// set covers is re-deferred by the pipeline's own idempotent sync
-/// (`deferred 99`), and one the stale set does not cover has no build row to
-/// carry — the sync pass already said so on stderr, and the run's rc is
-/// earned by rows (§G.1).
-fn after_sync_phase(
-    inv: &Invocation,
-    selection: &Selection,
-    state_dir: &std::path::Path,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    phase: &prepare::SyncPhase,
-    budget: impl FnOnce() -> Result<Budget, String>,
-) -> Option<Exit> {
-    let class = phase.refused?;
-    Some(refuse_startup(
-        inv, selection, state_dir, out, err, class, budget,
-    ))
-}
-
-/// `gsa -Su` / `gsa -Syu` (contract §B.4): build+install the stale set.
-///
-/// `-Syu` runs the sync phase first over the selection (default: every
-/// recipe) — its disposition block prints and a sync refusal aborts (§G.1
-/// rc 3) before anything builds; the stale set is then computed from the
-/// REWRITTEN (tracked) versions against the newest complete built set and
-/// handed to the normal build+install pipeline, whose own pre-dispatch pass
-/// re-runs the sync for the stale subset (idempotent — `NoChange`), which is
-/// what keeps the deferral row shapes (`deferred 99 - <reason>`) intact
-/// instead of losing them across a phase boundary. `-Su` is pacman's `-Su`
-/// (H9): the same stale-set update with NO sync pass at all — the committed
-/// versions and sums build as-is (the pipeline runs `--no-sync`), and the
-/// provider is never queried. A `--dry-run` never rewrites recipes and
-/// renders the plan record only. An empty stale set is the §E.3 `noop
-/// empty-list` row, rc 0.
+/// Select owned outputs against sync databases and upstream snapshots.
 pub fn run_update(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     exit::render(run_update_inner(inv, out, err), err)
 }
@@ -1544,56 +1546,14 @@ fn run_update_inner(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, Exit> {
-    if inv.standalone_root.is_none() {
-        if let Some(url) = gsa_model::config::load()
-            .map_err(Exit::Usage)?
-            .recipe_manifest_url
-        {
-            return run_catalog_update(inv, &url, out, err);
-        }
-    }
-    preflight_budget_syntax(inv)?;
-
-    // ── read-only probe + usage preflight, then the gate (§B.10, §G.1) ───
-    // `-Su --dry-run` must not clone the store or create the state root, and
-    // a host with no workspace preflights nothing — the gate answers rc 3
-    // (round-2 audit, F-R2-C-01).
-    // The preflight validates the argv, not the expansion: the installed
-    // world is read AFTER the gate (a §B.10 refusal must not depend on a DB
-    // read), and the selection is recomputed there with the filter. Its
-    // count is an upper bound, so the budget check stays conservative.
-    let probe = match &inv.standalone_root {
-        Some(root) => Ok(root.clone()),
-        None => crate::resolve_root(false, inv.state_dir.as_deref()),
+    let url = if inv.standalone_root.is_none() {
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
+    } else {
+        None
     };
-    match probe {
-        Ok(root) => {
-            let project =
-                gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-            let graph = Graph::build(&project.topology.records)
-                .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-            let db = RecipeDb::load(&root, graph.records())
-                .map_err(|error| Exit::Usage(error.to_string()))?;
-            let ctx = Ctx {
-                project: &project,
-                graph: &graph,
-                db: &db,
-                user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
-            };
-            // The probe's selection is an UPPER BOUND for the budget; its
-            // notes belong to a set the world filter may still change, so
-            // only the post-gate selection prints (§C.3: a clamp is an
-            // answer about the set that runs).
-            let selection = prepare::pass_selection(&ctx, inv, None).map_err(Exit::Usage)?;
-            let _ = resolve_budget(inv, &project, selection.listed.len()).map_err(Exit::Usage)?;
-        }
-        Err(crate::RootFailure::Usage(message)) => return Err(Exit::Usage(message)),
-        Err(crate::RootFailure::NotFound(_) | crate::RootFailure::NeedsRoot) => {}
-    }
+    preflight_budget_syntax(inv)?;
     let _ = resolve_prefetch(inv).map_err(Exit::Usage)?;
     let _ = prepare::pass_config(inv).map_err(Exit::Usage)?;
-
-    // ── privilege gate (contract §B.10; after every usage preflight) ─────
     if let Some(exit) = crate::privilege_gate(
         &inv.spelling(),
         crate::invocation_privilege(inv, &crate::Command::Update),
@@ -1602,203 +1562,141 @@ fn run_update_inner(
     ) {
         return Err(exit);
     }
-
-    // ── the run's workspace: a mutating run may fetch the store ──────────
-    let root = crate::resolve_workspace_for_run(inv, err)?;
-    let project = gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-    let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
-    let db =
-        RecipeDb::load(&root, graph.records()).map_err(|error| Exit::Usage(error.to_string()))?;
-    let ctx = Ctx {
-        project: &project,
-        graph: &graph,
-        db: &db,
-        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+    let Some(url) = url else {
+        let root = crate::resolve_workspace(inv)?;
+        let project =
+            gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
+        return run_owned_update(inv, &root, None, project, out, err);
     };
-    // ── the installed world (§C.3 amendment 2026-11-20) ─────────────────
-    // Loaded once: the §B.4 stale set reads this same DB. An unreadable one
-    // is UNKNOWN world state (rule 71) and refuses before any `-Syu` rewrite.
-    let installed = load_installed_db_for_update(inv.config.as_deref().map(Path::new))?;
-    let world = if inv.leaf {
-        None
-    } else {
-        if let Some(message) = crate::world::completeness_error(&installed) {
-            return Err(Exit::Refuse(Refusal::noted(
-                RefusalClass::StartupRefused,
-                vec![format!("gsa: {message}")],
-            )));
-        }
-        Some(crate::world::InstalledWorld::from_db(
-            &graph, &db, &installed,
-        ))
-    };
-    let selection = prepare::pass_selection(&ctx, inv, world.as_ref()).map_err(Exit::Usage)?;
-    crate::write_notes(err, &selection.notes);
-
-    let mut resolved_inv = inv.clone();
-    if !resolved_inv.dry_run {
-        crate::builddir::resolve(&mut resolved_inv, err)?;
-    }
-
-    let ids: Vec<RecipeId> = selection.listed.iter().map(|(_, id)| id.clone()).collect();
-    let state_dir =
-        gsa_state::resolve_state_root(resolved_inv.state_dir.as_deref()).map_err(Exit::Usage)?;
-
-    // ── 1. the recipe sync phase (`gsa -Syu` only — H9: `gsa -Su` updates with no
-    //    sync pass). A dry run never rewrites recipes, so it runs no sync at
-    //    all; the routing below owns the rc classes.
-    if resolved_inv.sync_first && !resolved_inv.no_sync && !resolved_inv.dry_run {
-        let srcdest = gsa_model::config::resolve_srcdest();
-        let phase = prepare::sync_phase(&root, &graph, &selection, srcdest.as_deref(), out, err);
-        if let Some(exit) = after_sync_phase(
-            &resolved_inv,
-            &selection,
-            &state_dir,
-            out,
-            err,
-            &phase,
-            || resolve_budget(&resolved_inv, &project, selection.listed.len()).map(|(b, _)| b),
-        ) {
-            return Err(exit);
-        }
-    }
-
-    // ── 2. the stale set (§B.3 `-Qu` / §B.4 `-Su`) ────────────────────────
-    // The installed record is the reference point whenever one exists: an
-    // archive whose install was refused must stay stale, or the update
-    // disappears from this verb for good.
-    let stale: Vec<RecipeId> = prepare::stale_set(&root, &graph, &db, &installed, &ids)
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
-    if stale.is_empty() {
-        let subject = record::subject_id("-");
-        let plan = vec![PlanRow {
-            pkg: subject.clone(),
-            action: PlanAction::Noop,
-            reason: "empty-list".to_string(),
-        }];
-        let outcomes = vec![OutcomeRow {
-            pkg: subject.clone(),
-            status: RowStatus::Succeeded,
-            rc: Some(0),
-            dur: None,
-            reason: "empty-list".to_string(),
-        }];
-        let run_outcome = RunOutcome::compute(&outcomes, inv.fail_fast, false, false);
-        let mut record = record::build_run_record(
-            // §H.2's `command:` scalar must name the roots the run actually
-            // resolved — `builddir::resolve` may have replaced `--build-dir`
-            // with the interactively chosen one above (round-2 audit,
-            // F-R2-C-04).
-            &resolved_inv,
-            &resolved_inv.targets,
-            &resolved_inv.ranges,
-            None,
-            plan,
-            vec![subject],
-            outcomes,
-            &run_outcome,
-            None,
-        );
-        // A dry run renders but never persists (§H.1). The stamp answers
-        // WHEN the run started, not when this record was built.
-        record.dry_run = inv.dry_run;
-        record.stamp.started = Some(record::run_started());
-        record.stamp.ended = Some(gsa_model::epoch_now());
-        let _ = write!(
-            out,
-            "{}",
-            render::render_run_prose(&record, &state_dir.join("logs"), &[], None)
-        );
-        record::emit_machine_record(out, &record, &state_dir, err);
-        return Ok(run_outcome.rc);
-    }
-
-    // ── 3. build+install the stale set through the normal pipeline ───────
-    let mut update_inv = resolved_inv.clone();
-    update_inv.targets = stale.iter().map(|id| id.as_str().to_string()).collect();
-    update_inv.ranges = Vec::new();
-    if !resolved_inv.dry_run {
-        // `builddir::resolve` already ran once above for the update pass.
-        update_inv.no_build_dir_prompt = true;
-    }
-    if !resolved_inv.sync_first {
-        // `-Su` (H9): the pipeline must not sneak a sync in through its
-        // pre-dispatch pass — the committed versions build as-is.
-        update_inv.no_sync = true;
-    }
-    if resolved_inv.dry_run {
-        // The dry run's typed exit owns its rc (a declined prompt is rc 3).
-        return plan_only(
-            &ctx,
-            &update_inv,
-            &project,
-            &root,
-            &Default::default(),
-            out,
-            err,
-        );
-    }
-    let mode = if resolved_inv.modifiers.contains(&'f') {
-        DecideMode::Force
-    } else {
-        DecideMode::Checked
-    };
-    run_build_with(&update_inv, out, err, Some(mode), None)
+    let catalog = crate::catalog::load_for_build(&url).map_err(Exit::Usage)?;
+    let root = Path::new("");
+    let project = catalog.project(root).map_err(Exit::Usage)?;
+    run_owned_update(inv, root, Some(catalog), project, out, err)
 }
 
-fn run_catalog_update(
+fn run_owned_update(
     inv: &Invocation,
-    url: &str,
+    root: &Path,
+    catalog: Option<crate::catalog::Catalog>,
+    mut project: gsa_topo::ProjectConfig,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, Exit> {
-    preflight_budget_syntax(inv)?;
-    let _ = resolve_prefetch(inv).map_err(Exit::Usage)?;
-    let _ = prepare::pass_config(inv).map_err(Exit::Usage)?;
-    if let Some(exit) = crate::privilege_gate(
-        &inv.spelling(),
-        crate::invocation_privilege(inv, &crate::Command::Update),
-        true,
-        err,
-    ) {
-        return Err(exit);
-    }
-    let catalog = crate::catalog::load_for_build(url).map_err(Exit::Usage)?;
-    let root = Path::new("");
-    let project = catalog.project(root).map_err(Exit::Usage)?;
     let graph =
         Graph::build(&project.topology.records).map_err(|error| Exit::Usage(error.to_string()))?;
-    let db = catalog
-        .recipe_db(root, graph.records())
-        .map_err(|error| Exit::Usage(error.to_string()))?;
+    let db = crate::external::ExternalPlan::default()
+        .recipe_db(root, &graph, catalog.as_ref())
+        .map_err(Exit::Usage)?;
     let ctx = Ctx {
         project: &project,
         graph: &graph,
         db: &db,
         user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
     };
-    let selection = prepare::pass_selection(&ctx, inv, None).map_err(Exit::Usage)?;
-    let _ = resolve_budget(inv, &project, selection.listed.len()).map_err(Exit::Usage)?;
     let conf = inv.config.as_deref().map(Path::new);
+    let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+    let pacman_root = pacman_db_root_for(conf).map_err(Exit::Usage)?;
+    let match_external = |owner: &gsa_install::managed::CurrentOwner, target: &str| {
+        owner
+            .origin
+            .as_ref()
+            .is_some_and(|origin| target == owner.name || target == origin.base)
+    };
+    let mut curated = inv.clone();
+    let mut external_targets = Vec::new();
+    let mut preflight_owners = None;
+    let load_owners = || {
+        gsa_install::managed::current(&state, &pacman_root).map_err(|message| {
+            Exit::Refuse(Refusal::noted(
+                RefusalClass::StartupRefused,
+                vec![format!("gsa: {message}")],
+            ))
+        })
+    };
+    if inv
+        .targets
+        .iter()
+        .any(|target| select::resolve_ref(&ctx, target, 0).is_err())
+    {
+        let owners = load_owners()?;
+        for target in &inv.targets {
+            if select::resolve_ref(&ctx, target, 0).is_err()
+                && owners.iter().any(|owner| match_external(owner, target))
+            {
+                external_targets.push(target.as_str());
+            }
+        }
+        preflight_owners = Some(owners);
+        if !external_targets.is_empty() && !inv.ranges.is_empty() {
+            return Err(Exit::Usage(
+                "update ranges require a catalog selection; name external updates without ranges"
+                    .into(),
+            ));
+        }
+        curated
+            .targets
+            .retain(|target| !external_targets.contains(&target.as_str()));
+    }
+    let allowed = if curated.targets.is_empty()
+        && !external_targets.is_empty()
+        && curated.ranges.is_empty()
+    {
+        Default::default()
+    } else {
+        prepare::pass_selection(&ctx, &curated, None)
+            .map_err(Exit::Usage)?
+            .listed
+            .into_iter()
+            .map(|(_, id)| id.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let _ = resolve_budget(inv, &project, allowed.len() + external_targets.len())
+        .map_err(Exit::Usage)?;
     if inv.sync_first && !inv.dry_run {
         let code = crate::pacman_sync("-Syu", inv.config.as_deref(), err);
         if code != 0 {
             return Ok(code);
         }
     }
-    let allowed = selection
-        .listed
-        .iter()
-        .map(|(_, id)| id.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
-    let pacman_root = pacman_db_root_for(conf).map_err(Exit::Usage)?;
-    let owners = gsa_install::managed::current(&state, &pacman_root).map_err(Exit::Usage)?;
-    let targets =
-        catalog.rebuild_targets(owners, &allowed, &project.topology, conf, inv.dry_run, err);
+    let owners = match preflight_owners {
+        Some(owners) if !inv.sync_first || inv.dry_run => owners,
+        _ => load_owners()?,
+    };
+    let whole_set = inv.targets.is_empty() && inv.ranges.is_empty();
+    let allowed = allowed.iter().map(String::as_str).collect();
+    let (external_owners, curated_owners): (Vec<_>, Vec<_>) =
+        owners.into_iter().partition(|owner| owner.origin.is_some());
+    let scoped_external = external_owners
+        .into_iter()
+        .filter(|owner| {
+            whole_set
+                || external_targets
+                    .iter()
+                    .any(|target| match_external(owner, target))
+        })
+        .collect::<Vec<_>>();
+    let updates = crate::external::Updates::discover(&scoped_external, conf, &pacman_root, err)
+        .map_err(Exit::Usage)?;
+    let mut targets = match &catalog {
+        Some(catalog) => catalog.rebuild_targets(
+            curated_owners,
+            &allowed,
+            &project.topology,
+            conf,
+            inv.dry_run,
+            err,
+        ),
+        None => crate::catalog::local_rebuild_targets(
+            &ctx,
+            curated_owners,
+            &allowed,
+            conf,
+            inv.dry_run,
+            err,
+        )
+        .map_err(Exit::Usage)?,
+    };
+    targets.extend(updates.targets().cloned());
     if targets.is_empty() {
         let _ = writeln!(out, "No GSA-owned recipes need rebuilding.");
         return Ok(0);
@@ -1811,7 +1709,30 @@ fn run_catalog_update(
     build.targets = targets;
     build.ranges.clear();
     if inv.dry_run {
-        return plan_only(&ctx, &build, &project, root, &Default::default(), out, err);
+        let user_sets = ctx.user_sets;
+        let mut external = crate::external::plan_project(
+            &project,
+            root,
+            catalog.as_ref(),
+            &user_sets,
+            &mut build,
+            &updates,
+            err,
+        )
+        .map_err(|error| error.0)?;
+        external.topology(&mut project).map_err(Exit::Usage)?;
+        let graph = Graph::build(&project.topology.records)
+            .map_err(|error| Exit::Usage(error.to_string()))?;
+        let db = external
+            .recipe_db(root, &graph, catalog.as_ref())
+            .map_err(Exit::Usage)?;
+        let ctx = Ctx {
+            project: &project,
+            graph: &graph,
+            db: &db,
+            user_sets,
+        };
+        return plan_only(&ctx, &build, &project, root, &mut external, out, err);
     }
     if crate::prompt::interactive(inv.machine_requested())
         && !crate::prompt::confirm(
@@ -1828,7 +1749,7 @@ fn run_catalog_update(
     } else {
         DecideMode::Checked
     };
-    run_build_with(&build, out, err, Some(mode), Some(catalog))
+    run_build_with(&build, out, err, Some(mode), catalog, &updates)
 }
 
 /// Fetch-ahead configuration (owner decision 1): prefetch is DEFAULT-ON
@@ -2699,14 +2620,9 @@ fn emit_refusal_record(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        after_sync_phase, build_order_ids, later_after, later_after_settled, wave_check, WaveGate,
-    };
-    use crate::args::{Family, Invocation};
-    use crate::prepare;
+    use super::{build_order_ids, later_after, later_after_settled, wave_check, WaveGate};
     use crate::select::Selection;
     use gsa_model::RecipeId;
-    use gsa_sched::budget::Budget;
     use std::path::PathBuf;
 
     /// A per-process scratch state root, removed again by [`scratch`]'s
@@ -2725,18 +2641,6 @@ mod tests {
         dir
     }
 
-    fn budget() -> Budget {
-        Budget {
-            resources: None,
-            threads: 12,
-            memory_gib: 30,
-            intensity: "xhigh",
-            lanes: 2,
-            normal_jobs: 6,
-            core_jobs: 4,
-        }
-    }
-
     fn selection_of(ids: &[&str]) -> Selection {
         Selection {
             listed: ids
@@ -2751,144 +2655,6 @@ mod tests {
             prerequisites_added: Vec::new(),
             expansion_skipped: Vec::new(),
         }
-    }
-
-    fn update_inv() -> Invocation {
-        Invocation {
-            output_mode: None,
-            family: Family::S,
-            action: None,
-            modifiers: Vec::new(),
-            sync_first: true,
-            dry_run: false,
-            leaf: false,
-            color: crate::style::ColorChoice::Auto,
-            targets: vec!["@git".to_string()],
-            ranges: Vec::new(),
-            deferred_flags: Vec::new(),
-            fail_fast: false,
-            lanes: None,
-            jobs: None,
-            intensity: None,
-            state_dir: None,
-            toolchain: None,
-            config: None,
-            tail: None,
-            keep: None,
-            show: None,
-            pacman_args: None,
-            with: Vec::new(),
-            no_prefetch: false,
-            prefetch_ahead: None,
-            skip: false,
-            skip_built: false,
-            vcs_skip_tolerance: None,
-            no_sync: false,
-            build_dir: None,
-            no_build_dir_prompt: false,
-            no_register_ignorepkg: false,
-            allow_broken_rustc: false,
-            standalone_root: None,
-            standalone_tokens: Vec::new(),
-            aur_pins: Default::default(),
-            external_targets: Vec::new(),
-        }
-    }
-
-    /// `-Syu`'s pre-build sync refusal is a STARTUP gate (§G.1 rc 3) and
-    /// owes the same full record every other refusal emits (§H.1): the
-    /// `-Syu` path used to return a bare 3 with no prose, no `format: 2`
-    /// block and no run history. A deferral-only phase has no such row to
-    /// carry and continues to the stale set.
-    #[test]
-    fn sync_refusal_emits_a_complete_record_and_returns_refused() {
-        let dir = scratch("sync-refusal");
-        let inv = update_inv();
-        let selection = selection_of(&["glib2-git", "gtk4-git"]);
-        let mut out: Vec<u8> = Vec::new();
-        let mut err: Vec<u8> = Vec::new();
-        let exit = after_sync_phase(
-            &inv,
-            &selection,
-            &dir,
-            &mut out,
-            &mut err,
-            &prepare::SyncPhase {
-                refused: Some(crate::exit::RefusalClass::SyncRefused),
-            },
-            || Ok(budget()),
-        )
-        .expect("a sync refusal is an exit, not a continue");
-        // The refusal site returns the TYPED exit — class and record state —
-        // never a bare number the renderer would have to guess about.
-        assert!(
-            matches!(
-                &exit,
-                crate::exit::Exit::Refuse(crate::exit::Refusal {
-                    class: crate::exit::RefusalClass::SyncRefused,
-                    record: crate::exit::RecordOwed::Yes,
-                    note,
-                }) if note.is_empty()
-            ),
-            "a -Syu sync refusal is a recorded SyncRefused: {exit:?}"
-        );
-        assert_eq!(
-            exit.render(&mut err),
-            3,
-            "a sync refusal is the refusal class (§G.1)"
-        );
-        let text = String::from_utf8(out).expect("utf-8 record");
-        for needle in [
-            "--- run record begin ---",
-            "format: 2",
-            "outcome: refused",
-            "rc: 3",
-            "--- plan ---",
-            "glib2-git never-started - - sync-refused",
-            "gtk4-git never-started - - sync-refused",
-            "--- continuation ---",
-            "--- run record end ---",
-        ] {
-            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
-        }
-        // §H.1's amendment: the same record is persisted for `gsa -Mh`.
-        let root = gsa_state::StateRoot::open(&dir).expect("state root");
-        let (records, corrupt) = gsa_state::RunHistory::read(&root).expect("run history");
-        assert!(corrupt.is_empty(), "{corrupt:?}");
-        assert_eq!(records.len(), 1, "the refusal was not persisted");
-        assert_eq!(records[0].rc, 3);
-        assert_eq!(records[0].outcome, "refused");
-        // The deferral half is not an exit: the pipeline re-derives the
-        // `deferred 99` row for every stale recipe the sync deferred.
-        let mut deferred_out: Vec<u8> = Vec::new();
-        let mut err: Vec<u8> = Vec::new();
-        assert!(after_sync_phase(
-            &inv,
-            &selection,
-            &dir,
-            &mut deferred_out,
-            &mut err,
-            &prepare::SyncPhase { refused: None },
-            || Ok(budget()),
-        )
-        .is_none());
-        // A bad budget spelling outranks the refusal with the usage class.
-        let mut out: Vec<u8> = Vec::new();
-        assert_eq!(
-            after_sync_phase(
-                &inv,
-                &selection,
-                &dir,
-                &mut out,
-                &mut err,
-                &prepare::SyncPhase {
-                    refused: Some(crate::exit::RefusalClass::SyncRefused),
-                },
-                || Err("--lanes: garbage".to_string()),
-            ),
-            Some(crate::exit::Exit::Usage("--lanes: garbage".to_string()))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ABI wave gate is fail-closed (§G.1 rc 3): a state root that

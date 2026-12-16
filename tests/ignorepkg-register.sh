@@ -228,10 +228,9 @@ add_recipe() {
     local ws=$1 channel=$2 id=$3
     mkdir -p "$ws/packages/$channel/$id"
     printf 'pkgname=%s\n' "$id" >"$ws/packages/$channel/$id/PKGBUILD"
-    printf 'pkgbase = %s\npkgname = %s\n' "$id" "$id" \
+    printf 'pkgbase = %s\npkgver = 1\npkgrel = 1\narch = any\npkgname = %s\n' "$id" "$id" \
         >"$ws/packages/$channel/$id/.SRCINFO"
-    printf '%s|packages/%s/%s|%s|\n' "$id" "$channel" "$id" "$channel" \
-        >>"$ws/config/topology.conf"
+    set_topology_record "$ws" "$id" "$channel" "" "" "packages/$channel/$id"
 }
 
 # stage_archive DIR NAME [BASE] — one real archive whose `.PKGINFO` carries
@@ -275,7 +274,7 @@ make_register_ws() {
     fake_db_conf "$ws"
     add_recipe "$ws" git alpha-git
     add_recipe "$ws" git beta-git
-    add_recipe "$ws" misc ghost-one
+    add_recipe "$ws" stable ghost-one
     mkdir -p "$ws/packages/stable/split-demo"
     {
         printf 'pkgbase=split-demo\n'
@@ -284,17 +283,16 @@ make_register_ws() {
         printf ')\n'
     } >"$ws/packages/stable/split-demo/PKGBUILD"
     {
-        printf 'pkgbase = split-demo\n'
+        printf 'pkgbase = split-demo\npkgver = 1\npkgrel = 1\narch = any\n'
         for i in {1..13}; do
             printf 'pkgname = split-demo-%s\n' "$i"
         done
     } >"$ws/packages/stable/split-demo/.SRCINFO"
-    printf 'split-demo|packages/stable/split-demo|stable|\n' \
-        >>"$ws/config/topology.conf"
+    set_topology_record "$ws" split-demo stable "" "" packages/stable/split-demo
     # Every name the byte-exact expectations below append must look BUILT.
     stage_archive "$ws/packages/git/alpha-git" alpha-git
     stage_archive "$ws/packages/git/beta-git" beta-git
-    stage_archive "$ws/packages/misc/ghost-one" ghost-one
+    stage_archive "$ws/packages/stable/ghost-one" ghost-one
     for i in {1..13}; do
         stage_archive "$ws/packages/stable/split-demo" "split-demo-$i" split-demo
     done
@@ -747,6 +745,7 @@ run_install() {
     # workspace), so this run drives the FROZEN oracle, installed beside the
     # workspace for this deliberate fish-driven deviation only.
     install_fish_oracle "$ws"
+    set_topology_record "$ws" p1 git
     run_builder env PATH="$ws/bin:$PATH" LC_ALL=C \
         GSA_STATE_DIR="$ws/state" \
         _IGNOREPKG_CONF="$ws/pacman.conf" \
@@ -1034,7 +1033,8 @@ make_fish_split_ws() {
             printf 'epoch = 1\n'
         fi
     } >"$ws/packages/$id/.SRCINFO"
-    printf '%s|packages/%s|git|\n' "$id" "$id" >>"$ws/config/topology.conf"
+    install_fish_oracle "$ws"
+    set_topology_record "$ws" "$id" git
     cat >"$ws/bin/makepkg" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -1205,13 +1205,12 @@ make_engine_split_ws() {
         printf 'pkgver=2.0\npkgrel=1\narch=(any)\n'
     } >"$ws/packages/$id/PKGBUILD"
     {
-        printf 'pkgbase = %s\n' "$id"
+        printf 'pkgbase = %s\npkgver = 2.0\npkgrel = 1\narch = any\n' "$id"
         for out in "$@"; do
             printf 'pkgname = %s\n' "$out"
         done
-        printf 'pkgver = 2.0\npkgrel = 1\n'
     } >"$ws/packages/$id/.SRCINFO"
-    printf '%s|packages/%s|git|\n' "$id" "$id" >>"$ws/config/topology.conf"
+    set_topology_record "$ws" "$id" git
     cat >"$ws/bin/makepkg" <<'EOF'
 #!/usr/bin/env bash
 set -eu

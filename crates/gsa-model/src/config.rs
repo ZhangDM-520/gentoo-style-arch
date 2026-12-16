@@ -13,8 +13,8 @@
 //! second ladder per file name.
 //!
 //! Per key the USER layer wins over the system layer, which wins over the
-//! built-ins (locked decision 5). The keys are `project`, `recipe_url`,
-//! `build_dir`, `state_dir`, `recipe_dir`, `srcdest`, `extra_cflags`,
+//! built-ins (locked decision 5). The keys are `project`, `recipe_manifest_url`,
+//! `build_dir`, `state_dir`, `srcdest`, `extra_cflags`,
 //! `extra_ldflags`; an unknown key is an ERROR naming
 //! file:line — a typo'd key must never silently mean "built-in default". The plan's fifth
 //! key group ("defaults") is deliberately not implemented: the project's
@@ -60,8 +60,9 @@ pub const GSA_CONF_NAME: &str = "gsa.conf";
 /// operator's `build_dir` mid-transition; contract §B.9 carries the row.
 pub const LEGACY_SYSTEM_CONFIG: &str = "/etc/gsa.conf";
 
-/// The built-in recipe-store upstream (the recipe repository's origin).
-pub const DEFAULT_RECIPE_URL: &str = "https://github.com/ZhangDM-520/gsa-recipe.git";
+/// The built-in recipe catalog.
+pub const DEFAULT_RECIPE_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/ZhangDM-520/gsa-recipe/main/manifest.json";
 
 /// The shared "no recipe workspace found" remedy. One string, one home:
 /// every user-visible not-found path renders this same clause (the CLI's
@@ -120,7 +121,7 @@ fn resolve_opt<T: Clone>(tiers: &[(&'static str, Option<T>)]) -> Option<Resolved
 }
 
 /// A blank environment value is "unset" — the convention the `GSA_*`
-/// inputs share (`GSA_BUILD_DIR`, `GSA_STATE_DIR`, `GSA_RECIPES_DIR`): a
+/// inputs share (`GSA_BUILD_DIR`, `GSA_STATE_DIR`): a
 /// whitespace-only override never means the empty path. `SRCDEST` keeps its
 /// own stricter rule (only a truly empty value is unset).
 fn nonempty(value: Option<&str>) -> Option<&str> {
@@ -308,14 +309,15 @@ pub fn checkout_roots(
     }
 }
 
+pub const LEGACY_HINT: &str =
+    "obsolete recipe checkout configuration; run the external gsa-migrate.py utility";
+
 /// The known key roster — one place, reused by the parse error message.
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 7] = [
     "project",
-    "recipe_url",
     "recipe_manifest_url",
     "build_dir",
     "state_dir",
-    "recipe_dir",
     "srcdest",
     "extra_cflags",
     "extra_ldflags",
@@ -326,11 +328,9 @@ const KEYS: [&str; 9] = [
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GsaConfig {
     pub project: Option<PathBuf>,
-    pub recipe_url: Option<String>,
     pub recipe_manifest_url: Option<String>,
     pub build_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
-    pub recipe_dir: Option<PathBuf>,
     /// The makepkg source cache (contract §B.11): the engine owns it now, so a
     /// build domain that was retired from makepkg.conf still has one ladder.
     pub srcdest: Option<PathBuf>,
@@ -366,11 +366,9 @@ impl GsaConfig {
     pub fn merged_with(self, over: GsaConfig) -> GsaConfig {
         GsaConfig {
             project: over.project.or(self.project),
-            recipe_url: over.recipe_url.or(self.recipe_url),
             recipe_manifest_url: over.recipe_manifest_url.or(self.recipe_manifest_url),
             build_dir: over.build_dir.or(self.build_dir),
             state_dir: over.state_dir.or(self.state_dir),
-            recipe_dir: over.recipe_dir.or(self.recipe_dir),
             srcdest: over.srcdest.or(self.srcdest),
             extra_cflags: over.extra_cflags.or(self.extra_cflags),
             extra_ldflags: over.extra_ldflags.or(self.extra_ldflags),
@@ -396,6 +394,9 @@ pub fn parse_layer(text: &str, origin: &str, home: &Path) -> Result<GsaConfig, S
         };
         let key = key.trim();
         let value = value.trim();
+        if matches!(key, "recipe_dir" | "recipe_url") {
+            return Err(format!("{origin}:{lineno}: {key}: {LEGACY_HINT}"));
+        }
         if !KEYS.contains(&key) {
             return Err(format!(
                 "{origin}:{lineno}: unknown gsa.conf key '{key}' (known: {})",
@@ -409,9 +410,7 @@ pub fn parse_layer(text: &str, origin: &str, home: &Path) -> Result<GsaConfig, S
             "project" => cfg.project = Some(expand_home(value, home)),
             "build_dir" => cfg.build_dir = Some(expand_home(value, home)),
             "state_dir" => cfg.state_dir = Some(expand_home(value, home)),
-            "recipe_dir" => cfg.recipe_dir = Some(expand_home(value, home)),
             "srcdest" => cfg.srcdest = Some(expand_home(value, home)),
-            "recipe_url" => cfg.recipe_url = Some(value.to_string()),
             "recipe_manifest_url" => cfg.recipe_manifest_url = Some(value.to_string()),
             "extra_cflags" | "extra_ldflags" => {
                 // A shell flag list, kept VERBATIM (expanded neither as a
@@ -430,7 +429,7 @@ pub fn parse_layer(text: &str, origin: &str, home: &Path) -> Result<GsaConfig, S
 }
 
 /// `~`/`~/…` at the start of a path value expands to the build user's home.
-/// A URL (`recipe_url`) is never passed through here.
+/// A URL (`recipe_manifest_url`) is never passed through here.
 pub fn expand_home(value: &str, home: &Path) -> PathBuf {
     if value == "~" {
         return home.to_path_buf();
@@ -760,57 +759,6 @@ pub fn resolve_state_dir_from(
     Ok((root, resolved.source))
 }
 
-/// The canonical recipe store root (2026-10-17 relocation): the build
-/// user's working copy of the recipe repository — `GSA_RECIPES_DIR` env >
-/// config `recipe_dir` > the build user's `~/.local/share/gsa/recipes`.
-/// It is deliberately NOT below the state root: build-domain tools run as
-/// the build user and must be able to write where the store lives, and
-/// `--state-dir`/`GSA_STATE_DIR` must not drag the store around (the state
-/// root keeps index/, abi/, world+sets/, runs/, logs/, locks/,
-/// toolchains/, abi-repair/ only).
-pub fn recipe_root(cfg: &GsaConfig) -> Result<PathBuf, String> {
-    let resolved = resolve(
-        &recipe_tiers(std::env::var("GSA_RECIPES_DIR").ok().as_deref(), cfg),
-        // The home is only needed for the built-in default, so an explicit
-        // override never fails on an unresolvable identity home.
-        || {
-            Ok((
-                default_recipe_root(&build_user_home()?),
-                "the built-in default",
-            ))
-        },
-    )?;
-    absolutize_root(resolved.value, "the recipe root")
-}
-
-/// The pure precedence seam for [`recipe_root`] (testable without touching
-/// process env); `home` substitutes for the identity-home resolution.
-pub fn recipe_root_from(
-    env: Option<&str>,
-    cfg: &GsaConfig,
-    home: &Path,
-) -> Result<(PathBuf, &'static str), String> {
-    let resolved = resolve(&recipe_tiers(env, cfg), || {
-        Ok((default_recipe_root(home), "the built-in default"))
-    })?;
-    let root = absolutize_root(resolved.value, "the recipe root")?;
-    Ok((root, resolved.source))
-}
-
-fn recipe_tiers(env: Option<&str>, cfg: &GsaConfig) -> [(&'static str, Option<PathBuf>); 2] {
-    [
-        ("GSA_RECIPES_DIR", nonempty(env).map(PathBuf::from)),
-        ("gsa.conf recipe_dir", cfg.recipe_dir.clone()),
-    ]
-}
-
-fn default_recipe_root(home: &Path) -> PathBuf {
-    home.join(".local")
-        .join("share")
-        .join("gsa")
-        .join("recipes")
-}
-
 /// The operator's recipe-repository checkout (`GSA_RECIPE_CHECKOUT`, contract
 /// §B.8): the recipe half of the project is its own repository, so anything
 /// that needs the real `config/` + `packages/` tree — the fixture battery's
@@ -880,6 +828,10 @@ pub fn absolute_for_child(path: &Path) -> PathBuf {
 }
 
 pub const RECIPE_STORE_MARKER: &str = "recipe-store.toml";
+
+pub fn is_flat_recipe_store(root: &Path) -> bool {
+    root.join("config").join(RECIPE_STORE_MARKER).is_file()
+}
 
 pub fn is_recipe_store(root: &Path) -> bool {
     let config = root.join("config");
@@ -1035,22 +987,29 @@ mod tests {
     }
 
     #[test]
+    fn retired_keys_point_to_the_external_utility() {
+        for key in ["recipe_url", "recipe_dir"] {
+            let error = parse_layer(&format!("{key} = /old"), "test.conf", &home()).unwrap_err();
+            assert!(error.contains("gsa-migrate.py"));
+        }
+    }
+
+    #[test]
     fn a_layer_parses_keys_comments_and_tilde() {
         let cfg = parse_layer(
-            "# comment\n\nproject = ~/Projects/gsa\nrecipe_url = https://example.invalid/r.git\n\
-             build_dir = /var/tmp/bd\nstate_dir = ~\nrecipe_dir = ~/store\n",
+            "# comment\n\nproject = ~/Projects/gsa\nrecipe_manifest_url = https://example.invalid/r.json\n\
+             build_dir = /var/tmp/bd\nstate_dir = ~\n",
             "test.conf",
             &home(),
         )
         .unwrap();
         assert_eq!(cfg.project, Some(PathBuf::from("/home/u/Projects/gsa")));
         assert_eq!(
-            cfg.recipe_url.as_deref(),
-            Some("https://example.invalid/r.git")
+            cfg.recipe_manifest_url.as_deref(),
+            Some("https://example.invalid/r.json")
         );
         assert_eq!(cfg.build_dir, Some(PathBuf::from("/var/tmp/bd")));
         assert_eq!(cfg.state_dir, Some(PathBuf::from("/home/u")));
-        assert_eq!(cfg.recipe_dir, Some(PathBuf::from("/home/u/store")));
     }
 
     #[test]
@@ -1150,35 +1109,6 @@ mod tests {
     }
 
     #[test]
-    fn recipe_root_precedence_is_env_then_config_then_the_build_user_data_home() {
-        let cfg = GsaConfig {
-            recipe_dir: Some(PathBuf::from("/cfg/recipes")),
-            ..GsaConfig::default()
-        };
-        assert_eq!(
-            recipe_root_from(Some("/env/recipes"), &cfg, &home()).unwrap(),
-            (PathBuf::from("/env/recipes"), "GSA_RECIPES_DIR")
-        );
-        assert_eq!(
-            recipe_root_from(None, &cfg, &home()).unwrap(),
-            (PathBuf::from("/cfg/recipes"), "gsa.conf recipe_dir")
-        );
-        // A blank env value is unset (the build_root convention), and the
-        // default is the build user's XDG data home — never the state root.
-        assert_eq!(
-            recipe_root_from(Some("  "), &GsaConfig::default(), &home()).unwrap(),
-            (
-                home()
-                    .join(".local")
-                    .join("share")
-                    .join("gsa")
-                    .join("recipes"),
-                "the built-in default"
-            )
-        );
-    }
-
-    #[test]
     fn srcdest_has_exactly_one_ladder() {
         // Regression for the retired two-ladder shape: a `SRCDEST` in the
         // environment must NOT beat the config key any more (the engine owns
@@ -1245,16 +1175,6 @@ mod tests {
     }
 
     #[test]
-    fn recipe_dir_merges_per_key_like_every_other_key() {
-        let system =
-            parse_layer("recipe_dir = /sys/store\nstate_dir = /sys\n", "s", &home()).unwrap();
-        let user = parse_layer("recipe_dir = /usr/store\n", "u", &home()).unwrap();
-        let merged = system.merged_with(user);
-        assert_eq!(merged.recipe_dir, Some(PathBuf::from("/usr/store")));
-        assert_eq!(merged.state_dir, Some(PathBuf::from("/sys")));
-    }
-
-    #[test]
     fn the_workspace_hint_teaches_the_store_era_remedy() {
         assert!(
             WORKSPACE_HINT.contains("set `project` in gsa.conf"),
@@ -1264,24 +1184,11 @@ mod tests {
     }
 
     #[test]
-    fn relative_recipe_and_srcdest_paths_normalize_to_absolute() {
+    fn relative_srcdest_paths_normalize_to_absolute() {
         let cfg = GsaConfig {
-            recipe_dir: Some(PathBuf::from("rel/recipes")),
             srcdest: Some(PathBuf::from("rel/src")),
             ..GsaConfig::default()
         };
-        let prev = std::env::var_os("GSA_RECIPES_DIR");
-        std::env::remove_var("GSA_RECIPES_DIR");
-        let resolved_recipe = recipe_root(&cfg).unwrap();
-        match prev {
-            Some(v) => std::env::set_var("GSA_RECIPES_DIR", v),
-            None => std::env::remove_var("GSA_RECIPES_DIR"),
-        }
-        assert!(
-            resolved_recipe.is_absolute(),
-            "recipe_root must be absolute, got {}",
-            resolved_recipe.display()
-        );
         let (resolved_srcdest, _) = resolve_srcdest_from(&cfg, Some(&home()));
         let resolved_srcdest = resolved_srcdest.unwrap();
         assert!(

@@ -106,7 +106,7 @@ mkdir -p "$stage"
     printf 'pkgver = 1.0.0-1\n'
     printf 'arch = any\n'
 } >"$stage/.PKGINFO"
-tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+tar --zstd -cf "${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf "$stage"
 printf 'fake makepkg %s\n' "$PWD"
 exit 0
@@ -319,7 +319,7 @@ fi
     add_package "$dir" p1 $'pkgver=1.0.0\npkgrel=1\narch=(any)'
     add_package "$dir" p2 $'pkgver=1.0.0\npkgrel=1\narch=(any)\npkgname=(p2 p2-extra)'
     add_package "$dir" p3 $'pkgver=1.0.0\npkgrel=1\narch=(any)'
-    printf 'pkgbase = p2\npkgname = p2\npkgname = p2-extra\npkgver = 1.0.0\npkgrel = 1\n' \
+    printf 'pkgbase = p2\npkgver = 1.0.0\npkgrel = 1\npkgname = p2\npkgname = p2-extra\n' \
         >"$dir/packages/p2/.SRCINFO"
     write_real_makepkg "$dir"
     stub_sudo "$dir"
@@ -350,7 +350,7 @@ fi
         exit 1
     fi
     p2_reason=$(rr2_outcome p2 reason <<<"$RESUME_OUTPUT")
-    if [[ "$p2_reason" != "install-refused partial-set $dir/packages/p2 p2-extra" ]]; then
+    if [[ "$p2_reason" != "install-refused partial-set "*/recipes/run-*/packages/p2" p2-extra" ]]; then
         printf 'plan refusal: p2 reason is %s, want install-refused partial-set %s/packages/p2 p2-extra:\n%s\n' \
             "$p2_reason" "$dir" "$RESUME_OUTPUT" >&2
         exit 1

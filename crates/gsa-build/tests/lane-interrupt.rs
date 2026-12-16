@@ -44,11 +44,13 @@ fn workspace() -> (PathBuf, PathBuf) {
         "lanes=1\njobs=1\nintensity=low\nmemory_per_job_gib=3\ncore_memory_per_job_gib=4\nreserved_memory_gib=2\n",
     )
     .unwrap();
+    std::fs::write(ws.join("config/recipe-store.toml"), "version = 1\n").unwrap();
     std::fs::write(
-        ws.join("config/topology.conf"),
-        "# One record per package: id|path|groups|edges[|tags]\np1|packages/p1|git|\n",
+        ws.join("packages/p1/gsa.toml"),
+        "id = \"p1\"\ngroups = [\"git\"]\n",
     )
     .unwrap();
+    std::fs::write(ws.join("packages/p1/.SRCINFO"), "pkgbase = p1\npkgver = 1.0.0\npkgrel = 1\narch = any\nsource = https://example.invalid/p1-1.0.0.tar.gz\npkgname = p1\n").unwrap();
     std::fs::write(ws.join("config/abi-exclusions.conf"), "# empty registry\n").unwrap();
     std::fs::write(
         ws.join("packages/p1/PKGBUILD"),

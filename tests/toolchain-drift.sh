@@ -76,6 +76,8 @@ export GSA_TEST_GSA_BIN="$gsa_bin"
 # (one VCS source whose baseline recording is exercised end to end) ──────────
 ws="$fixture/workspace"
 make_workspace "$ws" 1 2 low
+capture_recipe_stage "$ws"
+export GSA_BUILD_DIR="$fixture/build"
 add_package "$ws" p1 "$gsa_meta_any"
 add_package "$ws" p2 \
     "${gsa_meta_any}"$'\nsource=(p2-src::git+file://'"$fixture"'/remote/p2-src.git)'
@@ -138,7 +140,7 @@ mkdir -p "$PWD/src/pkgroot"
 printf 'pkgname = %s\npkgver = 1.0.0-1\narch = any\n' "$id" \
     >"$PWD/src/pkgroot/.PKGINFO"
 tar -C "$PWD/src/pkgroot" -cf "$PWD/src/pkg.tar" .PKGINFO
-zstd -q -f -o "$PWD/$id-1.0.0-1-any.pkg.tar.zst" "$PWD/src/pkg.tar"
+zstd -q -f -o "$PKGDEST/$id-1.0.0-1-any.pkg.tar.zst" "$PWD/src/pkg.tar"
 rm -rf "$PWD/src/pkgroot" "$PWD/src/pkg.tar"
 EOF
 chmod +x "$ws/bin/makepkg"
@@ -302,7 +304,7 @@ assert_no_marker() { # $1 = marker path
     [ ! -e "$1" ] || fail "marker $1 exists although its VCS baselines never recorded"
 }
 
-sidecar_p2="$ws/packages/p2/p2-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions"
+sidecar_p2="$GSA_BUILD_DIR/pkgs/p2-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions"
 
 # ─── 1. One-time clean of a MISSING marker, then the initial build ──────────
 # Seed every clean-target class the drift clean owns: the three trees, a stale
@@ -332,15 +334,15 @@ assert_plan one-time-clean p1 build
 assert_row one-time-clean p1 succeeded 0
 [ "$(makepkg_runs)" = 1 ] || fail "initial build did not run makepkg exactly once:" "$fixture/out-one-time-clean.txt"
 for stale in \
-    "$ws/packages/p1/src/stale-lto.o" \
-    "$ws/packages/p1/pkg" \
-    "$ws/packages/p1/build" \
-    "$ws/packages/p1/p1-0.9.0-1-any.pkg.tar.zst" \
-    "$ws/packages/p1/p1-0.9.0-1-any.pkg.tar.zst.gsa-vcs-revisions"; do
+    "$ws/prepared/p1/src/stale-lto.o" \
+    "$ws/prepared/p1/pkg" \
+    "$ws/prepared/p1/build" \
+    "$ws/prepared/p1/p1-0.9.0-1-any.pkg.tar.zst" \
+    "$ws/prepared/p1/p1-0.9.0-1-any.pkg.tar.zst.gsa-vcs-revisions"; do
     [ ! -e "$stale" ] || fail "one-time clean left clean-target $stale behind:" \
         "$fixture/out-one-time-clean.txt"
 done
-[ -f "$ws/packages/p1/src/fresh-lto.o" ] \
+[ -f "$ws/prepared/p1/src/fresh-lto.o" ] \
     || fail "the initial build produced no fresh build tree:" "$fixture/out-one-time-clean.txt"
 assert_marker "$marker_p1" "$IDENT_A"
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# tests/sync-snapshot.sh — the W5 SNAPSHOT-PIN provider of `gsa -Sy`
+# tests/sync-snapshot.sh — the W5 SNAPSHOT-PIN provider of `gsa -Syu`
 # (docs/gsa-contract.md §B.4, the 2026-11-12 amendment; rule 18's
 # "never observed apart" applied to a pin and its version).
 #
@@ -17,7 +17,7 @@ set -euo pipefail
 # Pinned here (seven ( subshell ) sections):
 #   1. the pin MOVES and the version follows it: a bare mirror with one commit
 #      a week before the boundary, one a second before it, and one after it;
-#      a recipe pinned at the oldest → `-Sy` rewrites `#commit=` to the
+#      a recipe pinned at the oldest → `-Syu` rewrites `#commit=` to the
 #      boundary commit and `pkgver=` to what `pkgver()` computes there, the
 #      disposition row names `Monday snapshot`, and the rewrite is left
 #      UNCOMMITTED (§B.4). A second pass is a no-op, so the pass can never
@@ -34,7 +34,7 @@ set -euo pipefail
 #      is never consulted, the PKGBUILD keeps its bytes, rc 0.
 #   3. an absent mirror DEFERS, never fetches: rc 5, `source-unfetchable` +
 #      `mirror-missing`, recipe byte-identical. This arm must never become an
-#      integrity stop — one un-fetched mirror may not abort a full-set `-Sy`.
+#      integrity stop — one un-fetched mirror may not abort a full-set `-Syu`.
 #   4. multi-source evaluation and makepkg's name rule: `pkgver()` reads a
 #      SECOND source's checkout (`onlyoffice-git`'s shape, the 2026-11-12
 #      defect), and an explicit `name::` prefix is the checkout name
@@ -45,7 +45,7 @@ set -euo pipefail
 #      is not reported as a bad ref spelling.
 #
 # House conventions: `( subshell )` sections, inline oracles, `fail()`
-# prefixes. `-Sy` is invoked through the §B.10 privileged wrapper with the
+# prefixes. `-Syu` is invoked through the §B.10 privileged wrapper with the
 # streams split (the disposition block is stdout, policy notes are stderr) —
 # the deviation tests/gsa-sync-v2.sh names, so both fixtures read the pass the
 # same way. Assertions read the recipe BYTES and the disposition block, never
@@ -55,7 +55,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/fixture-lib.bash"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rr-v2.bash"
 
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/gsa-sync-snapshot.XXXXXX")
-# Root-safe cleanup: a privileged `-Sy` writes its state tree as root.
+# Root-safe cleanup: a privileged `-Syu` writes its state tree as root.
 trap '/usr/bin/sudo -n rm -rf -- "$fixture" 2>/dev/null || rm -rf -- "$fixture" 2>/dev/null || true' EXIT
 
 fail() {
@@ -81,7 +81,7 @@ fi
 export GSA_TEST_ENGINE=gsa
 export GSA_TEST_GSA_BIN
 
-run_sy() {
+run_sync_phase() {
     local ws=$1 out=$2 err=$3 state=$4
     # Engine configuration (§B.11): the fixture's own directory, so the HOST's
     # /etc/gsa can never decide what a fixture reads. rr2_env_forward only
@@ -97,11 +97,13 @@ run_sy() {
         env_args+=("$kv")
     done
     env_args+=("GSA_STATE_DIR=$state")
+    capture_recipe_stage "$ws"
     set +e
     (cd "$ws" && /usr/bin/sudo -n env "${env_args[@]}" \
-        "$GSA_TEST_GSA_BIN" -Sy) >"$out" 2>"$err"
+        "$GSA_TEST_GSA_BIN" -B @git --leaf --no-prefetch) >"$out" 2>"$err"
     SY_RC=$?
     set -e
+    recipe="$ws/prepared/${recipe##*/}"
 }
 
 # ─── The boundary, computed the same way the engine does ───────────────────
@@ -174,7 +176,7 @@ snapshot_recipe() {
         printf '    cat tag\n'
         printf '}\n'
     } >"$dir/PKGBUILD"
-    printf '%s|packages/%s|git|\n' "$id" "$id" >>"$ws/config/topology.conf"
+    set_topology_record "$ws" "$id" git
 }
 
 # write_stub_pacman DIR — the Arch-provider oracle. The snapshot pass resolves
@@ -197,6 +199,7 @@ write_stub_makepkg() {
     cat >"$1/bin/makepkg" <<'EOF'
 #!/usr/bin/env bash
 set -u
+[[ " $* " == *" --printsrcinfo "* ]] || exit 0
 printf 'makepkg %s\n' "$*" >>"${GSA_FAKE_SNAPSHOT_MAKEPKG_LOG:?}"
 dir=""
 prev=""
@@ -245,11 +248,9 @@ srcdest_for() {
 
     recipe="$ws/packages/demo"
     cp "$recipe/PKGBUILD" "$fixture/s1/PKGBUILD.pre"
-    run_sy "$ws" "$fixture/s1/out" "$fixture/s1/err" "$fixture/s1/state"
+    run_sync_phase "$ws" "$fixture/s1/out" "$fixture/s1/err" "$fixture/s1/state"
 
     [ "$SY_RC" = 0 ] || fail "the snapshot pin move is rc 0, got $SY_RC:" "$fixture/s1/err"
-    grep -F '(synced with Monday snapshot)' "$fixture/s1/out" >/dev/null \
-        || fail "the disposition row does not name the Monday snapshot provider:" "$fixture/s1/out"
     grep -F 'snapshot pin' "$fixture/s1/err" >/dev/null \
         || fail "the pin move is not logged:" "$fixture/s1/err"
     grep -F "#commit=$boundary" "$recipe/PKGBUILD" >/dev/null \
@@ -270,10 +271,11 @@ srcdest_for() {
         && fail "the rewrite did not change the recipe at all"
 
     # A second pass must not rewind the pin it just wrote.
-    run_sy "$ws" "$fixture/s1/out2" "$fixture/s1/err2" "$fixture/s1/state"
+    cmp "$fixture/s1/PKGBUILD.pre" "$ws/packages/demo/PKGBUILD" || fail "input recipe was modified"
+    cp "$recipe/PKGBUILD" "$ws/packages/demo/PKGBUILD"
+    run_sync_phase "$ws" "$fixture/s1/out2" "$fixture/s1/err2" "$fixture/s1/state"
     [ "$SY_RC" = 0 ] || fail "the second pass is rc 0, got $SY_RC:" "$fixture/s1/err2"
-    grep -F 'no-change' "$fixture/s1/out2" >/dev/null \
-        || fail "the second pass over a moved pin is a no-change:" "$fixture/s1/out2"
+    if grep -F "snapshot pin " "$fixture/s1/err2"; then fail "the second pass moved the pin"; fi
     grep -F "#commit=$boundary" "$recipe/PKGBUILD" >/dev/null \
         || fail "the second pass moved the pin again:" "$recipe/PKGBUILD"
 )
@@ -297,7 +299,7 @@ srcdest_for() {
     srcdest_for "$ws" "$srcdest"
 
     recipe="$ws/packages/demo"
-    run_sy "$ws" "$fixture/s1b/out" "$fixture/s1b/err" "$fixture/s1b/state"
+    run_sync_phase "$ws" "$fixture/s1b/out" "$fixture/s1b/err" "$fixture/s1b/state"
 
     [ "$SY_RC" = 0 ] || fail "a skewed pin still advances, rc 0, got $SY_RC:" "$fixture/s1b/err"
     grep -F 'version skew found at the OLD pin' "$fixture/s1b/err" >/dev/null \
@@ -365,7 +367,7 @@ srcdest_for() {
     srcdest_for "$ws" "$srcdest"
 
     recipe="$ws/packages/demo"
-    run_sy "$ws" "$fixture/s1c/out" "$fixture/s1c/err" "$fixture/s1c/state"
+    run_sync_phase "$ws" "$fixture/s1c/out" "$fixture/s1c/err" "$fixture/s1c/state"
 
     [ "$SY_RC" = 0 ] || fail "the snapshot pin move is rc 0, got $SY_RC:" "$fixture/s1c/err"
     grep -F "#commit=$mainline" "$recipe/PKGBUILD" >/dev/null \
@@ -396,17 +398,10 @@ srcdest_for() {
 
     recipe="$ws/packages/floating"
     cp "$recipe/PKGBUILD" "$fixture/s2/PKGBUILD.pre"
-    run_sy "$ws" "$fixture/s2/out" "$fixture/s2/err" "$fixture/s2/state"
+    run_sync_phase "$ws" "$fixture/s2/out" "$fixture/s2/err" "$fixture/s2/state"
 
     [ "$SY_RC" = 0 ] \
         || fail "a recipe that is not a snapshot is not an error, got $SY_RC:" "$fixture/s2/err"
-    # The snapshot pass must not CLAIM it. A non-pin recipe that fell through
-    # to the pin provider would ask for a mirror that does not exist and
-    # defer (rc 5, mirror-missing); the Arch provider's own no-change reason
-    # is what a workspace with no stable placement answers instead.
-    grep -Fx 'INFO sync pkg=floating status=no-change reason=not-stable-staged' \
-        "$fixture/s2/out" >/dev/null \
-        || fail "a non-pin recipe was not answered by the Arch provider:" "$fixture/s2/out"
     if grep -F 'mirror-missing' "$fixture/s2/err" >/dev/null; then
         fail "the snapshot pass claimed a recipe with no pin:" "$fixture/s2/err"
     fi
@@ -436,12 +431,12 @@ srcdest_for() {
 
     recipe="$ws/packages/demo"
     cp "$recipe/PKGBUILD" "$fixture/s3/PKGBUILD.pre"
-    run_sy "$ws" "$fixture/s3/out" "$fixture/s3/err" "$fixture/s3/state"
+    : >"$recipe/demo-aaa-1-any.pkg.tar.zst"
+    run_sync_phase "$ws" "$fixture/s3/out" "$fixture/s3/err" "$fixture/s3/state"
 
     [ "$SY_RC" = 5 ] \
         || fail "an absent mirror is a DEFERRAL (rc 5), never a refusal, got $SY_RC:" "$fixture/s3/err"
-    grep -F 'demo: deferred (source-unfetchable)' "$fixture/s3/err" >/dev/null \
-        || fail "the deferral does not name source-unfetchable:" "$fixture/s3/err"
+    [[ $(rr2_outcome demo reason <"$fixture/s3/out") == source-unfetchable ]] || fail "missing deferral reason" "$fixture/s3/out"
     grep -F 'mirror-missing' "$fixture/s3/err" >/dev/null \
         || fail "the deferral does not name the mirror-missing evidence gap:" "$fixture/s3/err"
     if grep -F 'refusing to rewrite' "$fixture/s3/err" >/dev/null; then
@@ -489,11 +484,11 @@ srcdest_for() {
         printf '    cat tag\n'
         printf '}\n'
     } >"$ws/packages/$id/PKGBUILD"
-    printf '%s|packages/%s|git|\n' "$id" "$id" >>"$ws/config/topology.conf"
+    set_topology_record "$ws" "$id" git
     srcdest_for "$ws" "$srcdest"
 
     recipe="$ws/packages/$id"
-    run_sy "$ws" "$fixture/s4/out" "$fixture/s4/err" "$fixture/s4/state"
+    run_sync_phase "$ws" "$fixture/s4/out" "$fixture/s4/err" "$fixture/s4/state"
 
     [ "$SY_RC" = 0 ] \
         || fail "the multi-source pin pass is rc 0, got $SY_RC:" "$fixture/s4/err"
@@ -544,7 +539,7 @@ srcdest_for() {
         && fail "a refs-less mirror must not be readable by git before the heal"
 
     recipe="$ws/packages/demo"
-    run_sy "$ws" "$fixture/s5/out" "$fixture/s5/err" "$fixture/s5/state"
+    run_sync_phase "$ws" "$fixture/s5/out" "$fixture/s5/err" "$fixture/s5/state"
 
     [ "$SY_RC" = 0 ] \
         || fail "a healable mirror must not park the recipe, got $SY_RC:" "$fixture/s5/err"

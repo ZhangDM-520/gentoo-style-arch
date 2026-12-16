@@ -199,7 +199,7 @@ mkdir -p "$stage"
     [ -n "$epoch" ] && printf 'epoch = %s\n' "$epoch"
     printf 'arch = any\n'
 } >"$stage/.PKGINFO"
-tar --zstd -cf "$PWD/$id-$fname-any.pkg.tar.zst" -C "$stage" .PKGINFO
+tar --zstd -cf "${PKGDEST:?}/$id-$fname-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf "$stage"
 exit 0
 EOF
@@ -217,6 +217,7 @@ run_inst() {
         GSA_STATE_DIR="$ws/state" \
         GSA_CPU_THREADS=8 \
         GSA_MEMORY_GIB=16 \
+        GSA_BUILD_DIR="$ws/build-cache" \
         run_engine "$ws" "$@"
     return 0
 }
@@ -385,7 +386,7 @@ discovery_case() { # $1 = label, $2 = extra PKGBUILD lines — the expected
     # built archive — and never the stale decoy (A3's staleness half)
     [ "$(txn_count "$ws/pacman.log")" = 1 ] ||
         fail "$label: want exactly one pacman -U, got $(txn_count "$ws/pacman.log"):" "$ws/pacman.log"
-    fresh=$(find "$ws/packages/p1" -name '*.pkg.tar.zst' ! -name 'p1-0.9.0-1-any.pkg.tar.zst' -print -quit)
+    fresh=$(find "$ws/build-cache/pkgs" -name '*.pkg.tar.zst' ! -name 'p1-0.9.0-1-any.pkg.tar.zst' -print -quit)
     [ -n "$fresh" ] || fail "$label: the build produced no archive beside the decoy:" "$ws/packages/p1"
     txn_argv "$ws/pacman.log" | grep -F -- "$fresh" >/dev/null ||
         fail "$label: pacman -U did not receive the freshly built archive $fresh:" "$ws/pacman.log"
@@ -425,7 +426,7 @@ run_inst "$ws" -S --leaf --config "$ws/pacman.conf" p1
 rr2_body <<<"$FIXTURE_OUTPUT" >/dev/null || fail "A4: no complete format: 2 run record: $FIXTURE_OUTPUT"
 [ "$(rr2_outcome p1 status <<<"$FIXTURE_OUTPUT")" = succeeded ] ||
     fail "A4: p1 did not succeed: $FIXTURE_OUTPUT"
-epoch_archive="$ws/packages/p1/p1-2:1.0.0-1-any.pkg.tar.zst"
+epoch_archive="$ws/build-cache/pkgs/p1-2:1.0.0-1-any.pkg.tar.zst"
 [ -f "$epoch_archive" ] ||
     fail "A4: the build did not produce the epoch-joined archive name:" "$ws/packages/p1"
 [ "$(txn_count "$ws/pacman.log")" = 1 ] || fail "A4: want one transaction:" "$ws/pacman.log"
@@ -749,8 +750,7 @@ make_split_ws() { # $1 = dir, $2 = 1 (drop the second output at build time)
     make_workspace "$ws" 1 2 low
     write_engine_stubs "$ws" "$ws/db"
     add_package "$ws" p1 $'pkgname=(p1 p1-extra)\npkgver=1.0.0\npkgrel=1\narch=(any)'
-    printf '%s\n' 'pkgbase = p1' 'pkgname = p1' 'pkgname = p1-extra' \
-        'pkgver = 1.0.0' 'pkgrel = 1' >"$ws/packages/p1/.SRCINFO"
+    printf "%s\n" "pkgbase = p1" "pkgver = 1.0.0" "pkgrel = 1" "pkgname = p1" "pkgname = p1-extra" >"$ws/packages/p1/.SRCINFO"
     if [ "$drop" = 1 ]; then
         cat >"$ws/bin/makepkg" <<'EOF'
 #!/usr/bin/env bash
@@ -758,7 +758,7 @@ set -eu
 stage="$PWD/.stage-p1"
 mkdir -p "$stage"
 { printf 'pkgbase = p1\npkgname = p1\npkgver = 1.0.0\npkgrel = 1\narch = any\n'; } >"$stage/.PKGINFO"
-tar --zstd -cf "$PWD/p1-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+tar --zstd -cf "${PKGDEST:?}/p1-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf "$stage"
 exit 0
 EOF
@@ -813,7 +813,7 @@ rr2_body <<<"$FIXTURE_OUTPUT" >/dev/null || fail "S2b: no complete format: 2 run
     fail "S2b: the run must record outcome refused: $FIXTURE_OUTPUT"
 [ "$(rr2_scalar rc <<<"$FIXTURE_OUTPUT")" = 3 ] ||
     fail "S2b: the record's rc scalar must be 3: $FIXTURE_OUTPUT"
-[ "$(rr2_outcome p1 reason <<<"$FIXTURE_OUTPUT")" = "install-refused partial-set $ws/packages/p1 p1-extra" ] ||
+[[ $(rr2_outcome p1 reason <<<"$FIXTURE_OUTPUT") == "install-refused partial-set "*/recipes/run-*/packages/p1" p1-extra" ]] ||
     fail "S2b: p1's row must name the partial-set refusal: $FIXTURE_OUTPUT"
 [ "$(pacman_mut_count "$ws/pacman.log")" = 0 ] ||
     fail "S2b: the surviving output must never half-install:" "$ws/pacman.log"
@@ -890,9 +890,9 @@ run_inst "$ws" -U --state-dir "$ws/state" --config "$ws/pacman.conf" \
     fail "K': a damaged archive must refuse (rc 3), got $FIXTURE_RC: $FIXTURE_OUTPUT"
 [ "$(record_scalar outcome)" = refused ] ||
     fail "K': the run must record outcome refused: $FIXTURE_OUTPUT"
-record_section plan | grep -Fx -- "- refused discover-failed $ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" >/dev/null ||
+record_section plan | grep -Fx -- "p1 refused unreadable-pkginfo $ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" >/dev/null ||
     fail "K': the refusal row must name the damaged archive: $FIXTURE_OUTPUT"
-record_section outcome | grep -F -- "install-refused discover-failed $ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" >/dev/null ||
+record_section outcome | grep -F -- "install-refused unreadable-pkginfo $ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" >/dev/null ||
     fail "K': the outcome row must carry the named refusal reason: $FIXTURE_OUTPUT"
 [ "$(pacman_mut_count "$ws/pacman.log")" = 0 ] ||
     fail "K': a refusing plan reached pacman:" "$ws/pacman.log"
@@ -932,8 +932,7 @@ make_workspace "$ws" 1 2 low
 write_engine_stubs "$ws" "$ws/db"
 add_package "$ws" p1 $'pkgver=1.0.0\npkgrel=1\narch=(any)'
 add_package "$ws" p2 $'pkgname=(p2 p2-extra)\npkgver=1.0.0\npkgrel=1\narch=(any)'
-printf '%s\n' 'pkgbase = p2' 'pkgname = p2' 'pkgname = p2-extra' \
-    'pkgver = 1.0.0' 'pkgrel = 1' >"$ws/packages/p2/.SRCINFO"
+printf "%s\n" "pkgbase = p2" "pkgver = 1.0.0" "pkgrel = 1" "pkgname = p2" "pkgname = p2-extra" >"$ws/packages/p2/.SRCINFO"
 make_pkg_archive "$ws/packages/p1/p1-1.0.0-1-any.pkg.tar.zst" p1 p1 1.0.0 1
 make_pkg_archive "$ws/packages/p2/p2-1.0.0-1-any.pkg.tar.zst" p2 p2 1.0.0 1
 : >"$ws/pacman.log"

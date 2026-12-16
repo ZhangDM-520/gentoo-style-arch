@@ -370,10 +370,7 @@ pub fn run(words: &[String], out: &mut dyn Write) -> i32 {
 /// turn a TAB into a diagnostic.
 fn load_names() -> Names {
     let mut names = Names::default();
-    if let Some(url) = gsa_model::config::load()
-        .ok()
-        .and_then(|config| config.recipe_manifest_url)
-    {
+    if let Some(url) = crate::catalog::manifest_url().ok().flatten() {
         if let Some(catalog) = crate::catalog::for_completion(&url) {
             for entry in catalog.recipes.into_iter().map(|entry| entry.metadata) {
                 names.ids.push(entry.id);

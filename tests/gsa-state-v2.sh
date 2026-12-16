@@ -53,6 +53,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/fixture-lib.bash"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rr-v2.bash"
 
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/gsa-state-v2.XXXXXX")
+# These archive assertions use the sibling cache selected by rr2_engine_argv.
+unset GSA_BUILD_DIR
 # root-safe cleanup: engine state under $fixture is root-owned (W5 §B.10)
 trap '/usr/bin/sudo -n rm -rf -- "$fixture" 2>/dev/null || rm -rf -- "$fixture" 2>/dev/null || true' EXIT
 
@@ -143,7 +145,7 @@ mkdir -p "$stage"
     printf 'pkgver = 1.0.%s-1\n' "$n"
     printf 'arch = any\n'
 } >"$stage/.PKGINFO"
-tar --zstd -cf "$PWD/$id-1.0.$n-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+tar --zstd -cf "${PKGDEST:?}/$id-1.0.$n-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf "$stage"
 exit 0
 EOF
@@ -247,7 +249,7 @@ if want a; then
         [ "$(printf '%s\n' "$rows" | grep -c '"op":"row"')" = 1 ] \
             || fail "one build registers exactly one instance, got rows:
 $rows"
-        archive="$ws/packages/alpha/alpha-1.0.1-1-any.pkg.tar.zst"
+        archive="$ws/../.rr2-build/pkgs/alpha-1.0.1-1-any.pkg.tar.zst"
         [ -f "$archive" ] || fail "the stub build produced no archive: $archive"
         row_sha=$(json_field "$rows" sha256)
         row_size=$(json_num "$rows" size)
@@ -268,6 +270,22 @@ $rows"
             || fail "-Qb must print the record-derived wire row (rule 25(j)):
 want: $expected
 got:  $FIXTURE_OUTPUT"
+
+        # A retired recipe can still have a retained archive. Neither query
+        # needs a workspace, catalog cache or successful network response.
+        (
+            cd "$fixture/a"
+            unset GSA_RECIPES_DIR
+            export GSA_CONF="$PWD/offline.conf" XDG_CACHE_HOME="$PWD/cache"
+            printf 'recipe_manifest_url = https://example.invalid/manifest.json\n' >"$GSA_CONF"
+            printf '#!/bin/sh\ntouch "%s"\nexit 22\n' "$PWD/fetched" >"$ws/bin/curl"
+            chmod +x "$ws/bin/curl"
+            retained=$("$GSA_TEST_GSA_BIN" -Qb --machine alpha)
+            [[ $retained == "$expected" ]] || fail "offline index mismatch: $retained"
+            "$GSA_TEST_GSA_BIN" -Qp "$archive" >probe
+            grep -q 'agrees pkginfo=ok' probe || fail "offline probe mismatch"
+            [[ ! -e fetched ]] || fail "local archive query fetched a catalog"
+        )
 
         # `-Qp` agrees: .PKGINFO + index row + bytes (§B.3).
         run_engine "$ws" -Qp --state-dir "$state" "$archive"
@@ -327,8 +345,8 @@ $leaf_rows"
             || fail "the leaf keeps its newest instance (2), got: $leaf_instances"
 
         # Pruned instances lose their archive files too, loudly (§J.4).
-        hub_archives=$(find "$ws/packages/hub" -name 'hub-*.pkg.tar.zst' | wc -l)
-        leaf_archives=$(find "$ws/packages/leaf" -name 'leaf-*.pkg.tar.zst' | wc -l)
+        hub_archives=$(find "$ws/../.rr2-build/pkgs" -name 'hub-*.pkg.tar.zst' | wc -l)
+        leaf_archives=$(find "$ws/../.rr2-build/pkgs" -name 'leaf-*.pkg.tar.zst' | wc -l)
         [ "$hub_archives" = 2 ] || fail "the pruned hub archive is deleted, $hub_archives left"
         [ "$leaf_archives" = 1 ] || fail "the pruned leaf archives are deleted, $leaf_archives left"
         printf '%s\n' "$hub_out" | grep -F "msg=binpkg_index:_retention_pruned_hub_instance_1" >/dev/null \
@@ -346,6 +364,7 @@ if want c; then
         state="$fixture/c/state"
         make_workspace "$ws" 2 auto low
         state_ws "$ws"
+        export GSA_BUILD_DIR="$fixture/c/build"
         export GSA_STATE_DIR="$state"
         add_package "$ws" slow "$gsa_meta_any" git
         add_package "$ws" quick "$gsa_meta_any" git
@@ -359,7 +378,7 @@ if want c; then
         # the hash/size derived from the staged bytes.
         stage="$fixture/c/stage"
         stage_pkginfo "$stage" slow slow 1.0.9-1
-        old="$ws/packages/slow/slow-1.0.9-1-any.pkg.tar.zst"
+        old="$GSA_BUILD_DIR/pkgs/slow-1.0.9-1-any.pkg.tar.zst"
         make_archive "$old" "$stage"
         sha=$(sha256sum "$old" | awk '{print $1}')
         size=$(stat -c%s "$old")
@@ -432,7 +451,7 @@ if want d; then
         add_package "$ws" probe "$gsa_meta_any" git
         run_engine "$ws" -B --no-prefetch --leaf --state-dir "$state" probe
         [ "$FIXTURE_RC" = 0 ] || fail "the probe build is rc 0, got $FIXTURE_RC: $FIXTURE_OUTPUT"
-        archive="$ws/packages/probe/probe-1.0.1-1-any.pkg.tar.zst"
+        archive="$ws/../.rr2-build/pkgs/probe-1.0.1-1-any.pkg.tar.zst"
 
         # `-Qb` rows derive from the records (rule 25(j)); refs filter them.
         run_engine "$ws" -Qb --state-dir "$state"
@@ -619,6 +638,7 @@ if want f; then
         # env-only: a second workspace whose runs and seam calls carry no
         # --state-dir at all — GSA_STATE_DIR must own its state (§J.3).
         envws="$fixture/f/env-ws"
+        export GSA_BUILD_DIR="$fixture/f/env-build"
         make_workspace "$envws" 1 auto low
         state_ws "$envws"
         add_package "$envws" envboxed "$gsa_meta_any" git

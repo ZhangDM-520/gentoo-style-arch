@@ -36,8 +36,8 @@ use gsa_graph::Graph;
 use gsa_model::{PlanAction, PlanRow, RecipeId, Tag};
 use gsa_recipe::freshness::{self, Discovery, FreshnessContext, ProbeOptions, SkipMode, Verdict};
 use gsa_recipe::sync::{
-    self, AnchorOutcome, DispositionRow, NvcheckerRunner, ProviderError, ProviderFamily,
-    SyncOutcome, SyncPolicy, SyncReport, VersionProvider,
+    self, AnchorOutcome, NvcheckerRunner, ProviderError, ProviderFamily, SyncOutcome, SyncPolicy,
+    SyncReport, VersionProvider,
 };
 use gsa_recipe::toolchain;
 use gsa_recipe::RecipeDb;
@@ -135,6 +135,8 @@ pub struct PassConfig {
     /// `None` when the ladder cannot answer: a pinned recipe then defers
     /// instead of guessing a path.
     pub srcdest: Option<PathBuf>,
+    /// Source of Git history for staged local recipes.
+    pub workspace: Option<PathBuf>,
     pub catalog: std::collections::BTreeMap<String, crate::catalog::RecipePolicy>,
     pub pacman_conf: Option<PathBuf>,
     pub external: std::collections::BTreeSet<String>,
@@ -166,13 +168,14 @@ pub fn pass_config(inv: &Invocation) -> Result<PassConfig, String> {
         no_sync: inv.no_sync,
         notes: resolution.warning.into_iter().collect(),
         srcdest: gsa_model::config::resolve_srcdest(),
+        workspace: None,
         catalog: Default::default(),
         external: Default::default(),
         pacman_conf: inv.config.as_deref().map(PathBuf::from),
     })
 }
 
-/// The short form of a commit sha for a message (the pass's own `-Sy` render
+/// The short form of a commit sha for a message (the pass's own `-Syu` render
 /// keeps its 12-character spelling in `gsa_recipe::sync`).
 fn short_sha_text(sha: &str) -> String {
     sha.chars().take(12).collect()
@@ -259,24 +262,7 @@ fn nvchecker_provider(
     Err(last_error)
 }
 
-/// One recipe's version-sync pass (`-Sy` and the pre-build step). The recipe
-/// is left rewritten and UNCOMMITTED on success, byte-identical on every
-/// failure path (rule 18).
-///
-/// The PROVIDER is chosen by the recipe's shape, one dispatch site:
-/// `#commit=`-pinned primary source → the snapshot-pin pass (W5); otherwise the
-/// `version-sync=nvchecker` tag → the nvchecker path; otherwise the Arch repo
-/// provider (which no-ops outside `packages/stable`).
-pub fn sync_one(
-    recipe_dir: &Path,
-    root: &Path,
-    idx: usize,
-    graph: &Graph<'_>,
-    srcdest: Option<&Path>,
-) -> SyncReport {
-    sync_recipe(recipe_dir, root, idx, graph, srcdest, None, None)
-}
-
+/// Prepare the selected recipe in its working directory before building.
 fn sync_recipe(
     recipe_dir: &Path,
     root: &Path,
@@ -286,7 +272,7 @@ fn sync_recipe(
     catalog: Option<&crate::catalog::RecipePolicy>,
     conf: Option<&Path>,
 ) -> SyncReport {
-    use crate::catalog::UpdateMode;
+    use gsa_topo::UpdateMode;
     let policy = SyncPolicy {
         repo_root: root.to_path_buf(),
     };
@@ -298,8 +284,9 @@ fn sync_recipe(
     // this one placement exclusion is the whole dispatch: no tag, no group
     // and no name decides it.
     let stable_staged = recipe_dir.starts_with(root.join("packages").join("stable"));
+    let nvchecker = graph.record(idx).tags.contains(&Tag::VersionSyncNvchecker);
     if let Some(entry) = catalog {
-        if matches!(entry.mode, UpdateMode::Stable) {
+        if matches!(entry.mode, UpdateMode::Stable) && !nvchecker {
             return sync::sync_arch_recipe(
                 recipe_dir,
                 &sync::ArchOfficial,
@@ -320,7 +307,7 @@ fn sync_recipe(
             // Absent EVIDENCE, the same arm `mirror-missing` takes: no SRCDEST
             // means no mirror could be read, which is fetchable state, not a
             // defective recipe. Folding it into a refusal would abort a
-            // full-set `-Sy` on a host whose ladder answers nothing.
+            // full-set `-Syu` on a host whose ladder answers nothing.
             let pkg = recipe_dir
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -360,7 +347,6 @@ fn sync_recipe(
             log: Vec::new(),
         };
     }
-    let nvchecker = graph.record(idx).tags.contains(&Tag::VersionSyncNvchecker);
     if !nvchecker {
         return sync::sync_arch(recipe_dir, &sync::ArchOfficial, &policy);
     }
@@ -590,7 +576,13 @@ pub(crate) fn merge_prerequisites(
     additions: &[String],
     graph: &Graph<'_>,
 ) {
-    if additions.is_empty() {
+    let position = |id: &RecipeId| graph.index_of(id.as_str()).map(|idx| graph.position(idx));
+    if additions.is_empty()
+        && selection
+            .listed
+            .iter()
+            .is_sorted_by_key(|(_, id)| position(id))
+    {
         return;
     }
     selection.prerequisites_added.extend(
@@ -604,9 +596,7 @@ pub(crate) fn merge_prerequisites(
             RecipeId::new(id).expect("additions come from the topology"),
         ));
     }
-    selection
-        .listed
-        .sort_by_key(|(_, id)| graph.index_of(id.as_str()).map(|idx| graph.position(idx)));
+    selection.listed.sort_by_key(|(_, id)| position(id));
     for (n, (anchor, _)) in selection.listed.iter_mut().enumerate() {
         *anchor = n + 1;
     }
@@ -693,8 +683,15 @@ pub fn skip_decision(
         }
     } else {
         // `--skip-built`'s recipe-change gate replaces the mtime compare.
+        // Staging preserves file times but deliberately omits the workspace's .git.
+        let source = cfg
+            .workspace
+            .as_ref()
+            .filter(|_| !cfg.external.contains(id))
+            .map(|root| root.join(&graph.record(idx).path));
+        let history = source.as_deref().unwrap_or(recipe_dir);
         for archive in &discovery.archives {
-            if freshness::recipe_changed_since_build(recipe_dir, archive) {
+            if freshness::recipe_changed_since_build(history, archive) {
                 ctx.recipe_changed_since.push(archive.clone());
             }
         }
@@ -916,7 +913,7 @@ fn prepare_one(
 
     // ── 2. version-sync ───────────────────────────────────────────
     let catalog = cfg.catalog.get(name);
-    if (!cfg.no_sync || catalog.is_some()) && !external {
+    if !cfg.no_sync && !external {
         let report = sync_recipe(
             recipe_dir,
             root,
@@ -1004,7 +1001,7 @@ fn prepare_one(
     PackagePrep { plan, log }
 }
 
-/// The selection a whole-set pass uses (`-Sy`/`-Su`, contract §B.4): the
+/// The selection a whole-set pass uses (`-Syu`/`-Su`, contract §B.4): the
 /// explicit targets/ranges when given, else every recipe in canonical build
 /// order.
 pub fn pass_selection(
@@ -1090,165 +1087,6 @@ pub fn prerequisite_candidates(
     }
     additions.sort_by_key(|idx| graph.position(*idx));
     additions
-}
-
-/// The `-Sy` phase shared by `gsa -Sy` and `gsa -Syu`: sync every selected
-/// recipe in canonical build order, print each note and the run-level
-/// disposition block (recipe rewrites left UNCOMMITTED, rule 18). Returns
-/// whether a refusal class fired and whether a deferral class fired.
-/// H4 (2026-10-28): the per-recipe status line of the sync pass — every
-/// recipe answers with exactly one visible line. This renders the outcomes
-/// that were SILENT before (a long `-Sy` pass showed nothing until a rewrite
-/// or a failure fired); the refusal/deferral classes keep their own loud
-/// per-recipe notes (`None` here, never a second line for them). Human
-/// vocabulary is the fish-era prose; the machine mode is one `LEVEL event
-/// k=v` line (§L.6).
-fn sync_status_line(id: &str, outcome: &SyncOutcome, human: bool) -> Option<String> {
-    use crate::output::{kv_line, Level};
-    let line = match outcome {
-        SyncOutcome::NoChange { reason } => {
-            if human {
-                format!("· {id}: no change ({})\n", reason.as_str())
-            } else {
-                format!(
-                    "{}\n",
-                    kv_line(
-                        Level::Info,
-                        "sync",
-                        &[
-                            ("pkg", id.to_string()),
-                            ("status", "no-change".to_string()),
-                            ("reason", reason.as_str().to_string()),
-                        ],
-                    )
-                )
-            }
-        }
-        SyncOutcome::VersionMoved { old, new, .. } => {
-            if human {
-                format!("✓ {id}: version moved {old} → {new}\n")
-            } else {
-                format!(
-                    "{}\n",
-                    kv_line(
-                        Level::Info,
-                        "sync",
-                        &[
-                            ("pkg", id.to_string()),
-                            ("status", "version-moved".to_string()),
-                            ("old", old.clone()),
-                            ("new", new.clone()),
-                        ],
-                    )
-                )
-            }
-        }
-        SyncOutcome::ReleaseMoved { old, new } => {
-            if human {
-                format!("✓ {id}: release moved {old} → {new}\n")
-            } else {
-                format!(
-                    "{}\n",
-                    kv_line(
-                        Level::Info,
-                        "sync",
-                        &[
-                            ("pkg", id.to_string()),
-                            ("status", "release-moved".to_string()),
-                            ("old", old.clone()),
-                            ("new", new.clone()),
-                        ],
-                    )
-                )
-            }
-        }
-        _ => return None,
-    };
-    Some(line)
-}
-
-/// The answer of one `sync_phase` pass. A refusal aborts the run (§G.1 rc 3)
-/// and carries its `classify_sync` reason key (`integrity-stop` /
-/// `anchor-refused` / `sync-refused`) so the refusal record names the same
-/// key the build pipeline's rows use; a deferral is reported per recipe and
-/// re-derived as a row by the pipeline's own idempotent sync.
-pub struct SyncPhase {
-    /// The first refusing recipe's class, `None` when nothing refused.
-    pub refused: Option<RefusalClass>,
-}
-
-pub fn sync_phase(
-    root: &Path,
-    graph: &Graph<'_>,
-    selection: &Selection,
-    srcdest: Option<&Path>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> SyncPhase {
-    let mut rows: Vec<DispositionRow> = Vec::new();
-    let mut refused: Option<RefusalClass> = None;
-    let (mut deferred_count, mut rewritten, mut unchanged) = (0, 0, 0);
-    for (_, id) in &selection.listed {
-        let idx = graph.index_of(id.as_str()).expect("selection ids resolve");
-        let recipe_dir = root.join(&graph.record(idx).path);
-        let report = sync_one(&recipe_dir, root, idx, graph, srcdest);
-        let (class, notes) = classify_sync(&report, absorb_wait(graph, idx));
-        // H4: the per-recipe status line first (the verdict headline), then
-        // the loud notes below as its detail.
-        if let Some(line) =
-            sync_status_line(id.as_str(), &report.outcome, crate::output::is_human())
-        {
-            let _ = write!(out, "{line}");
-        }
-        for line in &notes {
-            let _ = writeln!(err, "gsa: note: {line}");
-        }
-        rows.extend(report.rows.iter().cloned());
-        match class {
-            SyncClass::Defer(key) => {
-                deferred_count += 1;
-                // The pass rewrites recipes and builds nothing, so the note
-                // must not claim a build stood down (I1-ivy-3): what a
-                // deferral costs HERE is the rewrite it could not make.
-                let _ = writeln!(
-                    err,
-                    "gsa: note: {}: deferred ({key}) — no recipe was rewritten; retry when provider metadata is available, or use '--no-sync' to build the committed version and sums",
-                    id.as_str()
-                );
-            }
-            SyncClass::Refuse(class) => {
-                let _ = writeln!(
-                    err,
-                    "gsa: {}: refusing to rewrite — {}; the recipe was restored byte-for-byte",
-                    id.as_str(),
-                    class.key()
-                );
-                // The first refusal is the run's class (§G.1: an integrity
-                // stop or a named sync refusal aborts before dispatch).
-                refused.get_or_insert(class);
-            }
-            SyncClass::Rewritten => rewritten += 1,
-            SyncClass::Continue => unchanged += 1,
-        }
-    }
-    let block = sync::render_disposition(&rows);
-    if !block.is_empty() {
-        let _ = write!(out, "{block}");
-    }
-    // A pass that could not answer for every recipe never says "nothing to do"
-    // (I1-ivy-3): the counted summary is the only line that tells an operator —
-    // or a cron job's log — how much of the selection it actually looked at.
-    // "nothing to do" survives only for a genuinely clean, deferral-free pass.
-    if deferred_count > 0 || refused.is_some() {
-        let _ = writeln!(
-            out,
-            "Version and checksum sync: {deferred_count} deferred, {rewritten} rewritten, {unchanged} unchanged (of {} selected)",
-            selection.listed.len()
-        );
-    } else if block.is_empty() && rewritten == 0 {
-        let _ = writeln!(out, "Version and checksum sync: nothing to do");
-    }
-    SyncPhase { refused }
 }
 
 /// One stale-set row: the decision AND the evidence it was made on, computed
@@ -1390,6 +1228,31 @@ mod tests {
     use super::*;
     use crate::args::{parse, Parsed};
 
+    #[test]
+    fn inferred_prerequisite_reorders_two_already_selected_recipes() {
+        let topology = gsa_topo::parse_topology(
+            "app|packages/app|stable|provider\nprovider|packages/provider|stable|\n",
+            "fixture",
+            &gsa_topo::ConstProbe(true),
+        )
+        .unwrap();
+        let graph = Graph::build(&topology.records).unwrap();
+        let app = RecipeId::new("app").unwrap();
+        let provider = RecipeId::new("provider").unwrap();
+        let mut selection = Selection {
+            listed: vec![(1, app.clone()), (2, provider.clone())],
+            closure_size: 2,
+            expansion_added: 0,
+            notes: Vec::new(),
+            leaf: false,
+            prerequisites_added: Vec::new(),
+            expansion_skipped: Vec::new(),
+        };
+        merge_prerequisites(&mut selection, &[], &graph);
+        assert_eq!(selection.listed, vec![(1, provider), (2, app)]);
+        assert!(selection.prerequisites_added.is_empty());
+    }
+
     /// One skip MODE is an invariant of this seam, not only of the parser
     /// (§B.8). `args::parse` refuses the both-set spelling at parse time
     /// (rc 2); an Invocation built directly must be refused with the SAME
@@ -1412,52 +1275,54 @@ mod tests {
         );
     }
 
-    /// H4 (2026-10-28): every recipe answers with one status line — the
-    /// silent outcomes now have one, in both vocabularies — and the loud
-    /// classes (which already carry their own per-recipe note) never get a
-    /// second line.
     #[test]
-    fn sync_status_lines_cover_the_silent_outcomes_once() {
-        use gsa_recipe::sync::NoChangeReason;
-        let id = "mesa-git";
-        let nochange = SyncOutcome::NoChange {
-            reason: NoChangeReason::Current,
+    fn no_sync_builds_catalog_snapshot_from_the_staged_recipe() {
+        let dir =
+            std::env::temp_dir().join(format!("gsa-cli-catalog-no-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkgbuild = concat!(
+            "pkgname=snapshot\npkgver=1\npkgrel=1\n",
+            "source=('git+https://example.invalid/snapshot.git",
+            "#commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')\n",
+        );
+        std::fs::write(dir.join("PKGBUILD"), pkgbuild).unwrap();
+        let id = RecipeId::new("snapshot").unwrap();
+        let records = [gsa_model::TopologyRecord {
+            id: id.clone(),
+            path: "packages/snapshot".to_string(),
+            groups: Vec::new(),
+            edges: Vec::new(),
+            tags: Vec::new(),
+            source_line: 1,
+        }];
+        let graph = Graph::build(&records).unwrap();
+        let cfg = PassConfig {
+            skip_mode: None,
+            tolerance: 1,
+            no_sync: true,
+            notes: Vec::new(),
+            srcdest: None,
+            workspace: None,
+            catalog: [(
+                id.to_string(),
+                crate::catalog::RecipePolicy {
+                    mode: gsa_topo::UpdateMode::WeeklySnapshot,
+                    stock: Vec::new(),
+                },
+            )]
+            .into(),
+            external: Default::default(),
+            pacman_conf: None,
         };
-        assert_eq!(
-            sync_status_line(id, &nochange, true).as_deref(),
-            Some("· mesa-git: no change (current)\n")
+        let prepared = prepare_one(&dir, &dir.join("state"), &graph, 0, &id, &dir, &cfg);
+        let staged = std::fs::read_to_string(dir.join("PKGBUILD")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(prepared.plan, NodePlan::Build { .. }),
+            "{:?}",
+            prepared.log
         );
-        assert_eq!(
-            sync_status_line(id, &nochange, false).as_deref(),
-            Some("INFO sync pkg=mesa-git status=no-change reason=current\n")
-        );
-        let moved = SyncOutcome::VersionMoved {
-            old: "1.0-1".to_string(),
-            new: "2.0-1".to_string(),
-            moved_sources: Vec::new(),
-        };
-        assert_eq!(
-            sync_status_line(id, &moved, true).as_deref(),
-            Some("✓ mesa-git: version moved 1.0-1 → 2.0-1\n")
-        );
-        assert_eq!(
-            sync_status_line(id, &moved, false).as_deref(),
-            Some("INFO sync pkg=mesa-git status=version-moved old=1.0-1 new=2.0-1\n")
-        );
-        let release = SyncOutcome::ReleaseMoved {
-            old: "1.0-1".to_string(),
-            new: "1.0-2".to_string(),
-        };
-        assert_eq!(
-            sync_status_line(id, &release, true).as_deref(),
-            Some("✓ mesa-git: release moved 1.0-1 → 1.0-2\n")
-        );
-        // The loud classes keep their own note — no duplicate line.
-        let loud = SyncOutcome::QueryFailed {
-            message: "provider outage".to_string(),
-        };
-        assert!(sync_status_line(id, &loud, true).is_none());
-        assert!(sync_status_line(id, &loud, false).is_none());
+        assert_eq!(staged, pkgbuild);
     }
 
     /// Split-output pin (rule 25(d), §E.3 gap-G1 `<consumer-id>`): the
@@ -1493,6 +1358,7 @@ mod tests {
             no_sync: true,
             notes: Vec::new(),
             srcdest: None,
+            workspace: None,
             catalog: Default::default(),
             external: Default::default(),
             pacman_conf: None,

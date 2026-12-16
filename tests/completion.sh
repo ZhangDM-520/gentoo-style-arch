@@ -158,7 +158,7 @@ printf 'zlib-fixture\n' >"$ws/config/sets/deskworld"
     # A workspace whose topology is unreadable is the same answer: silent.
     broken=$fixture/broken
     make_workspace "$broken"
-    printf 'not-a-record\n' >>"$broken/config/topology.conf"
+    printf 'not-a-record\n' >>"$broken/config/recipe-store.toml"
     complete_at "$broken" -S ""
     ((FIXTURE_RC == 0)) ||
         fail "5: a corrupt topology must still exit 0, got $FIXTURE_RC: $FIXTURE_OUTPUT"

@@ -221,6 +221,7 @@ codec_roundtrip() {
     export GSA_FAKE_SPAWN_LOG="$fixture/cone/spawn.log"
     export GSA_FAKE_FAIL_PACKAGE=a
 
+    fixture_owners "$fixture/cone/state"
     run_engine "$ws" -B --state-dir "$fixture/cone/state" a u
     {
         echo "$FIXTURE_OUTPUT"
@@ -309,6 +310,7 @@ codec_roundtrip() {
     # one lane serialises dispatch: the first failure is the only dispatch
     export GSA_LANES=1
 
+    fixture_owners "$fixture/failfast/state"
     run_engine "$ws" -B --state-dir "$fixture/failfast/state" --fail-fast a u
     {
         echo "$FIXTURE_OUTPUT"
@@ -363,6 +365,7 @@ codec_roundtrip() {
     for policy in cone-stop fail-fast; do
         flags=()
         [ "$policy" = "fail-fast" ] && flags=(--fail-fast)
+        fixture_owners "$fixture/defer/state-$policy"
         run_engine "$ws" -B --state-dir "$fixture/defer/state-$policy" ${flags[@]+"${flags[@]}"} a u
         {
             echo "$FIXTURE_OUTPUT"

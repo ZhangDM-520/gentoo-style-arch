@@ -101,190 +101,71 @@ pub fn help_text() -> String {
     help::render()
 }
 
-/// The recipe workspace of a run (docs/plans/plan-gsa-isolation.md W3). Resolution:
-/// 1. `project` from the gsa.conf layers (dev/deployment override);
-/// 2. the cwd walk — deprecated (fixtures and dev checkouts still use it;
-///    a TTY run notes the deprecation, pipes stay byte-stable);
-/// 3. the canonical store — the build user's working copy at
-///    `recipe_root` (`GSA_RECIPES_DIR` > `recipe_dir` > the build user's
-///    `~/.local/share/gsa/recipes`), fetched by `gsa -Sy` or — for
-///    mutating runs — on demand. A legacy `<state>/recipes` is migrated
-///    into place on sight (gsa_state::recipes::ensure_store).
-/// `fetch` enables that on-demand store fetch; read paths pass `false`.
-/// Read-path root discovery. The `--state-dir` tier must reach the
-/// recipe-store fallback too (E1: the full precedence chain in EVERY verb) —
-/// a `--state-dir`'d query must read one state tree, not two.
-///
-/// A BROKEN config is surfaced, never folded into "no workspace": discarding
-/// the parse error answered a typo'd `gsa.conf` key with "(missing
-/// config/topology.conf)" and sent the reader after a file that was never the
-/// problem (blind review, 2026-11-11).
-fn find_root(state_flag: Option<&str>) -> Result<PathBuf, RootFailure> {
-    resolve_root(false, state_flag)
-}
-
-/// The optional shape, for a seam where "no workspace reachable" is a legal
-/// answer (an optional side-car view) — never for an entry point that must
-/// name its failure.
-fn find_root_opt(state_flag: Option<&str>) -> Option<PathBuf> {
-    find_root(state_flag).ok()
-}
-
-/// Workspace discovery for a READ-ONLY seam (completion, contract §D.1): the
-/// same ladder as `resolve_root` minus every side effect. `ensure_store`
-/// migrates a legacy `<state>/recipes` (a move, a chown, a note on stderr);
-/// a TAB may not do any of that, so this rung simply asks whether the
-/// resolved store already holds a topology.
-pub(crate) fn resolve_root_readonly() -> Option<PathBuf> {
-    let cfg = gsa_model::config::load().ok()?;
-    if let Some(project) = &cfg.project {
-        return Some(project.clone());
-    }
-    if let Some(root) = cwd_workspace() {
-        return Some(root);
-    }
-    let store = gsa_state::recipes::store_dir().ok()?;
-    gsa_model::config::is_recipe_store(&store).then_some(store)
-}
-
-/// Why workspace discovery failed.
+/// Only development workspaces have a local root. Remote catalogs stage
+/// selected recipes later, after selection and privilege checks.
 pub(crate) enum RootFailure {
-    /// A usage-class failure the caller renders as rc 2.
     Usage(String),
-    /// No workspace exists yet (`config/topology.conf` missing): standalone `-U`
-    /// treats this as an empty workspace universe.
     NotFound(String),
-    /// Reaching the store means CREATING the state root, and that is root's
-    /// work. A first run used to die here with a raw
-    /// `cannot create /var/lib/gsa: Permission denied` (rc 2) BEFORE the
-    /// privilege gate could say "rerun as sudo" (blind review, 2026-11-11):
-    /// the caller answers through the gate instead.
-    NeedsRoot,
 }
 
 impl RootFailure {
-    /// The usage-class message. A READ path that cannot create the root
-    /// simply has no store yet — the hint, never an EACCES.
     fn message(self) -> String {
         match self {
-            RootFailure::Usage(message) | RootFailure::NotFound(message) => message,
-            RootFailure::NeedsRoot => format!(
-                "cannot find a recipe workspace: {} (missing config/recipe-store.toml or config/topology.conf)",
-                gsa_model::config::WORKSPACE_HINT
-            ),
+            Self::Usage(message) | Self::NotFound(message) => message,
         }
     }
 }
 
-pub(crate) fn resolve_root(fetch: bool, state_flag: Option<&str>) -> Result<PathBuf, RootFailure> {
+fn find_root_opt(_state_flag: Option<&str>) -> Option<PathBuf> {
+    resolve_root_readonly()
+}
+
+pub(crate) fn resolve_root_readonly() -> Option<PathBuf> {
+    resolve_root().ok()
+}
+
+pub(crate) fn resolve_root() -> Result<PathBuf, RootFailure> {
     let cfg = gsa_model::config::load().map_err(RootFailure::Usage)?;
-    if let Some(project) = &cfg.project {
-        return Ok(project.clone());
-    }
-    if let Some(root) = cwd_workspace() {
-        // Demoted, not removed (plan W3): cwd discovery stays for the
-        // fixture battery and dev checkouts. The note is TTY-only —
-        // fixtures capture combined output and assert on its text.
-        use std::io::IsTerminal;
-        if std::io::stderr().is_terminal() {
-            eprintln!(
-                "gsa: note: workspace discovered from cwd (deprecated) — set `project` in gsa.conf to explicitly select a workspace"
-            );
-        }
-        return Ok(root);
-    }
-    let state = gsa_model::config::resolve_state_dir(state_flag).map_err(RootFailure::Usage)?;
-    // The FIRST privileged act of a first run is creating the state root,
-    // and an unprivileged run used to die there with a raw EACCES (rc 2)
-    // before the privilege gate could answer (§B.10: unprivileged → early
-    // refusal, rc 3). Probe with the real operation: a writable root (a
-    // custom `--state-dir` under the user's home) is no privilege problem at
-    // all, and a successful probe is the creation the fetch needs anyway.
-    if fetch && gsa_model::privilege::effective_uid() != 0 {
-        if let Err(error) = std::fs::create_dir_all(&state) {
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return Err(RootFailure::NeedsRoot);
-            }
-        }
-    }
-    let (store, note) = gsa_state::recipes::ensure_store(&state).map_err(RootFailure::Usage)?;
-    if let Some(note) = note {
-        eprintln!("gsa: note: {note}");
-    }
-    if gsa_model::config::is_recipe_store(&store) {
-        return Ok(store);
-    }
-    if fetch {
-        let url = cfg
-            .recipe_url
-            .clone()
-            .unwrap_or_else(|| gsa_model::config::DEFAULT_RECIPE_URL.to_string());
-        let (store, head) = gsa_state::recipes::fetch(&state, &url).map_err(RootFailure::Usage)?;
-        eprintln!("gsa: recipe store fetched: {} at {head}", store.display());
-        return Ok(store);
-    }
-    Err(RootFailure::NotFound(format!(
-        "cannot find a recipe workspace: {} (missing config/recipe-store.toml or config/topology.conf)",
-        gsa_model::config::WORKSPACE_HINT
-    )))
+    cfg.project.or_else(cwd_workspace).ok_or_else(|| {
+        RootFailure::NotFound(format!(
+            "cannot find a recipe workspace: {} (missing config/recipe-store.toml)",
+            gsa_model::config::WORKSPACE_HINT
+        ))
+    })
 }
 
-/// The pre-W3 discovery: walk up from the current directory until
-/// a recipe-store marker or legacy topology file is found.
 fn cwd_workspace() -> Option<PathBuf> {
     gsa_model::config::find_root(&std::env::current_dir().ok()?)
 }
 
-/// The workspace a run operates on: the staged standalone workspace when
-/// `standalone::apply` staged one (docs/plans/plan-gsa-isolation.md W4), else the
-/// normal discovery with its on-demand store fetch.
-pub(crate) fn resolve_workspace(inv: &Invocation, err: &mut dyn Write) -> Result<PathBuf, Exit> {
-    let resolved = match &inv.standalone_root {
-        Some(root) => return Ok(root.clone()),
-        None => resolve_root(true, inv.state_dir.as_deref()),
-    };
-    match resolved {
-        Ok(root) => Ok(root),
-        Err(RootFailure::Usage(message) | RootFailure::NotFound(message)) => {
-            Err(Exit::Usage(message))
-        }
-        // The first mutating act is creating the state root; ask the ONE
-        // privilege seam for its wording and rc (`-S` unprivileged must be
-        // the documented rc 3 refusal, not a raw EACCES). A read-only
-        // invocation never reaches here (it passes `fetch: false`).
-        Err(RootFailure::NeedsRoot) => Err(crate::privilege_gate(
-            &inv.spelling(),
-            Privilege::Root {
-                needs_build_user: false,
-            },
-            true,
-            err,
-        )
-        .unwrap_or_else(|| {
-            Exit::Usage(format!(
-                "cannot find a recipe workspace: {} (missing config/recipe-store.toml or config/topology.conf)",
-                gsa_model::config::WORKSPACE_HINT
-            ))
-        })),
-    }
-}
-
-/// The workspace of a run that may MUTATE: a mutating run reaches the
-/// recipe store on demand (fetch: true), a `--dry-run` never does — a dry run
-/// that cloned the store or created the state root was the surprise
-/// (round-2 audit, F-R2-C-01). A missing workspace on the dry path is the
-/// usage-class hint, not an EACCES.
-pub(crate) fn resolve_workspace_for_run(
-    inv: &Invocation,
-    err: &mut dyn Write,
-) -> Result<PathBuf, Exit> {
-    if !inv.dry_run {
-        return resolve_workspace(inv, err);
-    }
+pub(crate) fn resolve_workspace(inv: &Invocation) -> Result<PathBuf, Exit> {
     if let Some(root) = &inv.standalone_root {
         return Ok(root.clone());
     }
-    resolve_root(false, inv.state_dir.as_deref()).map_err(|failure| Exit::Usage(failure.message()))
+    resolve_root().map_err(|failure| Exit::Usage(failure.message()))
+}
+
+fn check_checkout_inputs(inv: &Invocation) -> Result<(), String> {
+    use gsa_model::config::{self, LEGACY_HINT};
+    if std::env::var_os("GSA_RECIPES_DIR").is_some_and(|s| !s.is_empty()) {
+        return Err(format!("GSA_RECIPES_DIR: {LEGACY_HINT}"));
+    }
+    let state = config::resolve_state_dir(inv.state_dir.as_deref())?;
+    for path in [
+        state.join("recipes"),
+        config::build_user_home()?.join(".local/share/gsa/recipes"),
+    ] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Err(format!("{}: {LEGACY_HINT}", path.display())),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 fn sync_pacman(inv: &Invocation, err: &mut dyn Write) -> i32 {
@@ -371,10 +252,10 @@ fn classify(inv: &Invocation) -> Disposition {
         // composite is chosen BY the family — so a fetch that ignored the
         // family fetched under a different configuration than the build that
         // follows it (I1-ren-2).
-        vec!["--state-dir", "--toolchain"]
+        vec!["--state-dir", "--toolchain", "--config", "--aur-pin"]
     } else if is_sync_pass {
         vec!["--config"]
-    } else if inv.family == Family::Q && inv.action == Some('d') {
+    } else if inv.family == Family::Q && matches!(inv.action, Some('d' | 'u')) {
         vec!["--state-dir", "--config"]
     } else if is_state_query {
         vec!["--state-dir"]
@@ -511,8 +392,10 @@ fn classify(inv: &Invocation) -> Disposition {
     // from repo archives; `-U` already takes archives as targets and
     // `-Su`/`-Syu` compute their own stale set (a named member there would
     // resolve and then transact nothing — blind review 2026-11-20).
-    if !inv.aur_pins.is_empty() && !(inv.family == Family::S && inv.action.is_none()) {
-        return Disposition::Bad("--aur-pin applies only to -S and its dry run".into());
+    if !inv.aur_pins.is_empty()
+        && !(inv.family == Family::S && matches!(inv.action, None | Some('w')))
+    {
+        return Disposition::Bad("--aur-pin applies only to -S and -Sw".into());
     }
     if !inv.with.is_empty() && !matches!(command, Command::BuildInstall | Command::Plan) {
         return Disposition::Bad(
@@ -742,16 +625,59 @@ fn execute(
         }
         return Ok(RC_OK);
     }
+    if matches!(command, Command::QueryAbi | Command::QueryInfo) {
+        no_ranges(inv)?;
+        if inv.targets.is_empty() {
+            return Err(cmd_error("requires at least one reference".to_owned()));
+        }
+    }
+    // Local database and archive queries also work before the first catalog fetch.
+    let index = match command {
+        Command::QueryList => {
+            return query::query_list(inv, out)
+                .map(|_| RC_OK)
+                .map_err(cmd_error)
+        }
+        Command::QuerySearch => {
+            return query::query_search(inv, out)
+                .map(|_| RC_OK)
+                .map_err(cmd_error)
+        }
+        Command::QueryRevdep => {
+            return query::query_revdep(inv, out, err)
+                .map(|_| RC_OK)
+                .map_err(cmd_error)
+        }
+        Command::QueryProbe => {
+            return query::query_probe(inv, out, err)
+                .map(|clean| i32::from(!clean))
+                .map_err(cmd_error)
+        }
+        Command::QueryBinpkg => {
+            let index = query::binpkg_index(inv).map_err(cmd_error)?;
+            if query::query_binpkg(&index, None, inv, out, err).map_err(cmd_error)? {
+                return Ok(RC_OK);
+            }
+            Some(index)
+        }
+        _ => None,
+    };
     let external_plan =
         command == Command::Plan && inv.family == Family::S && inv.standalone_root.is_none();
     let catalog = if inv.standalone_root.is_none()
         && matches!(
             command,
-            Command::Topology | Command::List | Command::QueryGroups | Command::Plan
+            Command::Topology
+                | Command::List
+                | Command::QueryGroups
+                | Command::QueryInfo
+                | Command::QueryAbi
+                | Command::QueryBinpkg
+                | Command::QueryUpdates
+                | Command::Plan
         ) {
-        gsa_model::config::load()
+        crate::catalog::manifest_url()
             .map_err(cmd_error)?
-            .recipe_manifest_url
             .map(|url| {
                 if external_plan
                     || gsa_model::privilege::effective_uid() == 0
@@ -770,30 +696,26 @@ fn execute(
     let root = if catalog.is_some() {
         // Catalog-backed reports use metadata only.
         std::path::PathBuf::new()
-    } else if external_plan && external::can_start_without_store(inv) {
-        resolve_root_readonly().unwrap_or_default()
     } else {
-        match &inv.standalone_root {
-            Some(root) => root.clone(),
-            None => find_root(inv.state_dir.as_deref()).map_err(|e| cmd_error(e.message()))?,
-        }
+        resolve_workspace(inv)?
     };
     let mut project = match &catalog {
         Some(catalog) => catalog.project(&root).map_err(cmd_error)?,
-        None if root.as_os_str().is_empty() => external::empty_project(),
         None => load_project(&root).map_err(|e| cmd_error(e.to_string()))?,
     };
     if external_plan {
         let mut invocation = inv.clone();
         let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
-        let external = external::plan_project(
+        let mut external = external::plan_project(
             &project,
             &root,
             catalog.as_ref(),
             &user_sets,
             &mut invocation,
+            &Default::default(),
+            err,
         )
-        .map_err(cmd_error)?;
+        .map_err(|error| error.0)?;
         external.topology(&mut project).map_err(cmd_error)?;
         let graph = Graph::build(&project.topology.records)
             .map_err(|error| cmd_error(error.to_string()))?;
@@ -806,10 +728,10 @@ fn execute(
             db: &db,
             user_sets,
         };
-        return build::plan_only(&ctx, &invocation, &project, &root, &external, out, err);
+        return build::plan_only(&ctx, &invocation, &project, &root, &mut external, out, err);
     }
     let graph = Graph::build(&project.topology.records)
-        .map_err(|e| cmd_error(format!("config/topology.conf: {e}")))?;
+        .map_err(|e| cmd_error(format!("recipe topology: {e}")))?;
 
     if command == Command::Topology {
         let ctx = Ctx {
@@ -839,6 +761,10 @@ fn execute(
         | Command::QueryFiles
         | Command::QueryOwner
         | Command::QueryDependencies
+        | Command::QueryList
+        | Command::QuerySearch
+        | Command::QueryRevdep
+        | Command::QueryProbe
         | Command::Build
         | Command::BuildInstall
         | Command::Fetch
@@ -874,17 +800,8 @@ fn execute(
                 let (world, installed) = if inv.leaf {
                     (None, gsa_install::LocalDb::default())
                 } else {
-                    match crate::world::load_local(inv) {
-                        Ok(local) => match crate::world::completeness_error(&local) {
-                            Some(message) => {
-                                world_error = Some(message);
-                                (None, local)
-                            }
-                            None => (
-                                Some(crate::world::InstalledWorld::from_db(&graph, &db, &local)),
-                                local,
-                            ),
-                        },
+                    match crate::world::InstalledWorld::load(inv, &graph, &db) {
+                        Ok((world, local)) => (Some(world), local),
                         Err(message) => {
                             world_error = Some(message);
                             (None, gsa_install::LocalDb::default())
@@ -945,38 +862,47 @@ fn execute(
                 render::render_groups(&ctx, &inv.targets).map_err(|e| cmd_error(e.to_string()))?;
             let _ = write!(out, "{text}");
         }
-        Command::QueryList => {
-            query::query_list(inv, out).map_err(cmd_error)?;
-        }
+
         Command::QueryInfo => {
             query::query_info(&ctx, inv, out, err).map_err(cmd_error)?;
         }
-        Command::QuerySearch => {
-            query::query_search(inv, out).map_err(cmd_error)?;
-        }
+
         Command::QueryUpdates => {
-            query::query_updates(&ctx, &root, inv, out).map_err(cmd_error)?;
+            query::query_owned_updates(catalog.as_ref(), &ctx, inv, out, err).map_err(cmd_error)?;
         }
         Command::QueryBinpkg => {
-            query::query_binpkg(&ctx, inv, out, err).map_err(cmd_error)?;
+            query::query_binpkg(
+                index.as_ref().expect("loaded binpkg index"),
+                Some(&ctx),
+                inv,
+                out,
+                err,
+            )
+            .map_err(cmd_error)?;
         }
-        Command::QueryProbe => {
-            // A probe answers with its rc: 0 every archive agrees, 1 a
-            // finding (the `--local-db-check health` shape).
-            if !query::query_probe(inv, out, err).map_err(cmd_error)? {
-                return Ok(1);
-            }
-        }
+
         Command::QueryAbi => {
             no_ranges(inv)?;
-            query::query_abi(&ctx, inv, out, err).map_err(cmd_error)?;
+            query::query_abi(
+                catalog.is_none().then_some(root.as_path()),
+                &ctx,
+                inv,
+                out,
+                err,
+            )
+            .map_err(cmd_error)?;
         }
-        Command::QueryRevdep => {
-            query::query_revdep(inv, out, err).map_err(cmd_error)?;
-        }
+
         Command::Plan => {
-            return match build::plan_only(&ctx, inv, &project, &root, &Default::default(), out, err)
-            {
+            return match build::plan_only(
+                &ctx,
+                inv,
+                &project,
+                &root,
+                &mut Default::default(),
+                out,
+                err,
+            ) {
                 Ok(rc) => Ok(rc),
                 Err(exit) => Ok(exit.render(err)),
             };
@@ -1291,6 +1217,20 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 RC_USAGE
             }
             Disposition::Run(command) => {
+                if matches!(
+                    command,
+                    Command::Build
+                        | Command::BuildInstall
+                        | Command::Fetch
+                        | Command::Update
+                        | Command::Upgrade
+                        | Command::Plan
+                        | Command::QueryUpdates
+                ) {
+                    if let Err(error) = check_checkout_inputs(&inv) {
+                        return Exit::Usage(error).render(err);
+                    }
+                }
                 // Standalone targets (docs/plans/plan-gsa-isolation.md W4): stage the
                 // shared recipe(s) and rewrite the selection to the staged
                 // ids BEFORE dispatch. An ephemeral staging area (a dry run,
@@ -1485,7 +1425,7 @@ mod tests {
         };
         assert!(
             matches!(classify(&inv), Disposition::Bad(_)),
-            "-Sy has no dry form (recipe rewrites left uncommitted)"
+            "-Sy has no dry form (pacman database refresh)"
         );
     }
 

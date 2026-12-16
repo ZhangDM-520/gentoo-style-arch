@@ -89,7 +89,6 @@ pub fn scratch_dir(name: &str) -> PathBuf {
 pub struct Fixture {
     pub root: PathBuf,
     pub state_dir: PathBuf,
-    topology: Vec<String>,
 }
 
 impl Fixture {
@@ -121,11 +120,8 @@ impl Fixture {
             ),
         )
         .unwrap();
-        Fixture {
-            root,
-            state_dir,
-            topology: Vec::new(),
-        }
+        std::fs::write(root.join("config/recipe-store.toml"), "version = 1\n").unwrap();
+        Fixture { root, state_dir }
     }
 
     /// Add one recipe (`packages/<cat>/<id>`): a `PKGBUILD` stub, the given
@@ -138,13 +134,26 @@ impl Fixture {
         edges: &str,
         srcinfo: &str,
     ) -> PathBuf {
-        let rel = format!("packages/{cat}/{id}");
+        let rel = Path::new("packages").join(cat).join(id);
         let dir = self.root.join(&rel);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("PKGBUILD"), format!("# fixture stub {id}\n")).unwrap();
         std::fs::write(dir.join(".SRCINFO"), srcinfo).unwrap();
-        self.topology.push(format!("{id}|{rel}|{groups}|{edges}"));
-        self.write_topology();
+        let list = |s: &str| {
+            s.split(',')
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(
+            dir.join("gsa.toml"),
+            format!(
+                "id = {id:?}\ngroups = {:?}\ndepends = {:?}\n",
+                list(groups),
+                list(edges)
+            ),
+        )
+        .unwrap();
         dir
     }
 
@@ -153,15 +162,6 @@ impl Fixture {
     pub fn write_pkgbuild(&self, id: &str, cat: &str, text: &str) {
         let dir = self.root.join("packages").join(cat).join(id);
         std::fs::write(dir.join("PKGBUILD"), text).unwrap();
-    }
-
-    fn write_topology(&self) {
-        let mut body = String::new();
-        for line in &self.topology {
-            body.push_str(line);
-            body.push('\n');
-        }
-        std::fs::write(self.root.join("config").join("topology.conf"), body).unwrap();
     }
 
     /// A committed `config/sets/<name>` file (the read-only source).

@@ -311,7 +311,7 @@ done
 
 # …and a `linux-tools`-SHAPED userspace name is NOT kernel-class (S2: the
 # old `linux-*` wildcard swallowed real userspace payloads — perf and
-# turbostat live in linux-tools, config/topology.conf:91): its fatal payload
+# turbostat live in linux-tools, the linux-tools recipe): its fatal payload
 # must abort exactly like any userspace package.
 tar --zstd -cf "$tmp/cache/linux-tools-1.0-1-any.pkg.tar.zst" -C "$tmp/b" .
 status=0

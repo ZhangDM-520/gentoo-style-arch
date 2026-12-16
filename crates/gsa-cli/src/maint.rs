@@ -299,7 +299,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         let conf = inv.config.as_deref().map(std::path::Path::new);
         let root = gsa_install::pacman_db_root_for(conf).map_err(cmd_error)?;
         let result = mutating_rows(&state, inv, out, err, "ownership", |apply| {
-            let changes = gsa_install::managed::refresh(&state, &root, Vec::new(), "", apply)?;
+            let changes = gsa_install::managed::refresh(&state, &root, apply)?;
             let rows = if changes.is_empty() {
                 vec![Row::new(
                     "ownership",
@@ -322,8 +322,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         ));
     }
 
-    // A REPORT-ONLY maintain verb never fetches the recipe store: `gsa -Sy`
-    // is the one refresh, and a first-run `-Ma` used to clone the whole
+    // A REPORT-ONLY maintain verb never fetches the recipe store. A first-run `-Ma` used to clone the whole
     // repository from the network and then die on the unwritable
     // `recipes.last-fetch` stamp — a permission failure wearing a usage
     // error's rc (2026-11-11 blind review). Read-only resolution answers the
@@ -336,7 +335,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     // (round-2 audit, F-R2-C-02).
     let ro_probe = match &inv.standalone_root {
         Some(root) => Ok(root.clone()),
-        None => crate::resolve_root(false, inv.state_dir.as_deref()),
+        None => crate::resolve_root(),
     };
     if read_only {
         let root = ro_probe.map_err(|e| Exit::Usage(e.message()))?;
@@ -344,7 +343,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     } else if let Ok(root) = ro_probe {
         let project = load_project(&root).map_err(|error| cmd_error(error.to_string()))?;
         let graph = gsa_graph::Graph::build(&project.topology.records)
-            .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
+            .map_err(|error| Exit::Usage(format!("recipe workspace: {error}")))?;
         let db =
             RecipeDb::load(&root, graph.records()).map_err(|error| cmd_error(error.to_string()))?;
         let sel_ctx = Ctx {
@@ -367,11 +366,11 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
 
     let root = match preloaded {
         Some(root) => root,
-        None => crate::resolve_workspace(inv, err)?,
+        None => crate::resolve_workspace(inv)?,
     };
     let project = load_project(&root).map_err(|error| cmd_error(error.to_string()))?;
     let graph = gsa_graph::Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("config/topology.conf: {error}")))?;
+        .map_err(|error| Exit::Usage(format!("recipe workspace: {error}")))?;
     let db =
         RecipeDb::load(&root, graph.records()).map_err(|error| cmd_error(error.to_string()))?;
 

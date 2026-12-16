@@ -36,6 +36,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/fixture-lib.bash"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/rr-v2.bash"
 
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/gsa-anchor-defer.XXXXXX")
+# These archive assertions use the sibling cache selected by rr2_engine_argv.
+unset GSA_BUILD_DIR
 trap '/usr/bin/sudo -n rm -rf -- "$fixture" 2>/dev/null || rm -rf -- "$fixture" 2>/dev/null || true' EXIT
 
 fail() {
@@ -123,7 +125,7 @@ set -eu
 id=$(basename "$PWD")
 printf '%s\n' "$id" >>"$GSA_FAKE_DIR/makepkg_calls"
 if [ "${GSA_FAKE_DEFER_PACKAGE:-}" = "$id" ]; then exit 99; fi
-: >"$PWD/$id-1.0.0-1-any.pkg.tar.zst"
+: >"${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst"
 exit 0
 EOF
 chmod +x "$ws/bin/makepkg"
@@ -160,7 +162,7 @@ expected=$(printf '%s\n' "$rows" | expected_rc cone-stop 0)
 if grep < <(printf '%s\n' "$rows" | awk '$2 == "failed"') -q .; then
     fail "the deferral run recorded a failed row — a deferral never fails the run (§I.3):" "$fixture/output.txt"
 fi
-if [ -e "$ws/packages/a-stable/a-stable-1.0.0-1-any.pkg.tar.zst" ]; then
+if [ -e "$ws/../.rr2-build/pkgs/a-stable-1.0.0-1-any.pkg.tar.zst" ]; then
     fail "the deferred recipe produced an archive although its build never completed:" "$fixture/output.txt"
 fi
 [ -f "$ws/packages/a-stable/PKGBUILD" ] \
@@ -186,7 +188,7 @@ fi
 # 4. THE POINT: the rest of the dispatch continued — c-plain built.
 grep -qx 'c-plain' "$ws/fake/makepkg_calls" 2>/dev/null \
     || fail "c-plain was never built — one deferred recipe stopped the dispatch:" "$fixture/output.txt"
-[ -f "$ws/packages/c-plain/c-plain-1.0.0-1-any.pkg.tar.zst" ] \
+[ -f "$ws/../.rr2-build/pkgs/c-plain-1.0.0-1-any.pkg.tar.zst" ] \
     || fail "c-plain reports built but produced no archive:" "$fixture/output.txt"
 [ "$(rr2_outcome c-plain status <<<"$FIXTURE_OUTPUT")" = "succeeded" ] \
     || fail "unrelated package c-plain did not run to completion:" "$fixture/output.txt"
@@ -246,7 +248,7 @@ esac
 set -eu
 id=$(basename "$PWD")
 printf '%s\n' "$id" >>"$GSA_FAKE_DIR/makepkg_calls"
-: >"$PWD/$id-1.0.0-1-any.pkg.tar.zst"
+: >"${PKGDEST:?}/$id-1.0.0-1-any.pkg.tar.zst"
 exit 0
 MK
     chmod +x "$ws/bin/makepkg"

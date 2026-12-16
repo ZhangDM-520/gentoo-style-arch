@@ -95,19 +95,19 @@ gsa_bin="$GSA_TEST_GSA_BIN"
 export GSA_TEST_ENGINE=gsa
 export GSA_TEST_GSA_BIN="$gsa_bin"
 
-# ─── Phase A workspace: the core member mid-list (records: n1..n4, then c1) ─
+# ─── Phase A workspace: the core member mid-list (records: n1..n4, then n3-core) ─
 make_workspace "$fixture" auto auto xhigh
 
-# n1..n4 are ordinary members; c1 is a core member that is also in git, which
+# n1..n4 are ordinary members; n3-core is a core member that is also in git, which
 # mirrors the real vocabulary (autofdo-git and libclc-git are packages/git
 # recipes that are core members).
 normal_ids=(n1 n2 n3 n4)
-core_id=c1
-selection=(n1 n2 n3 c1 n4)
+core_id=n3-core
+selection=(n1 n2 n3 n3-core n4)
 for id in "${normal_ids[@]}" "$core_id"; do
     add_package "$fixture" "$id" "$gsa_meta_any"
 done
-# c1 is in git AND core: group membership is the record's comma-joined field.
+# n3-core is in git AND core: group membership is the record's comma-joined field.
 set_topology_record "$fixture" "$core_id" 'git,core' ''
 
 # Each stub records when it started and stopped, plus the per-lane budget and
@@ -139,7 +139,7 @@ n1 0.5
 n2 2.5
 n3 2.5
 n4 0.5
-c1 0.5
+n3-core 0.5
 EOF
 
 # Reconstructs concurrency from the stub's own timestamps. RECORDED is how
@@ -303,6 +303,7 @@ fi
 # order, so this phase gets its own workspace whose records put the core
 # member first — phase A needs the opposite order to make "held back" mean
 # anything.
+core_id=c1
 ws_b="$fixture/ws-b"
 make_workspace "$ws_b" auto auto xhigh
 add_package "$ws_b" "$core_id" "$gsa_meta_any"

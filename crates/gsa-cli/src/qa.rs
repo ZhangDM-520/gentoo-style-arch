@@ -47,24 +47,21 @@ fn run_qa_check_inner(
     out: &mut dyn Write,
     _err: &mut dyn Write,
 ) -> Result<i32, Exit> {
-    // `--state-dir PATH` is the §J.3 modifier this seam accepts (the same
-    // strip as `--local-db-check`): the state tier must reach root discovery
-    // too (E1 — one state tree per invocation).
+    // Strip the accepted state modifier before passing positional arguments.
     let mut positional: Vec<String> = Vec::with_capacity(args.len());
-    let mut state_flag: Option<&str> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--state-dir" {
-            state_flag = iter.next().map(String::as_str);
+            iter.next();
             continue;
         }
         positional.push(arg.clone());
     }
     let args: &[String] = &positional;
-    let root = crate::find_root(state_flag).map_err(|failure| Exit::Usage(failure.message()))?;
+    let root = crate::resolve_root().map_err(crate::RootFailure::message);
     Ok(gsa_qa::seam::run_qa_check(
         args,
-        &root,
+        root.as_deref().map_err(String::as_str),
         &installed_view_for(None),
         out,
         _err,
