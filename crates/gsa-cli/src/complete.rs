@@ -2,7 +2,7 @@
 //! `--print-completion` wrappers.
 //!
 //! The grammar lives in `args` (`FLAGS`, `ACTIONS`, `Family`), the names live
-//! in the topology, and this module only maps a position to candidates. The
+//! in the topology, local DB and binpkg index. This module only maps a position to candidates. The
 //! three wrapper texts are constants here for the same reason the makepkg
 //! bodies are: a shipped file that restates the grammar could drift from the
 //! binary, so the wrapper asks the binary instead.
@@ -34,24 +34,6 @@ pub enum Answer {
 pub struct Names {
     pub ids: Vec<String>,
     pub sets: Vec<String>,
-}
-
-impl Names {
-    fn complete(&self, partial: &str, out: &mut Vec<(String, String)>, namespace: bool) {
-        for id in &self.ids {
-            if id.starts_with(partial) {
-                out.push((id.clone(), String::new()));
-            }
-        }
-        if namespace {
-            for set in &self.sets {
-                let token = format!("@{set}");
-                if token.starts_with(partial) && !out.iter().any(|(value, _)| value == &token) {
-                    out.push((token, format!("set {set}")));
-                }
-            }
-        }
-    }
 }
 
 /// The families, in contract order, with their `--help` one-liners.
@@ -208,6 +190,38 @@ fn cluster_extensions(family: Family, partial: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Query hints use pacman's displayed versions or the last retained
+/// registration per recipe. An installed name wins a catalog collision.
+fn query_packages(
+    inv: &crate::args::Invocation,
+    partial: &str,
+    names: impl FnOnce() -> Names,
+) -> Answer {
+    let mut versions = if inv.action == Some('b') {
+        crate::query::binpkg_index(inv)
+            .into_iter()
+            .flat_map(|index| index.rows)
+            .map(|row| (row.recipe_id, row.version))
+            .collect()
+    } else {
+        let conf = inv.config.as_deref().map(std::path::Path::new);
+        gsa_install::pacman_db_root_for(conf)
+            .map(|root| gsa_install::localdb::installed_versions(&root))
+            .unwrap_or_default()
+    };
+    if inv.action == Some('i') {
+        for id in names().ids {
+            versions.entry(id).or_default();
+        }
+    }
+    Answer::Values(
+        versions
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(partial) && !name.starts_with('-'))
+            .collect(),
+    )
+}
+
 /// The answer for one position.
 ///
 /// `names` is a closure so a flag position never pays for a store read.
@@ -278,19 +292,49 @@ pub fn answer(words: &[String], names: impl FnOnce() -> Names) -> Answer {
     // §D.1): the shell owns them, so never offer recipe ids or group names —
     // a filename may legally begin with `@`, so this has to precede the
     // group branch.
-    if family == Some(Family::Q) && matches!(action_in(preceding), Some('p' | 'o')) {
+    if family == Some(Family::Q) && matches!(action, Some('p' | 'o')) {
         return Answer::Files;
     }
 
-    if partial.starts_with('@') {
-        let mut out: Vec<(String, String)> = gsa_model::Group::ROSTER
-            .into_iter()
-            .map(|group| (format!("@{group}"), format!("group {group}")))
-            .filter(|(value, _): &(String, String)| value.starts_with(partial))
-            .collect();
-        names().complete(partial, &mut out, true);
-        out.retain(|(value, _)| value.starts_with(partial) && !value.is_empty());
-        return Answer::Values(out);
+    let groups = family == Some(Family::Q) && action == Some('g');
+    if family == Some(Family::Q) && !partial.starts_with('-') {
+        match action {
+            Some('a' | 'g') => {}
+            Some('i') if partial.starts_with('@') => {}
+            Some('i' | 'l' | 's' | 'd' | 'b') => {
+                let Ok(crate::args::Parsed::Invoke(inv)) = parse(preceding) else {
+                    return Answer::Values(Vec::new());
+                };
+                return query_packages(&inv, partial, names);
+            }
+            _ => return Answer::Values(Vec::new()),
+        }
+    }
+
+    if partial.starts_with('@') || (groups && !partial.starts_with('-')) {
+        let prefix = if partial.starts_with('@') { "@" } else { "" };
+        let mut out = std::collections::BTreeMap::new();
+        for group in gsa_model::Group::ROSTER {
+            out.insert(format!("{prefix}{group}"), format!("group {group}"));
+        }
+        let mut sets = names().sets;
+        if !groups {
+            sets.extend(
+                crate::select::load_user_sets_at(None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+        }
+        for set in sets {
+            out.entry(format!("{prefix}{set}"))
+                .or_insert_with(|| format!("set {set}"));
+        }
+        return Answer::Values(
+            out.into_iter()
+                .filter(|(name, _)| name.starts_with(partial))
+                .collect(),
+        );
     }
 
     // `--toolchain=gc`: the value rides in the same token as the flag, so a
@@ -342,9 +386,14 @@ pub fn answer(words: &[String], names: impl FnOnce() -> Names) -> Answer {
         return Answer::Files;
     }
 
-    let mut out: Vec<(String, String)> = Vec::new();
-    names().complete(partial, &mut out, false);
-    Answer::Values(out)
+    Answer::Values(
+        names()
+            .ids
+            .into_iter()
+            .filter(|id| id.starts_with(partial))
+            .map(|id| (id, String::new()))
+            .collect(),
+    )
 }
 
 /// The `--complete` seam: print the answer, always with rc 0.
@@ -355,6 +404,14 @@ pub fn run(words: &[String], out: &mut dyn Write) -> i32 {
         }
         Answer::Values(candidates) => {
             for (value, description) in candidates {
+                // A corrupt record must never inject a second field or candidate.
+                if value
+                    .chars()
+                    .chain(description.chars())
+                    .any(char::is_control)
+                {
+                    continue;
+                }
                 if description.is_empty() {
                     let _ = writeln!(out, "{value}");
                 } else {
@@ -387,9 +444,6 @@ fn load_names() -> Names {
                 names.sets.push(set.name.clone());
             }
         }
-    }
-    for (name, _) in crate::select::load_user_sets_at(None).unwrap_or_default() {
-        names.sets.push(name);
     }
     names.ids.sort();
     names.ids.dedup();
@@ -450,7 +504,7 @@ for _gsa_line in ${(f)_gsa_out}; do
     [[ -z $_gsa_line ]] && continue
     _gsa_candidates+=("${_gsa_line%%$'\t'*}")
     if [[ $_gsa_line == *$'\t'* ]]; then
-        _gsa_descriptions+=("${_gsa_line#*$'\t'}")
+        _gsa_descriptions+=("${_gsa_candidates[-1]} (${_gsa_line#*$'\t'})")
     else
         _gsa_descriptions+=("${_gsa_line%%$'\t'*}")
     fi
@@ -674,13 +728,32 @@ mod tests {
     }
 
     #[test]
-    fn unknown_text_falls_back_to_the_roster_it_knows() {
+    fn query_positions_use_their_own_namespace() {
+        for action in ["-Q", "-Qu", "-Qr", "-Qt"] {
+            for partial in ["", "@"] {
+                assert!(offered(answer(&words(&[action, partial]), || panic!(
+                    "unexpected lookup"
+                )))
+                .is_empty());
+            }
+        }
+        for prefix in ["desk", "@desk"] {
+            let group = answer(&words(&["-Qg", prefix]), || Names {
+                ids: vec!["desk-app".into()],
+                sets: vec!["desktop".into()],
+            });
+            assert_eq!(offered(group), vec![format!("{prefix}top")]);
+        }
+    }
+
+    #[test]
+    fn abi_uses_recipe_names() {
         let names = Names {
             ids: vec!["zlib-ng-git".to_string(), "zstd".to_string()],
             sets: Vec::new(),
         };
         assert_eq!(
-            offered(answer(&words(&["-Q", "z"]), || names)),
+            offered(answer(&words(&["-Qa", "z"]), || names)),
             vec!["zlib-ng-git", "zstd"]
         );
         // A family letter the grammar does not have cannot panic a TAB.

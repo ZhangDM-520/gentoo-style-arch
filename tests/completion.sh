@@ -149,7 +149,9 @@ printf 'zlib-fixture\n' >"$ws/config/sets/deskworld"
 (
     set -euo pipefail
     mkdir -p "$fixture/empty"
-    complete_at "$fixture/empty" -S ""
+    # Pin a missing local project so the production catalog cannot answer.
+    printf 'project = %s\n' "$fixture/empty" >"$fixture/missing.conf"
+    GSA_CONF="$fixture/missing.conf" complete_at "$fixture/empty" -S ""
     ((FIXTURE_RC == 0)) ||
         fail "5: no workspace must still exit 0 (fail-soft), got $FIXTURE_RC: $FIXTURE_OUTPUT"
     [[ -z $FIXTURE_OUTPUT ]] ||
@@ -256,6 +258,13 @@ printf 'zlib-fixture\n' >"$ws/config/sets/deskworld"
     bash -n "$fixture/wrapper.bash" || fail "7: the bash wrapper does not parse"
     if command -v zsh >/dev/null 2>&1; then
         zsh -n "$fixture/wrapper.zsh" || fail "7: the zsh wrapper does not parse"
+        zsh -f -c '
+            words=(gsa -Qi qt)
+            CURRENT=3
+            gsa() { printf "qt6-base\t6.12-1\n" }
+            compadd() { [[ ${(P)2} == "qt6-base (6.12-1)" && $4 == qt6-base ]] }
+            source "$1"
+        ' _ "$fixture/wrapper.zsh" || fail "7: zsh must display name and version but insert only name"
     else
         printf '7: SKIP zsh -n (zsh not installed)\n'
     fi

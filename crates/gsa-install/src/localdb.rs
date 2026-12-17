@@ -416,6 +416,24 @@ pub fn pacman_db_root_for(conf: Option<&Path>) -> Result<PathBuf, String> {
     Ok(PathBuf::from(text))
 }
 
+/// Best-effort completion hints only. Preserve pacman's displayed version
+/// and avoid reading file inventories or emitting diagnostics on every TAB.
+pub fn installed_versions(db_root: &Path) -> BTreeMap<String, String> {
+    let Ok(entries) = std::fs::read_dir(db_root.join("local")) else {
+        return BTreeMap::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let desc = std::fs::read_to_string(entry.path().join("desc")).ok()?;
+            let sections = parse_sections(&desc);
+            let name = first(&sections, "NAME")?;
+            let version = first(&sections, "VERSION")?;
+            Some((name, version))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +486,25 @@ mod tests {
             "the override steers the file-truth probe root"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_versions_preserves_display_versions_and_skips_bad_entries() {
+        let root = scratch("versions");
+        assert!(installed_versions(&root).is_empty());
+        let dir = write_entry(
+            &root,
+            "qt6-base-6.12-2",
+            "%NAME%\nqt6-base\n\n%VERSION%\n6.12-2\n",
+            "",
+        );
+        fs::remove_file(dir.join("files")).unwrap();
+        write_entry(&root, "bad", "%NAME%\nbad\n", "");
+        assert_eq!(
+            installed_versions(&root),
+            BTreeMap::from([("qt6-base".into(), "6.12-2".into())])
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

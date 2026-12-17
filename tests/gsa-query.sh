@@ -160,6 +160,20 @@ if [ -z "$only" ] || [ "$only" = a ]; then
         export PATH="$ws/bin:$PATH"
         write_index_row "$state" \
             '{"op":"row","recipe_id":"foo","pkgbase":"foo","pkgnames":["foo"],"version":"1.0-1","archive":"/x/foo-1.0-1-any.pkg.tar.zst","sha256":"00","size":1,"built_at":0,"abi_token":"tok-1","provides":[],"vcs_baseline":"abc123","instance":1}'
+        for action in -Qi -Ql -Qs -Qd; do
+            GSA_CONF="$conf" run_engine_user "$ws" --complete "$action" foo lo
+            [[ $FIXTURE_RC == 0 && $FIXTURE_OUTPUT == $'loose\t3.0-1' ]] ||
+                fail "$action installed-only completion: $FIXTURE_OUTPUT"
+        done
+        GSA_CONF="$conf" run_engine_user "$ws" --complete -Qi ""
+        [[ $FIXTURE_OUTPUT == $'bar\t2.0-1\nfoo\t1.0-1\nloose\t3.0-1\nnotinstalled' ]] ||
+            fail "-Qi merged candidates: $FIXTURE_OUTPUT"
+        GSA_CONF="$conf" run_engine_user "$ws" --complete -Qb --state-dir "$state" f
+        [[ $FIXTURE_OUTPUT == $'foo\t1.0-1' ]] || fail "-Qb retained version: $FIXTURE_OUTPUT"
+        write_index_row "$state" \
+            '{"op":"row","recipe_id":"bad","pkgbase":"bad","pkgnames":["bad"],"version":"1\tbad","archive":"/x/bad","sha256":"00","size":1,"built_at":0,"abi_token":"tok","provides":[],"vcs_baseline":"abc","instance":1}'
+        GSA_CONF="$conf" run_engine_user "$ws" --complete -Qb --state-dir "$state" ""
+        [[ $FIXTURE_OUTPUT == $'foo\t1.0-1' ]] || fail "unsafe completion wire: $FIXTURE_OUTPUT"
         GSA_CONF="$conf" GSA_STATE_DIR="$state" run_engine_user "$ws" -Q
         [ "$FIXTURE_RC" -eq 0 ] || fail "a: rc=$FIXTURE_RC want 0: $FIXTURE_OUTPUT"
         grep -Fx 'foo 0:1.0-1 abi=tok-1 built=1.0-1 instances=1' <<<"$FIXTURE_OUTPUT" >/dev/null \
