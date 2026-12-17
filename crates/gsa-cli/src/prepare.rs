@@ -40,7 +40,6 @@ use gsa_recipe::sync::{
     SyncReport, VersionProvider,
 };
 use gsa_recipe::toolchain;
-use gsa_recipe::RecipeDb;
 
 use crate::args::Invocation;
 use crate::exit::RefusalClass;
@@ -528,20 +527,19 @@ pub fn drift_clean(recipe_dir: &Path, log: &mut Vec<String>) {
 /// caller picks the refusal class its surface owes.
 pub fn apply_missing_prerequisites(
     selection: &mut Selection,
-    graph: &Graph<'_>,
-    db: &RecipeDb,
+    ctx: &crate::select::Ctx<'_>,
     installed: &gsa_install::LocalDb,
     inv: &Invocation,
     err: &mut dyn Write,
 ) -> Result<(), String> {
-    let additions = missing_prerequisite_ids(selection, graph, db, inv, installed)?;
+    let additions = missing_prerequisite_ids(selection, ctx, inv, installed)?;
     for id in &additions {
         let _ = writeln!(
             err,
             "gsa: note: added build-order prerequisite {id} (not installed)"
         );
     }
-    merge_prerequisites(selection, &additions, graph);
+    merge_prerequisites(selection, &additions, ctx.graph);
     Ok(())
 }
 
@@ -553,15 +551,14 @@ pub fn apply_missing_prerequisites(
 /// (R2-juno-5). `Err` is the unreadable-installed-DB message (rule 71).
 pub fn missing_prerequisite_ids(
     selection: &Selection,
-    graph: &Graph<'_>,
-    db: &RecipeDb,
+    ctx: &crate::select::Ctx<'_>,
     inv: &Invocation,
     installed: &gsa_install::LocalDb,
 ) -> Result<Vec<String>, String> {
     Ok(
-        prerequisite_candidates(graph, selection, inv.leaf, db, installed)
+        prerequisite_candidates(ctx, selection, inv.leaf, installed)?
             .into_iter()
-            .map(|idx| graph.record(idx).id.as_str().to_string())
+            .map(|idx| ctx.graph.record(idx).id.as_str().to_string())
             .collect(),
     )
 }
@@ -1053,15 +1050,15 @@ pub fn pass_selection(
 /// uninstalled cone *behind* an installed prerequisite belongs to that
 /// package's own maintenance, not to this selection.
 pub fn prerequisite_candidates(
-    graph: &Graph<'_>,
+    ctx: &crate::select::Ctx<'_>,
     selection: &Selection,
     leaf: bool,
-    db: &RecipeDb,
     installed: &gsa_install::LocalDb,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, String> {
     if leaf || selection.listed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let graph = ctx.graph;
     let selected: std::collections::BTreeSet<usize> = selection
         .listed
         .iter()
@@ -1072,21 +1069,31 @@ pub fn prerequisite_candidates(
     let mut frontier: Vec<usize> = selected.iter().copied().collect();
     while let Some(idx) = frontier.pop() {
         for prereq in graph.prerequisites(idx) {
-            if !seen.insert(prereq) {
+            if seen.contains(&prereq) {
                 continue;
             }
-            let installed_already = crate::world::output_names(db, graph.record(prereq))
-                .iter()
-                .any(|name| installed.get(name).is_some());
+            let provider = graph.record(prereq);
+            let installed_already = match ctx
+                .project
+                .topology
+                .requirements(graph.record(idx).id.as_str(), provider.id.as_str())
+            {
+                Some(atoms) => crate::external::edge_satisfied(installed, atoms)?,
+                None => crate::world::output_names(ctx.db, provider)
+                    .iter()
+                    .any(|name| installed.get(name).is_some()),
+            };
             if installed_already {
+                // A different consumer may require another split or version.
                 continue;
             }
+            seen.insert(prereq);
             additions.push(prereq);
             frontier.push(prereq);
         }
     }
     additions.sort_by_key(|idx| graph.position(*idx));
-    additions
+    Ok(additions)
 }
 
 /// One stale-set row: the decision AND the evidence it was made on, computed

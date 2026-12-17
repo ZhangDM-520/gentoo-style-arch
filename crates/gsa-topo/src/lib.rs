@@ -95,10 +95,27 @@ const GROUP_ROSTER: &str = "git,stable,core,misc,app,build-tools";
 pub struct Topology {
     pub records: Vec<TopologyRecord>,
     by_id: HashMap<String, usize>,
+    requirements: BTreeMap<String, distributed::DependencyEdges>,
     group_members: BTreeMap<Group, Vec<RecipeId>>,
 }
 
 impl Topology {
+    /// Legacy ordering edges have no dependency atoms.
+    pub fn requirements(&self, consumer: &str, provider: &str) -> Option<&[String]> {
+        self.requirements
+            .get(consumer)?
+            .get(provider)
+            .map(Vec::as_slice)
+    }
+
+    /// External resolution appends records and edges to the curated graph.
+    pub fn extend_records(&mut self, rows: Vec<TopologyRecord>) -> Result<(), TopologyError> {
+        let mut next = Self::from_validated_records(rows, "resolved recipes")?;
+        next.requirements = std::mem::take(&mut self.requirements);
+        *self = next;
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> Option<&TopologyRecord> {
         self.by_id.get(id).map(|&i| &self.records[i])
     }

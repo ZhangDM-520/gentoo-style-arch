@@ -934,12 +934,14 @@ and fresh builds use group runs. Rebuilding X cannot break what X consumes; the
 ABI risk lives in X's consumers. `--leaf` suppresses the expansion and builds
 exactly the named recipes.
 
-*Amendment (2026-11-11, missing prerequisite).* A selection's unselected
-build-order **prerequisite** joins it when the system has NONE of that
-recipe's output names installed (owner decision: expand to what is missing,
-never rebuild). An installed prerequisite is never added and never rebuilt — a
-split recipe with one installed output is left alone for the same reason — and
-`--leaf` builds exactly what was named. The addition is announced per recipe
+*Amendment (2026-12-17, installed prerequisite satisfaction, revising
+2026-11-11).* For recipe-local dependencies, stop at an unselected
+provider when installed package names or declared provides satisfy every
+requirement on that consumer edge, including version constraints. Evaluate
+each consumer separately. An unrelated installed split output does not
+satisfy a missing sibling. Legacy ordering edges without requirements
+retain the any-installed-output rule. Explicit selections remain selected,
+and `--leaf` builds exactly what was named. The addition is announced per recipe
 (`gsa: note: added build-order prerequisite <id> (not installed)`), joins the
 plan in topological position (§C.5), and appears in the dry run, which reads
 the same installed DB as the run. An unreadable installed DB refuses (rule

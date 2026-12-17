@@ -831,9 +831,7 @@ fn execute(
                         Vec::new()
                     }
                     None => {
-                        match prepare::missing_prerequisite_ids(
-                            &selection, &graph, &db, inv, &installed,
-                        ) {
+                        match prepare::missing_prerequisite_ids(&selection, &ctx, inv, &installed) {
                             Ok(ids) => ids
                                 .iter()
                                 .filter_map(|id| RecipeId::new(id.as_str()).ok())

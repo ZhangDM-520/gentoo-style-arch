@@ -428,7 +428,7 @@ fn provider<'a>(
     Err(error(&recipe.file, message))
 }
 
-type DependencyEdges = BTreeMap<String, Vec<String>>;
+pub(super) type DependencyEdges = BTreeMap<String, Vec<String>>;
 
 fn resolve(
     recipes: &[Recipe],
@@ -600,12 +600,13 @@ fn resolve_topology(
     check_cycles(&recipes, &topology, &graph, &mut blockers);
     let mut decisions = Vec::new();
     for (record, edges) in topology.records.iter_mut().zip(graph) {
-        for (id, requirements) in edges {
+        for (id, requirements) in &edges {
             for requirement in requirements {
                 decisions.push(format!("{} --{requirement}--> {id}", record.id));
             }
-            record.edges.push(RecipeId::new(&id).expect("validated ID"));
+            record.edges.push(RecipeId::new(id).expect("validated ID"));
         }
+        topology.requirements.insert(record.id.to_string(), edges);
     }
     Ok(super::TopologyInspection {
         topology,

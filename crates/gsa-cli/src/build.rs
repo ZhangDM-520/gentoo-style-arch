@@ -345,7 +345,7 @@ fn run_build_with(
     // for a prerequisite nobody selected. The prerequisites the SYSTEM lacks
     // now join the selection; an installed one is never added and never
     // rebuilt, and `--leaf` builds exactly what was named.
-    match prepare::apply_missing_prerequisites(&mut selection, &graph, &db, &installed, inv, err) {
+    match prepare::apply_missing_prerequisites(&mut selection, &ctx, &installed, inv, err) {
         Ok(()) => {}
         Err(message) => {
             // The additions decide what the run builds, so an unreadable
@@ -1401,14 +1401,7 @@ pub(crate) fn plan_only(
             prereq_refused = true;
         }
         None => {
-            match prepare::apply_missing_prerequisites(
-                &mut selection,
-                ctx.graph,
-                ctx.db,
-                &installed,
-                inv,
-                err,
-            ) {
+            match prepare::apply_missing_prerequisites(&mut selection, ctx, &installed, inv, err) {
                 Ok(()) => {}
                 Err(message) => {
                     let _ = writeln!(err, "gsa: {message}");

@@ -174,14 +174,9 @@ fn run_fetch_only_inner(
     // only the named targets left the run to discover a missing source later
     // with no network (external review, 2026-11-12). The same seam decides and
     // the same note announces it; `--leaf` stays exact.
-    if let Err(message) = crate::prepare::apply_missing_prerequisites(
-        &mut selection,
-        &graph,
-        &db,
-        &installed,
-        inv,
-        err,
-    ) {
+    if let Err(message) =
+        crate::prepare::apply_missing_prerequisites(&mut selection, &ctx, &installed, inv, err)
+    {
         // An unreadable installed DB cannot answer "what is missing", and
         // guessing would fetch a set the build will not reproduce.
         return Err(Exit::Refuse(Refusal::noted(

@@ -61,6 +61,37 @@ impl<'a> Requirement<'a> {
     }
 }
 
+/// Match the requested capability, including the version of a virtual provide.
+fn installed_provider<'a>(
+    db: &'a LocalDb,
+    requirement: &Requirement<'_>,
+    eligible: impl Fn(&str) -> bool,
+) -> Result<Option<&'a str>, String> {
+    if let Some(pkg) = db.get(requirement.name) {
+        if eligible(&pkg.name) && requirement.matches(&pkg.name, Some(&pkg.version))? {
+            return Ok(Some(&pkg.name));
+        }
+    }
+    for pkg in db.packages() {
+        if !pkg.provides.is_empty()
+            && eligible(&pkg.name)
+            && requirement.provided_by(&pkg.provides)?
+        {
+            return Ok(Some(&pkg.name));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn edge_satisfied(db: &LocalDb, requirements: &[String]) -> Result<bool, String> {
+    for raw in requirements {
+        if installed_provider(db, &Requirement::parse(raw)?, |_| true)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 struct Stock {
     name: String,
     base: String,
@@ -308,7 +339,9 @@ impl ExternalPlan {
                 source_line: 0,
             });
         }
-        project.topology = gsa_topo::Topology::from_validated_records(rows, "resolved recipes")
+        project
+            .topology
+            .extend_records(rows)
             .map_err(|error| error.to_string())?;
         Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
         Ok(())
@@ -705,19 +738,22 @@ impl Resolver<'_> {
             })?;
             let checks = catalog_metadata.is_some_and(|recipe| recipe.checks_enabled())
                 || local_metadata.as_ref().is_some_and(|recipe| recipe.checks);
-            // Honor GSA's authored topology edges when resolving the recipe's dependency graph.
-            self.plan.edges.entry(id.to_owned()).or_default().extend(
-                row.edges
-                    .iter()
-                    .filter(|dep| {
-                        self.gsa.db.get(dep.as_str()).is_some_and(|meta| {
-                            meta.pkgnames()
-                                .iter()
-                                .all(|name| self.installed.get(name).is_none())
+            // Curated edges are resolved per requirement below. Only legacy
+            // ordering edges lack atoms and need an output-name fallback.
+            if curated.is_none() {
+                self.plan.edges.entry(id.to_owned()).or_default().extend(
+                    row.edges
+                        .iter()
+                        .filter(|dep| {
+                            self.gsa.db.get(dep.as_str()).is_some_and(|meta| {
+                                meta.pkgnames()
+                                    .iter()
+                                    .all(|name| self.installed.get(name).is_none())
+                            })
                         })
-                    })
-                    .map(ToString::to_string),
-            );
+                        .map(ToString::to_string),
+                );
+            }
             (local_srcinfo.as_str(), checks)
         };
         let sections = parse_srcinfo_sections(srcinfo, id).map_err(|error| error.to_string())?;
@@ -808,31 +844,28 @@ impl Resolver<'_> {
             } else {
                 self.gsa_provider(&requirement, curated)?
             };
-            let provider = if let Some(provider) = local_provider {
-                provider
-            } else {
-                let mut installed = None;
-                for pkg in self.installed.packages() {
-                    if self.plan.outputs.iter().any(|(base, outputs)| {
-                        (!needs_tool || base != id) && outputs.contains(&pkg.name)
-                    }) {
-                        continue;
-                    }
-                    if requirement.matches(&pkg.name, Some(&pkg.version))?
-                        || requirement.provided_by(&pkg.provides)?
-                    {
-                        installed = Some(pkg.name.clone());
-                        break;
-                    }
-                }
-                if let Some(installed) = installed {
+            if !local_provider
+                .as_ref()
+                .is_some_and(|provider| self.explicit.contains(&provider.recipe))
+            {
+                if let Some(installed) =
+                    installed_provider(&self.installed, &requirement, |name| {
+                        !self.plan.outputs.iter().any(|(base, outputs)| {
+                            (!needs_tool || base != id) && outputs.contains(name)
+                        })
+                    })?
+                {
                     self.plan
                         .bindings
                         .entry(id.to_owned())
                         .or_default()
-                        .insert(raw, installed);
+                        .insert(raw, installed.to_owned());
                     continue;
                 }
+            }
+            let provider = if let Some(provider) = local_provider {
+                provider
+            } else {
                 // makepkg can install stock dependencies from .SRCINFO, but
                 // it cannot see GSA-only requirements.
                 if curated.is_some()
