@@ -1,11 +1,11 @@
 //! Pinned packaging Git checkouts. All cache access runs as the build user.
 
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -257,8 +257,11 @@ pub(crate) fn approve(args: &[String]) -> Result<(), String> {
 
 pub(crate) fn review_diff(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     crate::catalog::require_unprivileged()?;
-    let [base, commit] = args else {
-        return Err("expected an AUR package base and commit".into());
+    let (base, commit, mode) = match args {
+        [base, commit] => (base, commit, None),
+        [base, commit, mode] if mode == "--review" => (base, commit, Some(false)),
+        [base, commit, mode] if mode == "--review-color" => (base, commit, Some(true)),
+        _ => return Err("expected an AUR package base and commit".into()),
     };
     let path = approval_path(base, commit)?;
     let previous = crate::catalog::read_regular(&path.with_file_name("latest"), 40)
@@ -268,9 +271,12 @@ pub(crate) fn review_diff(args: &[String], out: &mut dyn Write) -> Result<(), St
         .ok_or("cannot resolve recipe cache")?
         .join("recipes");
     let repo = repo_path(&cache, Source::Aur, base)?;
-    let previous = previous.filter(|value| resolve_commit(&repo, value).is_ok());
+    let previous = previous.filter(|value| {
+        checked(git(&repo).args(["cat-file", "-e", &format!("{value}^{{commit}}")])).is_ok()
+    });
     let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    let diff = checked(git(&repo).args([
+    let mut diff = git(&repo);
+    diff.args([
         "-c",
         "core.quotePath=true",
         "diff",
@@ -281,16 +287,121 @@ pub(crate) fn review_diff(args: &[String], out: &mut dyn Write) -> Result<(), St
         previous.as_deref().unwrap_or(empty_tree),
         commit,
         "--",
-    ]))?;
-    let text = String::from_utf8_lossy(&diff.stdout);
-    for ch in text.chars() {
-        if ch.is_control() && ch != '\n' && ch != '\t' {
-            write!(out, "{}", ch.escape_default()).map_err(|error| error.to_string())?;
+    ]);
+    let first = mode.is_some() && previous.is_none();
+    if first {
+        diff.arg(":(exclude)PKGBUILD");
+    }
+    let patch = escaped(&checked(&mut diff)?.stdout);
+    let Some(color) = mode else {
+        return out.write_all(patch.as_bytes()).map_err(|e| e.to_string());
+    };
+    let mut page = format!("\n━━ AUR recipe review ━━\n{base} at {commit}\n");
+    if first {
+        let source = checked(git(&repo).args(["cat-file", "blob", &format!("{commit}:PKGBUILD")]))?;
+        page.push_str("\n── PKGBUILD ──\n");
+        page.push_str(&highlight(escaped(&source.stdout), "bash", color));
+    }
+    if !patch.is_empty() {
+        page.push_str(if first {
+            "\n── Other files ──\n"
         } else {
-            write!(out, "{ch}").map_err(|error| error.to_string())?;
+            "\n── Revision diff ──\n"
+        });
+        page.push_str(&highlight(patch, "diff", color));
+    }
+    page.push_str("\n━━ End of AUR review ━━\n\n");
+    display(&page, out).map_err(|e| e.to_string())
+}
+
+// Only sanitized input reaches bat. Drain stdout while feeding stdin so a
+// large recipe cannot fill both pipes and stall the approval prompt.
+fn highlight(text: String, language: &str, color: bool) -> String {
+    if !color {
+        return text;
+    }
+    let Ok(mut child) = Command::new("bat")
+        .args([
+            "--no-config",
+            "--paging=never",
+            "--style=plain",
+            "--wrap=never",
+            "--color=always",
+            "--language",
+            language,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return text;
+    };
+    let mut input = child.stdin.take().expect("piped bat input");
+    let highlighted = std::thread::scope(|scope| {
+        let bytes = text.as_bytes();
+        let writer = scope.spawn(move || input.write_all(bytes));
+        let result = child.wait_with_output().ok()?;
+        writer.join().ok()?.ok()?;
+        if !result.status.success() || result.stdout.is_empty() {
+            return None;
+        }
+        String::from_utf8(result.stdout).ok()
+    });
+    highlighted.unwrap_or(text)
+}
+
+fn display(page: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    if std::io::stdout().is_terminal() && !crate::style::term_is_dumb() {
+        // less reads commands from the controlling tty. -F exits on a short
+        // page, -X keeps the text visible and -R preserves bat's colors.
+        if let Ok(mut child) = Command::new("less")
+            .args(["-FRX", "-PReview AUR recipe  •  q to return to GSA"])
+            .env_remove("LESS")
+            .env_remove("LESSOPEN")
+            .env_remove("LESSCLOSE")
+            .env("LESSSECURE", "1")
+            .env("LESSHISTFILE", "-")
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            let result = child
+                .stdin
+                .take()
+                .expect("piped pager input")
+                .write_all(page.as_bytes());
+            let status = child.wait()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!("AUR pager exited {status}")));
+            }
+            // q can close the reader before the last bytes are written.
+            return match result {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                other => other,
+            };
         }
     }
-    Ok(())
+    out.write_all(page.as_bytes())
+}
+
+fn escaped(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+#[test]
+fn review_preserves_layout_and_escapes_terminal_commands() {
+    assert_eq!(
+        escaped(b"\tcmd\n\x1b[2J\r\x07"),
+        "\tcmd\n\\u{1b}[2J\\r\\u{7}"
+    );
 }
 
 fn bounded_git(command: &mut Command, limit: u64, label: &str) -> Result<Vec<u8>, String> {

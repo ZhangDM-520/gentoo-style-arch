@@ -377,6 +377,34 @@ fi
 grep -q "review revision $pin" "$fixture/unapproved"
 [[ $(rr2_scalar rc <"$fixture/unapproved") == 3 ]]
 assert_absent '^build |^install ' "$fixture/log"
+# Closing the pager returns to the default-no question as the same revision.
+cat >"$fixture/bin/less" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+printf 'pager uid=%s\n' "$EUID"
+cat
+read -r key </dev/tty
+[[ $key == q ]]
+echo 'pager closed'
+STUB
+chmod +x "$fixture/bin/less"
+(
+    rc=0
+    export -f root_run
+    export fixture engine
+    printf 'q\nn\n' | TERM=xterm SHELL=/bin/bash timeout 30 script -qec \
+        'root_run -S --leaf --config "$fixture/pacman.conf" --no-build-dir-prompt --no-prefetch --color=never external-aur' \
+        /dev/null >"$fixture/tty" || rc=$?
+    [[ $rc == 3 ]] || fail "$(cat "$fixture/tty")"
+)
+tr -d '\r' <"$fixture/tty" >"$fixture/review-tty"
+grep -Fxq "pager uid=$UID" "$fixture/review-tty" || fail "$(cat "$fixture/review-tty")"
+grep -Fq 'AUR recipe review' "$fixture/review-tty"
+grep -Fxq 'pkgname=(external-aur sibling-b sibling-c)' "$fixture/review-tty"
+awk '/pager closed/ { closed=1 } /Approve this AUR recipe revision\?/ { seen=closed; exit } END { exit !seen }' "$fixture/review-tty"
+grep -Fq "revision $pin was declined" "$fixture/review-tty"
+assert_absent '^build |^install ' "$fixture/log"
+
 parent=$(/usr/bin/git -C "$fixture/remotes/external-parent" rev-parse HEAD)
 if root_run -S "${opts[@]}" --aur-pin "external-parent=$parent" external-parent >"$fixture/transitive" 2>&1; then
     fail 'expected a transitive unapproved AUR revision to be refused'

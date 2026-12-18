@@ -1311,15 +1311,21 @@ impl ExternalPlan {
                 return Err(format!("AUR {base}: review revision {commit} interactively or pass --aur-pin {base}={commit}"));
             }
             let binary = std::env::current_exe().map_err(|error| error.to_string())?;
-            let diff = checked(gsa_model::privilege::build_command(&binary).args([
-                "--diff-external-recipe",
-                base,
-                commit,
-            ]))?;
-            writeln!(err, "gsa: review AUR {base} at {commit}")
+            let mode = if crate::style::enabled() {
+                "--review-color"
+            } else {
+                "--review"
+            };
+            err.flush().map_err(|error| error.to_string())?;
+            let status = gsa_model::privilege::build_command(&binary)
+                .args(["--diff-external-recipe", base, commit, mode])
+                .stdout(std::process::Stdio::from(std::io::stderr()))
+                .status()
                 .map_err(|error| error.to_string())?;
-            err.write_all(&diff.stdout)
-                .map_err(|error| error.to_string())?;
+            if !status.success() {
+                return Err(format!("AUR {base}: review failed ({status})"));
+            }
+            writeln!(err, "\ngsa: {base} at {commit}").map_err(|error| error.to_string())?;
             if !crate::prompt::confirm(
                 err,
                 &mut std::io::stdin().lock(),

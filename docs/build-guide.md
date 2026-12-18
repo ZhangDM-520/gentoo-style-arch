@@ -24,8 +24,18 @@ The plan shows the source and revision. GSA builds missing dependencies
 from source and reuses installed packages that satisfy the declared version
 constraints. If a virtual dependency has multiple providers, name the
 desired provider alongside the target. AUR packages require review of
-every new recipe revision, including dependencies. For an unattended run,
-review the revision first and pass its exact package base and commit.
+every new recipe revision, including dependencies.
+
+On first review, read the full PKGBUILD and the other files below it.
+Later reviews show the changes since the last approved revision. With
+`bat` installed, GSA highlights Bash and diffs when colour is enabled.
+On a capable terminal, `less` lets you scroll long reviews. Press `q`
+to return to GSA, then check the package and commit before answering
+`[y/N]`. Enter declines. Without these optional tools, GSA can still
+display the review inline in plain text.
+
+For an unattended run, review the revision first and pass its exact
+package base and commit.
 GSA caches the source checkouts under the build user's cache and applies
 the regular ABI and install gates before recording ownership and dependency
 bindings.

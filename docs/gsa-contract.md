@@ -2441,6 +2441,17 @@ record recipe provenance and planned dependency bindings in GSA ownership.
 amendment adds external resolution to `-S` and its dry run. Completion and
 `-Su/-Syu` keep their existing discovery and upgrade scopes.
 
+*Amendment (2026-12-18, interactive AUR revision review).* When no previous
+approval is available locally, show the full pinned PKGBUILD followed by
+the remaining files as an initial patch. Otherwise show the revision diff.
+Escape terminal controls before optional highlighting. Run the renderer,
+`bat` and `less` as the build user. Keep the two-argument
+`--diff-external-recipe` output a plain patch. The interactive review uses
+stderr, respects the engine colour setting and falls back to plain or inline
+output when optional tools are absent. Closing the pager returns to a
+separate default-no confirmation for the displayed base and commit.
+A failed review cannot grant approval.
+
 
 *Amendment (2026-12-15, external split-output selection).* Official and
 AUR recipes build once per package base. Make and enabled check requirements
