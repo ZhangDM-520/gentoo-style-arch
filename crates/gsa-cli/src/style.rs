@@ -70,6 +70,7 @@ pub enum Role {
     Bold,
     /// In-flight work (a running lane).
     Info,
+    Directory,
 }
 
 impl Role {
@@ -81,6 +82,7 @@ impl Role {
             Role::Accent => "\x1b[35m",
             Role::Dim => "\x1b[2m",
             Role::Bold => "\x1b[1m",
+            Role::Directory => "\x1b[1;34m",
             Role::Info => "\x1b[36m",
         }
     }
@@ -143,7 +145,11 @@ pub fn enabled() -> bool {
 
 /// Paint `text` in `role`'s colour, or return it untouched.
 pub fn paint(role: Role, text: &str) -> Cow<'_, str> {
-    if !enabled() || text.is_empty() {
+    paint_if(enabled(), role, text)
+}
+
+pub(crate) fn paint_if(color: bool, role: Role, text: &str) -> Cow<'_, str> {
+    if !color || text.is_empty() {
         return Cow::Borrowed(text);
     }
     Cow::Owned(format!("{}{text}{RESET}", role.open()))
@@ -640,6 +646,7 @@ mod tests {
             Role::Dim,
             Role::Bold,
             Role::Info,
+            Role::Directory,
         ] {
             let open = role.open();
             assert!(open.starts_with("\x1b["), "{role:?} is not an SGR sequence");

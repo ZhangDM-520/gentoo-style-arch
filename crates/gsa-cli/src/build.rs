@@ -561,6 +561,8 @@ fn run_build_with(
             &project.topology,
             &external,
             (catalog.is_none() && !root.as_os_str().is_empty()).then_some(root.as_path()),
+            crate::prompt::interactive(inv.machine_requested()),
+            err,
         )
         .map(Some)
     } else {

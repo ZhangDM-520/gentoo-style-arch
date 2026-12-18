@@ -34,8 +34,20 @@ to return to GSA, then check the package and commit before answering
 `[y/N]`. Enter declines. Without these optional tools, GSA can still
 display the review inline in plain text.
 
+GSA checks the archive separately for catalog, official and AUR recipes.
+A relative link such as `LICENSES/0BSD.txt → ../LICENSE` works automatically
+when its target exists inside the recipe. If a target is missing, inspect
+the highlighted tree and the private `/tmp/gsa-review-…` directory.
+Read `tree.txt`, `findings.json` and the regular files under `files/`.
+Treat `archive.tar` as untrusted. The copy stays there after the run
+and you can delete the directory when finished. Press `q` to leave the
+pager and answer `Proceed with this recipe archive? [y/N]`. Consent lasts
+only for that archive during this staging step. Blocked entries such as
+escaping links require a corrected recipe.
+
 For an unattended run, review the revision first and pass its exact
-package base and commit.
+package base and commit. An archive requiring a separate decision still
+needs an interactive run, even with `--aur-pin` or `--noconfirm`.
 GSA caches the source checkouts under the build user's cache and applies
 the regular ABI and install gates before recording ownership and dependency
 bindings.

@@ -138,7 +138,7 @@ for arg; do
         'arg[]=sibling-b')
             printf '{"results":[{"Name":"sibling-b","PackageBase":"external-aur","Version":"1-1"}]}\n'
             exit 0 ;;
-        'arg[]=late-parent'|'arg[]=alternate-aur'|'arg[]=external-aur'|'arg[]=external-bad'|'arg[]=external-parent'|'arg[]=external-exact'|'arg[]=external-cycle-'*|'arg[]=external-ambiguous')
+        'arg[]=external-links'|'arg[]=late-parent'|'arg[]=alternate-aur'|'arg[]=external-aur'|'arg[]=external-bad'|'arg[]=external-parent'|'arg[]=external-exact'|'arg[]=external-cycle-'*|'arg[]=external-ambiguous')
             name=${arg#*=}
             printf '{"results":[{"Name":"%s","PackageBase":"%s","Version":"1-1"}]}\n' "$name" "$name"
             exit 0
@@ -176,6 +176,8 @@ case "$id" in
     external-aur) output=$id; version=1
         [[ ! -e $root/fail-aur-update ]] || exit 45
         compgen -G "$root/db/local/external-split-*/desc" >/dev/null || exit 43 ;;
+    external-links) output=$id; version=1
+        [[ -L LICENSES/0BSD.txt ]] || exit 46 ;;
     external-bad|late-parent) output=$id; version=1 ;;
     *) exit 44 ;;
 esac
@@ -794,5 +796,62 @@ GSA_CONF="$fixture/catalog.conf" root_run -Qu --machine --config "$fixture/pacma
 [[ $(sort "$fixture/removed-updates") == $'sibling-b\nsibling-c' ]] || fail "$(cat "$fixture/removed-updates")"
 grep -q 'external-split: official source output is absent' "$fixture/removed-update-notes"
 grep -q 'external-aur: external-aur no longer produces this output' "$fixture/removed-update-notes"
+
+# AUR approval and archive consent are independent, even with an exact pin.
+recipe external-links external-links 1
+links=$fixture/remotes/external-links
+mkdir "$links/LICENSES"
+echo license >"$links/LICENSE"
+set_link() {
+    ln -sfn "$1" "$links/LICENSES/0BSD.txt"
+    git -C "$links" add .
+    git -C "$links" -c user.name=fixture -c user.email=test@example.invalid commit -qm link
+    link_pin=$(git -C "$links" rev-parse HEAD)
+}
+check_inspection() {
+    local dump
+    dump=$(sed -nE 's|.*Inspection directory: (/tmp/gsa-review-[a-zA-Z0-9_-]+).*|\1|p' "$1" | head -1)
+    [[ -d $dump && ! -L $dump && $(stat -c %u:%a "$dump") == "$UID:700" ]] || fail "$(cat "$1")"
+    [[ -s $dump/archive.tar && -s $dump/findings.json && ! -L $dump/files/LICENSES/0BSD.txt ]]
+    cmp "$dump/files/PKGBUILD" "$links/PKGBUILD"
+    grep -Fq '0BSD.txt' "$dump/tree.txt"
+    grep -Fq '0BSD.txt' "$1"
+    rm -rf -- "$dump"
+}
+set_link ../LICENSE
+root_run -Sf "${opts[@]}" --aur-pin "external-links=$link_pin" external-links >"$fixture/safe" 2>&1 \
+    || fail "$(cat "$fixture/safe")"
+assert_absent 'Inspection directory:' "$fixture/safe"
+set_link ../../escape
+if root_run -Sf "${opts[@]}" --aur-pin "external-links=$link_pin" external-links >"$fixture/escape" 2>&1; then
+    fail 'archive escaped its recipe'
+fi
+check_inspection "$fixture/escape"
+assert_absent 'Proceed with this recipe archive' "$fixture/escape"
+set_link ../missing
+if root_run -Sf "${opts[@]}" --aur-pin "external-links=$link_pin" external-links >"$fixture/dangling" 2>&1; then
+    fail 'machine mode approved an unresolved link'
+fi
+check_inspection "$fixture/dangling"
+assert_absent 'Proceed with this recipe archive' "$fixture/dangling"
+# Let the archive pager return immediately, without consuming the reply.
+printf '#!/bin/bash\ncat\n' >"$fixture/bin/less"
+(
+    export -f root_run
+    export fixture engine link_pin
+    for answer in '' y; do
+        rc=0
+        printf '%s\n' "$answer" | TERM=xterm SHELL=/bin/bash timeout 30 script -qec \
+            'root_run -Sf --leaf --config "$fixture/pacman.conf" --no-build-dir-prompt --no-prefetch --color=never --aur-pin "external-links=$link_pin" external-links' \
+            /dev/null >"$fixture/links-tty" || rc=$?
+        grep -Fq 'Proceed with this recipe archive?' "$fixture/links-tty" || fail "$(cat "$fixture/links-tty")"
+        if [[ $answer == y ]]; then
+            [[ $rc == 0 ]] || fail "$(cat "$fixture/links-tty")"
+        else
+            [[ $rc == 3 ]] || fail "$(cat "$fixture/links-tty")"
+        fi
+        check_inspection "$fixture/links-tty"
+    done
+)
 
 printf '%s\n' 'external recipes: source precedence, sparse Git cache, source dependency order, AUR review, ownership, and ABI refusal verified'

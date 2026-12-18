@@ -22,6 +22,7 @@ mod help;
 mod install;
 mod maint;
 mod output;
+mod pager;
 mod prepare;
 mod prompt;
 mod qa;

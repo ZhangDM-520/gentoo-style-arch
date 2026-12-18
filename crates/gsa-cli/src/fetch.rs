@@ -197,6 +197,8 @@ fn run_fetch_only_inner(
                 &project.topology,
                 &external,
                 (catalog.is_none() && !root.as_os_str().is_empty()).then_some(root.as_path()),
+                crate::prompt::interactive(inv.machine_requested()),
+                err,
             )
             .map_err(fetch_startup_refusal)?,
         )

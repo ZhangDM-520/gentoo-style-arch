@@ -311,7 +311,13 @@ pub(crate) fn review_diff(args: &[String], out: &mut dyn Write) -> Result<(), St
         page.push_str(&highlight(patch, "diff", color));
     }
     page.push_str("\n━━ End of AUR review ━━\n\n");
-    display(&page, out).map_err(|e| e.to_string())
+    crate::pager::display(
+        &page,
+        out,
+        std::io::stdout().is_terminal(),
+        Stdio::inherit(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 // Only sanitized input reaches bat. Drain stdout while feeding stdin so a
@@ -349,39 +355,6 @@ fn highlight(text: String, language: &str, color: bool) -> String {
         String::from_utf8(result.stdout).ok()
     });
     highlighted.unwrap_or(text)
-}
-
-fn display(page: &str, out: &mut dyn Write) -> std::io::Result<()> {
-    if std::io::stdout().is_terminal() && !crate::style::term_is_dumb() {
-        // less reads commands from the controlling tty. -F exits on a short
-        // page, -X keeps the text visible and -R preserves bat's colors.
-        if let Ok(mut child) = Command::new("less")
-            .args(["-FRX", "-PReview AUR recipe  •  q to return to GSA"])
-            .env_remove("LESS")
-            .env_remove("LESSOPEN")
-            .env_remove("LESSCLOSE")
-            .env("LESSSECURE", "1")
-            .env("LESSHISTFILE", "-")
-            .stdin(Stdio::piped())
-            .spawn()
-        {
-            let result = child
-                .stdin
-                .take()
-                .expect("piped pager input")
-                .write_all(page.as_bytes());
-            let status = child.wait()?;
-            if !status.success() {
-                return Err(std::io::Error::other(format!("AUR pager exited {status}")));
-            }
-            // q can close the reader before the last bytes are written.
-            return match result {
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                other => other,
-            };
-        }
-    }
-    out.write_all(page.as_bytes())
 }
 
 fn escaped(bytes: &[u8]) -> String {

@@ -2441,6 +2441,28 @@ record recipe provenance and planned dependency bindings in GSA ownership.
 amendment adds external resolution to `-S` and its dry run. Completion and
 `-Su/-Syu` keep their existing discovery and upgrade scopes.
 
+*Amendment (2026-12-18, recipe archive security).* After source verification
+and any AUR revision approval, the build user preflights the entire tar
+from a catalog bundle or pinned official or AUR checkout. Required recipe
+files must be regular files. Allow ordinary files, directories and direct
+relative links resolved inside the recipe. Install links last. Reject unsafe
+names, duplicate or conflicting paths, absolute or escaping links, links
+through other links, directory aliases containing links, recursive links,
+hard links and special entries.
+An unresolved internal relative link requires separate default-no consent
+at interactive build or fetch time. Neither revision pins nor
+`--noconfirm` grant it. Consent covers only the in-memory archive at
+this staging step. Unattended runs and background snapshot checks refuse
+such entries.
+
+For reviewable or blocked entries, retain the input tar, an escaped tree,
+JSON findings and inert file copies under a private build-user directory
+in `/tmp`. Display the tree on stderr before asking. A blocked entry
+precludes approval. Malformed or over-limit archives and inspection errors
+fail closed. Bound the index to 65,536 entries, 4 MiB of combined entry and
+link names, 128 components per path or target and link targets below
+4096 bytes. Existing download, digest and decompression limits still apply.
+
 *Amendment (2026-12-18, interactive AUR revision review).* When no previous
 approval is available locally, show the full pinned PKGBUILD followed by
 the remaining files as an initial patch. Otherwise show the revision diff.

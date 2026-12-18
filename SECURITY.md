@@ -14,10 +14,16 @@ unfamiliar — even metadata discovery can evaluate top-level recipe code.
   while the makepkg family and recipe code are dropped to the build user
   (`SUDO_UID`/`SUDO_GID`) via `setpriv` — makepkg never runs as root.
   `gsa -Mm` is the one inverse: build-user-only, refused as root.
-- Nothing prompts. The engine escalates with `sudo -n` only and refuses to
+- The engine escalates with `sudo -n` only and refuses to
   start an install run that cannot succeed non-interactively;
   confirmation-gated verbs (`-Mm`, `-Mccc`) print their target rows and stop
   unless `--noconfirm` is given.
+- AUR revision approval and recipe archive review are separate. The build
+  user checks catalog, official and AUR archives before extraction. An
+  unresolved internal relative link requires explicit interactive consent.
+  An unsafe path or special entry cannot be approved. The private inspection
+  directory in `/tmp` contains untrusted data. Inspect the inert copies under
+  `files/` instead of extracting the original tar.
 - The engine never weakens source verification: `--skippgpcheck`,
   `--skipchecksums` and `--skipinteg` are rejected everywhere in `gsa`.
   Checksums and `#signed`/`validpgpkeys` stay in recipes; verify signing keys

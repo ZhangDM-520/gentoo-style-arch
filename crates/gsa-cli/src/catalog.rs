@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
+
+mod archive;
 
 use gsa_model::RecipeId;
 use gsa_topo::UpdateMode;
@@ -361,6 +363,12 @@ impl Catalog {
 
 #[derive(Deserialize, Serialize)]
 struct StageRequest {
+    #[serde(default)]
+    dialog: bool,
+    #[serde(default)]
+    interactive: bool,
+    #[serde(default)]
+    color: bool,
     bundles: BTreeMap<String, Bundle>,
     #[serde(default)]
     external: BTreeMap<String, crate::external::Checkout>,
@@ -441,6 +449,8 @@ pub(crate) fn stage(
     topology: &gsa_topo::Topology,
     external: &crate::external::ExternalPlan,
     local_root: Option<&Path>,
+    interactive: bool,
+    err: &mut dyn Write,
 ) -> Result<Staged, String> {
     let entries = catalog
         .into_iter()
@@ -471,6 +481,9 @@ pub(crate) fn stage(
         workers.insert(id.to_owned(), record.wire());
     }
     let request = StageRequest {
+        dialog: true,
+        interactive,
+        color: interactive && crate::style::enabled(),
         bundles,
         external: external_checkouts,
         local,
@@ -485,22 +498,36 @@ pub(crate) fn stage(
         .arg("--stage-recipe-catalog")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .map_err(|error| error.to_string())?;
-    let sent = serde_json::to_writer(child.stdin.take().expect("piped stdin"), &request);
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    sent.map_err(|error| error.to_string())?;
-    let path = PathBuf::from(
-        String::from_utf8(output.stdout)
-            .map_err(|error| error.to_string())?
-            .trim(),
-    );
+    let mut input = child.stdin.take().expect("piped stdin");
+    let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let result = (|| -> std::io::Result<StageEvent> {
+        send_frame(&mut input, &request)?;
+        loop {
+            let event = serde_json::from_slice(&read_frame(&mut output)?)?;
+            if !matches!(event, StageEvent::Confirm) {
+                return Ok(event);
+            }
+            let yes = interactive
+                && crate::prompt::confirm(
+                    err,
+                    &mut std::io::stdin().lock(),
+                    "Proceed with this recipe archive?",
+                )?;
+            send_frame(&mut input, &yes)?;
+        }
+    })();
+    // Close both pipes before waiting, including on malformed frames or prompt errors.
+    drop(input);
+    drop(output);
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let path = match result.map_err(|error| format!("recipe staging: {error}"))? {
+        StageEvent::Failed(message) => return Err(message),
+        StageEvent::Staged(path) if status.success() => path,
+        _ => return Err(format!("recipe staging failed ({status})")),
+    };
     if !path.is_absolute() {
         return Err("recipe staging returned an invalid path".into());
     }
@@ -515,11 +542,79 @@ pub(crate) fn require_unprivileged() -> Result<(), String> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+enum StageEvent {
+    Confirm,
+    Failed(String),
+    Staged(PathBuf),
+}
+
+fn send_frame(out: &mut dyn Write, value: &impl Serialize) -> std::io::Result<()> {
+    out.write_all(&serde_json::to_vec(value)?)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+fn read_frame(input: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    input.take(LIMIT + 1).read_until(b'\n', &mut data)?;
+    if data.last() == Some(&b'\n') {
+        data.pop();
+    }
+    if data.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("recipe staging message too long"));
+    }
+    Ok(data)
+}
+
+pub(super) struct Review<'a> {
+    pub interactive: bool,
+    pub color: bool,
+    out: &'a mut dyn Write,
+}
+
+impl Review<'_> {
+    pub fn confirm(&mut self) -> Result<bool, String> {
+        if !self.interactive {
+            return Ok(false);
+        }
+        send_frame(self.out, &StageEvent::Confirm).map_err(|e| e.to_string())?;
+        let answer = read_frame(&mut std::io::stdin().lock()).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&answer).map_err(|e| e.to_string())
+    }
+}
+
 pub(crate) fn stage_from_stdin(out: &mut dyn Write) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     require_unprivileged()?;
-    let data = limited(std::io::stdin().lock()).ok_or("invalid recipe staging request length")?;
-    let request: StageRequest = serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+    let data = read_frame(&mut std::io::stdin().lock()).map_err(|e| e.to_string())?;
+    let request: StageRequest = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    let dialog = request.dialog;
+    let mut review = Review {
+        interactive: dialog && request.interactive,
+        color: dialog && request.color,
+        out,
+    };
+    match prepare_stage(request, &mut review) {
+        Err(message) if dialog => {
+            send_frame(out, &StageEvent::Failed(message)).map_err(|e| e.to_string())
+        }
+        Err(message) => Err(message),
+        Ok(root) => {
+            let sent = if dialog {
+                send_frame(out, &StageEvent::Staged(root.clone()))
+            } else {
+                writeln!(out, "{}", root.display())
+            };
+            sent.map_err(|error| {
+                let _ = fs::remove_dir_all(&root);
+                error.to_string()
+            })
+        }
+    }
+}
+
+fn prepare_stage(request: StageRequest, review: &mut Review<'_>) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
     let base = cache_base()
         .ok_or("cannot resolve recipe cache directory")?
         .join("recipes");
@@ -533,15 +628,11 @@ pub(crate) fn stage_from_stdin(out: &mut dyn Write) -> Result<(), String> {
         .mode(0o700)
         .create(&root)
         .map_err(|error| error.to_string())?;
-    if let Err(error) = populate(&root, &base, request) {
+    if let Err(error) = populate(&root, &base, request, review) {
         let _ = fs::remove_dir_all(&root);
         return Err(error);
     }
-    if let Err(error) = writeln!(out, "{}", root.display()) {
-        let _ = fs::remove_dir_all(&root);
-        return Err(error.to_string());
-    }
-    Ok(())
+    Ok(root)
 }
 
 pub(crate) fn read_regular(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Metadata)> {
@@ -555,7 +646,12 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Meta
     Some((bounded(file, limit)?, metadata))
 }
 
-fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), String> {
+fn populate(
+    root: &Path,
+    base: &Path,
+    request: StageRequest,
+    review: &mut Review<'_>,
+) -> Result<(), String> {
     for (name, content) in request.shared {
         if !matches!(
             name.as_str(),
@@ -639,10 +735,12 @@ fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), Strin
             return Err(format!("invalid external recipe ID {id:?}"));
         }
         let bytes = recipe.archive(base)?;
-        unpack_tar(
+        archive::stage(
             &root.join(".gsa-external").join(&id),
             &bytes,
             &["PKGBUILD", ".SRCINFO"],
+            &format!("{} {id} at {}", recipe.source.name(), recipe.commit),
+            review,
         )
         .map_err(|error| format!("{id}: {error}"))?;
     }
@@ -651,8 +749,13 @@ fn populate(root: &Path, base: &Path, request: StageRequest) -> Result<(), Strin
             return Err(format!("invalid recipe bundle record for {id:?}"));
         }
         let bytes = bundle_bytes(base, &bundle).map_err(|error| format!("{id}: {error}"))?;
-        unpack(&root.join("packages").join(&id), &bytes)
-            .map_err(|error| format!("{id}: {error}"))?;
+        unpack(
+            &root.join("packages").join(&id),
+            &bytes,
+            &format!("catalog {id} SHA-256 {}", bundle.sha256),
+            review,
+        )
+        .map_err(|error| format!("{id}: {error}"))?;
     }
     Ok(())
 }
@@ -694,7 +797,7 @@ fn bundle_bytes(base: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
+fn unpack(root: &Path, bytes: &[u8], label: &str, review: &mut Review<'_>) -> Result<(), String> {
     let mut gzip = Command::new("gzip")
         .arg("-dc")
         .stdin(Stdio::piped())
@@ -714,48 +817,13 @@ fn unpack(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let decoded = decoded
         .filter(|_| status.success())
         .ok_or("invalid gzip or expanded size limit exceeded")?;
-    unpack_tar(root, &decoded, &["PKGBUILD", ".SRCINFO", "gsa.toml"])
-}
-
-fn unpack_tar(root: &Path, decoded: &[u8], required: &[&str]) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::Component;
-    fs::create_dir_all(root).map_err(|error| error.to_string())?;
-    let mut archive = tar::Archive::new(decoded);
-    for entry in archive.entries().map_err(|error| error.to_string())? {
-        let mut entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.path().map_err(|error| error.to_string())?;
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_dir())
-            || name.as_os_str().is_empty()
-            || name
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err(format!("unsafe recipe archive entry {name:?}"));
-        }
-        let path = root.join(name);
-        if kind.is_dir() {
-            fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-            continue;
-        }
-        fs::create_dir_all(path.parent().expect("relative recipe entry"))
-            .map_err(|error| error.to_string())?;
-        let mode = entry.header().mode().map_err(|error| error.to_string())?;
-        let mut output = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600 | (mode & 0o111))
-            .open(&path)
-            .map_err(|error| error.to_string())?;
-        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
-    }
-    for file in required {
-        if !root.join(file).is_file() {
-            return Err(format!("recipe archive is missing {file}"));
-        }
-    }
-    Ok(())
+    archive::stage(
+        root,
+        &decoded,
+        &["PKGBUILD", ".SRCINFO", "gsa.toml"],
+        label,
+        review,
+    )
 }
 
 impl Catalog {
@@ -862,6 +930,8 @@ fn snapshot_reason(
         topology,
         &Default::default(),
         local_root,
+        false,
+        &mut std::io::stderr(),
     )?;
     let dir = staged.path().join(path);
     let srcdest = gsa_model::config::resolve_srcdest().ok_or("cannot resolve SRCDEST")?;
