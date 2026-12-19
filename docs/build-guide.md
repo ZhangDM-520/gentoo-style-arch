@@ -681,6 +681,26 @@ Outside a workspace, GSA uses this default catalog. Override it in `gsa.conf`.
 recipe_manifest_url = https://raw.githubusercontent.com/ZhangDM-520/gsa-recipe/main/manifest.json
 ```
 
+Catalog builds, fetches and update checks (including `-Qu`) require a
+successful manifest refresh. If the remote is unavailable, retry later or
+use `GSA_RECIPE_CATALOG_SHA256` to replay a known cached manifest. Missing
+bundles still require network access.
+
+The default catalog uses a filtered Git fetch and reads the manifest at
+that commit. Publish the matching `source_tree` entries in `gsa-recipe`
+before deploying this engine. A missing or stale entry requires a publisher
+fix. If Git history rolls back, verify the upstream change with the
+maintainer. Clearing the cache discards the local rollback history.
+GSA checks shared policy at that commit and compares staged files, including
+patches and install scripts, with the selected Git trees. Custom HTTPS
+catalogs have no Git history or source-tree check. They still require matching
+archive digests and recipe declarations.
+
+A bundle mismatch stops staging. If the publication changed, start a new
+run without the continuation’s digest pin. If it stayed the same, report
+the recipe and digests to the publisher. GSA already retries a corrupt
+cache entry by downloading the expected bundle.
+
 Selected recipes are staged from verified bundles in the build user's
 `$XDG_CACHE_HOME/gsa/recipes` or `~/.cache/gsa/recipes`. Completion caches
 only the manifest. `gsa -Sy` refreshes the pacman databases. In catalog mode,

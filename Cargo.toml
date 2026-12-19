@@ -42,6 +42,7 @@ gsa-maint = { path = "crates/gsa-maint" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sha1 = "0.10"
 tar = "0.4"
 zstd = "0.13"
 object = { version = "0.36", default-features = false, features = ["read", "elf"] }

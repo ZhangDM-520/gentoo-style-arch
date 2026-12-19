@@ -680,7 +680,8 @@ fn execute(
         crate::catalog::manifest_url()
             .map_err(cmd_error)?
             .map(|url| {
-                if external_plan
+                if command == Command::Plan
+                    || command == Command::QueryUpdates
                     || gsa_model::privilege::effective_uid() == 0
                     || std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some()
                 {

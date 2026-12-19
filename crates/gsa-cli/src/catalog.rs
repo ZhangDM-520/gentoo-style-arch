@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 mod archive;
+mod publication;
 
 use gsa_model::RecipeId;
 use gsa_topo::UpdateMode;
@@ -37,15 +38,20 @@ pub(crate) struct Catalog {
     format: u32,
     #[serde(skip)]
     pub digest: String,
+    #[serde(skip)]
+    origin: Option<String>,
     pub recipes: Vec<Entry>,
     shared: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Entry {
     #[serde(flatten)]
     pub metadata: gsa_topo::CatalogRecipe,
     bundle: Bundle,
+    source_tree: Option<String>,
+    #[serde(default)]
+    source_links: BTreeMap<String, String>,
     pub update_mode: UpdateMode,
     pub stock: BTreeMap<String, String>,
 }
@@ -135,7 +141,16 @@ pub(crate) fn bounded(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-fn fetch(url: &str, seconds: &str, limit: u64) -> Option<Vec<u8>> {
+fn fetch_manifest(url: &str, seconds: &str) -> Option<Vec<u8>> {
+    fetch(
+        url,
+        seconds,
+        LIMIT,
+        &["--header", "Cache-Control: no-cache"],
+    )
+}
+
+fn fetch(url: &str, seconds: &str, limit: u64, options: &[&str]) -> Option<Vec<u8>> {
     let size = limit.to_string();
     let mut child = Command::new("curl")
         .args([
@@ -154,9 +169,9 @@ fn fetch(url: &str, seconds: &str, limit: u64) -> Option<Vec<u8>> {
             seconds,
             "--max-filesize",
             &size,
-            "--",
-            url,
         ])
+        .args(options)
+        .args(["--", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -200,7 +215,7 @@ pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
         Some((catalog, false)) => Some(catalog),
         None => None,
     };
-    if let Some(bytes) = fetch(url, "1", LIMIT) {
+    if let Some(bytes) = fetch_manifest(url, "1") {
         if let Ok(catalog) = validate(&bytes) {
             let _ = save(&path, &bytes);
             return Some(catalog);
@@ -369,7 +384,8 @@ struct StageRequest {
     interactive: bool,
     #[serde(default)]
     color: bool,
-    bundles: BTreeMap<String, Bundle>,
+    bundles: BTreeMap<String, Entry>,
+    publication: Option<Publication>,
     #[serde(default)]
     external: BTreeMap<String, crate::external::Checkout>,
     #[serde(default)]
@@ -406,7 +422,12 @@ pub(crate) fn load_for_build(url: &str) -> Result<Catalog, String> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    decode(&output.stdout).ok_or_else(|| "invalid recipe catalog".into())
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let mut catalog = decode(&output.stdout).ok_or("invalid recipe catalog")?;
+    catalog.origin = Some(url.to_owned());
+    Ok(catalog)
 }
 
 pub(crate) fn read_for_build(url: &str, out: &mut dyn Write) -> Result<(), String> {
@@ -426,22 +447,43 @@ pub(crate) fn read_for_build(url: &str, out: &mut dyn Write) -> Result<(), Strin
         if catalog.digest != pin {
             return Err("pinned recipe catalog SHA-256 mismatch".into());
         }
+        eprintln!("gsa: replaying pinned catalog {pin}; remote freshness checks skipped. Run without GSA_RECIPE_CATALOG_SHA256 for the latest recipes.");
         return out.write_all(&bytes).map_err(|error| error.to_string());
     }
-    if let Some(bytes) = fetch(url, "30", LIMIT) {
-        let catalog = validate(&bytes)?;
-        save(&pinned_path(&path, &catalog.digest), &bytes).map_err(|error| error.to_string())?;
-        save(&path, &bytes).map_err(|error| error.to_string())?;
-        return out.write_all(&bytes).map_err(|error| error.to_string());
-    }
-    let (bytes, _) = read_regular(&path, LIMIT)
-        .ok_or("cannot fetch recipe catalog and no cache is available")?;
-    let catalog = decode(&bytes).ok_or("invalid cached recipe catalog")?;
+    let bytes = publication::refresh(url, &path)?;
+    let catalog = decode(&bytes).ok_or("invalid recipe catalog")?;
     save(&pinned_path(&path, &catalog.digest), &bytes).map_err(|error| error.to_string())?;
+    save(&path, &bytes).map_err(|error| error.to_string())?;
     out.write_all(&bytes).map_err(|error| error.to_string())
 }
 
-impl Catalog {}
+#[derive(Deserialize, Serialize)]
+struct Publication {
+    url: String,
+    digest: String,
+}
+
+impl Publication {
+    fn diagnose(&self, error: String) -> String {
+        let detail = if std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some() {
+            "Pinned replay skipped revalidation. Start a new run without GSA_RECIPE_CATALOG_SHA256."
+                .to_owned()
+        } else if let Some(path) = cache_path(&self.url).filter(|_| https(&self.url)) {
+            match publication::refresh(&self.url,&path) {
+                Ok(bytes) if format!("{:x}",Sha256::digest(&bytes)) != self.digest =>
+                    "The publication changed during this run. Start a new run to select the new catalog.".to_owned(),
+                Ok(_) => "The publication is unchanged. Check the upstream bundle and manifest before retrying. Clearing the cache cannot repair a publication mismatch.".to_owned(),
+                Err(reason) => format!("Cannot revalidate the publication: {reason}"),
+            }
+        } else {
+            "Cannot resolve the publication cache.".to_owned()
+        };
+        format!(
+            "{error}\n  Locked catalog SHA-256 {}. {detail}",
+            self.digest
+        )
+    }
+}
 
 pub(crate) fn stage(
     catalog: Option<&Catalog>,
@@ -455,7 +497,7 @@ pub(crate) fn stage(
     let entries = catalog
         .into_iter()
         .flat_map(|catalog| &catalog.recipes)
-        .map(|entry| (entry.metadata.id.as_str(), &entry.bundle))
+        .map(|entry| (entry.metadata.id.as_str(), entry))
         .collect::<BTreeMap<_, _>>();
     let ids = ids.collect::<BTreeSet<_>>();
     let mut bundles = BTreeMap::new();
@@ -485,6 +527,12 @@ pub(crate) fn stage(
         interactive,
         color: interactive && crate::style::enabled(),
         bundles,
+        publication: catalog.and_then(|catalog| {
+            Some(Publication {
+                url: catalog.origin.clone()?,
+                digest: catalog.digest.clone(),
+            })
+        }),
         external: external_checkouts,
         local,
         local_root: local_root.map(Path::to_path_buf),
@@ -646,6 +694,13 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Meta
     Some((bounded(file, limit)?, metadata))
 }
 
+const SHARED_FILES: [&str; 4] = [
+    "config/build-defaults.conf",
+    "config/abi-exclusions.conf",
+    "lib/pgo.sh",
+    "lib/cups-config",
+];
+
 fn populate(
     root: &Path,
     base: &Path,
@@ -653,13 +708,7 @@ fn populate(
     review: &mut Review<'_>,
 ) -> Result<(), String> {
     for (name, content) in request.shared {
-        if !matches!(
-            name.as_str(),
-            "config/build-defaults.conf"
-                | "config/abi-exclusions.conf"
-                | "lib/pgo.sh"
-                | "lib/cups-config"
-        ) {
+        if !SHARED_FILES.contains(&name.as_str()) {
             return Err(format!("unexpected catalog shared file {name:?}"));
         }
         let path = root.join(name);
@@ -744,18 +793,34 @@ fn populate(
         )
         .map_err(|error| format!("{id}: {error}"))?;
     }
-    for (id, bundle) in request.bundles {
-        if !valid_id(&id) || !valid_bundle(&bundle) {
+    for (id, entry) in request.bundles {
+        let bundle = &entry.bundle;
+        if !valid_id(&id) || entry.metadata.id != id || !valid_bundle(bundle) {
             return Err(format!("invalid recipe bundle record for {id:?}"));
         }
-        let bytes = bundle_bytes(base, &bundle).map_err(|error| format!("{id}: {error}"))?;
+        let diagnose = |error: String| {
+            let detail = match &request.publication {
+                Some(publication) => publication.diagnose(error),
+                None => error,
+            };
+            format!("{id}: {detail}")
+        };
+        let bytes = bundle_bytes(base, bundle).map_err(diagnose)?;
+        let directory = root.join("packages").join(&id);
         unpack(
-            &root.join("packages").join(&id),
+            &directory,
             &bytes,
             &format!("catalog {id} SHA-256 {}", bundle.sha256),
             review,
         )
         .map_err(|error| format!("{id}: {error}"))?;
+        entry
+            .metadata
+            .verify_staged(&directory, entry.update_mode, &entry.stock)
+            .map_err(diagnose)?;
+        if let Some(publication) = &request.publication {
+            publication::verify_files(publication, &entry, &directory).map_err(diagnose)?;
+        }
     }
     Ok(())
 }
@@ -782,16 +847,21 @@ fn bundle_bytes(base: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {
     let path = base
         .join("bundles")
         .join(format!("{}.tar.gz", bundle.sha256));
-    let valid = |bytes: &Vec<u8>| format!("{:x}", Sha256::digest(bytes)) == bundle.sha256;
-    if let Some(bytes) = read_regular(&path, BUNDLE_LIMIT)
-        .map(|(bytes, _)| bytes)
-        .filter(valid)
-    {
-        return Ok(bytes);
-    }
-    let bytes = fetch(&bundle.url, "60", BUNDLE_LIMIT).ok_or("cannot download recipe bundle")?;
-    if !valid(&bytes) {
-        return Err("recipe bundle SHA-256 mismatch".into());
+    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let cache = match read_regular(&path, BUNDLE_LIMIT) {
+        Some((bytes, _)) if digest(&bytes) == bundle.sha256 => return Ok(bytes),
+        Some(_) => "corrupt cached bundle ignored",
+        None => "no usable cached bundle",
+    };
+    let bytes = fetch(&bundle.url, "60", BUNDLE_LIMIT, &[]).ok_or_else(|| {
+        format!(
+            "cannot download recipe bundle (expected SHA-256 {}, {cache})",
+            bundle.sha256
+        )
+    })?;
+    let received = digest(&bytes);
+    if received != bundle.sha256 {
+        return Err(format!("recipe bundle SHA-256 mismatch ({cache})\n  expected {}\n  received {received} from download",bundle.sha256));
     }
     save(&path, &bytes).map_err(|error| error.to_string())?;
     Ok(bytes)

@@ -2368,6 +2368,30 @@ records, ambiguous providers, and dependency cycles. It exits 0 on a valid
 catalog and 2 with a diagnostic on failure.
 
 
+*Amendment (2026-12-18, remote catalog freshness).* Unpinned catalog
+builds, fetches and update checks including unprivileged `-Qu` request HTTP
+revalidation and require a valid remote manifest. A failed refresh stops
+selection. This includes build plans. Completion remains advisory. An
+explicit digest replay announces that it bypasses remote refresh.
+
+For the built-in URL the build user fetches Git commit and tree metadata
+without a checkout, starting at depth one. The manifest at that exact
+commit must match its Git blob. Each package directory must have exactly
+one catalog entry with a matching `source_tree` Git tree ID. Shared policy
+files must match the paths and blob contents at the same commit. The remote head
+must equal or descend from the last head accepted in this cache. Custom HTTPS URLs carry no Git origin
+and use manifest validation alone.
+
+Staging checks the SHA-256 of cached and downloaded bundles, the parsed
+`gsa.toml` and split `.SRCINFO` against the selected entry and, for the
+built-in catalog with tree IDs, all staged files and executable bits against
+that Git tree. The optional `source_links` map records original relative link
+targets. Their staged regular copies must match the tracked targets. On a
+download, digest or declaration mismatch the unpinned staging helper
+rechecks publication once for diagnostics. It never replaces a locked
+selection. A corrupt cached bundle is ignored and replaced on a successful
+verified download.
+
 *Amendment (2026-11-30, catalog-backed build and update).* With
 `recipe_manifest_url` set, `-Sl`, `-Qt`, `-Qg` and build selection read the
 catalog metadata. Build runs select the scope with the existing graph and

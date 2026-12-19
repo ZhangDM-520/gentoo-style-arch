@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use gsa_model::RecipeId;
 use gsa_recipe::dependency::{atom, satisfies, Atom, CmpOp};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{parse_topology, read_file, ConstProbe, FsProbe, RecipeProbe, Topology, TopologyError};
 
@@ -15,7 +15,7 @@ struct Marker {
     standalone: bool,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateMode {
     Stable,
@@ -43,7 +43,7 @@ pub fn read_recipe_declaration(path: &Path) -> Result<RecipeDeclaration, Topolog
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     id: String,
@@ -66,7 +66,7 @@ struct Manifest {
 }
 
 /// Recipe declarations and source metadata available without a recipe bundle.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CatalogRecipe {
     pub id: String,
     pub path: String,
@@ -80,13 +80,13 @@ pub struct CatalogRecipe {
 
 type SourceFields = BTreeMap<String, Vec<String>>;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CatalogSources {
     base: SourceFields,
     pub outputs: BTreeMap<String, SourceFields>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct CatalogOverrides {
     checks: bool,
@@ -134,6 +134,51 @@ impl CatalogSources {
 }
 
 impl CatalogRecipe {
+    /// Verify the archive against the same declarations used to select its dependencies.
+    pub fn verify_staged(
+        &self,
+        directory: &Path,
+        mode: UpdateMode,
+        stock: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let actual = read_manifest(&directory.join("gsa.toml")).map_err(|e| e.to_string())?;
+        if actual != self.manifest(Some(mode), stock.clone()) {
+            return Err("gsa.toml differs from the recipe catalog".into());
+        }
+        let path = directory.join(".SRCINFO");
+        let text = read_file(&path).map_err(|e| e.to_string())?;
+        let parsed = gsa_recipe::parse_srcinfo_sections(&text, &path.to_string_lossy())
+            .map_err(|e| e.to_string())?;
+        let count = parsed.outputs.len();
+        let outputs: BTreeMap<_, _> = parsed.outputs.into_iter().collect();
+        if parsed.base != borrow_fields(&self.srcinfo.base)
+            || count != self.srcinfo.outputs.len()
+            || self
+                .srcinfo
+                .outputs
+                .iter()
+                .any(|(name, fields)| outputs.get(name.as_str()) != Some(&borrow_fields(fields)))
+        {
+            return Err(".SRCINFO differs from the recipe catalog".into());
+        }
+        Ok(())
+    }
+
+    fn manifest(&self, mode: Option<UpdateMode>, stock: BTreeMap<String, String>) -> Manifest {
+        Manifest {
+            id: self.id.clone(),
+            groups: self.groups.clone(),
+            tags: self.tags.clone(),
+            checks: self.topology.checks,
+            provides: self.topology.provides.clone(),
+            depends: self.topology.depends.clone(),
+            external: self.topology.external.clone(),
+            provider_overrides: self.topology.provider_overrides.clone(),
+            update_mode: mode,
+            stock,
+        }
+    }
+
     pub fn checks_enabled(&self) -> bool {
         self.topology.checks
     }
@@ -160,18 +205,7 @@ impl CatalogRecipe {
                 .map(|(name, fields)| (name.as_str(), borrow_fields(fields)))
                 .collect(),
         };
-        let metadata = Manifest {
-            id: self.id,
-            groups: self.groups,
-            tags: self.tags,
-            checks: self.topology.checks,
-            provides: self.topology.provides,
-            depends: self.topology.depends,
-            external: self.topology.external,
-            provider_overrides: self.topology.provider_overrides,
-            update_mode: None,
-            stock: BTreeMap::new(),
-        };
+        let metadata = self.manifest(None, BTreeMap::new());
         validate_fields(&origin, &self.path, &metadata)?;
         from_sections(origin.clone(), self.path, metadata, &origin, sections)
     }
@@ -661,6 +695,48 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn staged_catalog_matches_declarations_and_split_sections() {
+        let store = Store::new();
+        let dir = store.0.join("packages/stable/demo");
+        let declaration = "update_mode='stable'\n[provider_overrides]\ncodec='libcodec'";
+        let outputs = "pkgname = z\ndepends = codec\npkgname = a";
+        store.add("demo", declaration, outputs);
+        let row: CatalogRecipe = toml::from_str(
+            r#"
+            id='demo'
+            path='packages/demo'
+            groups=['stable']
+            [topology.provider_overrides]
+            codec='libcodec'
+            [srcinfo.base]
+            pkgbase=['demo']
+            pkgver=['2']
+            pkgrel=['1']
+            [srcinfo.outputs.a]
+            [srcinfo.outputs.z]
+            depends=['codec']
+        "#,
+        )
+        .unwrap();
+        let check = || row.verify_staged(&dir, UpdateMode::Stable, &BTreeMap::new());
+        check().unwrap();
+        store.add("demo", "update_mode='stable'", outputs);
+        assert!(check().unwrap_err().contains("gsa.toml"));
+        store.add(
+            "demo",
+            declaration,
+            "pkgname = z\npkgname = a\ndepends = codec",
+        );
+        assert!(check().unwrap_err().contains(".SRCINFO"));
+        store.add(
+            "demo",
+            declaration,
+            "pkgname = z\ndepends = codec\npkgname = z\ndepends = codec",
+        );
+        assert!(check().unwrap_err().contains(".SRCINFO"));
     }
 
     #[test]
