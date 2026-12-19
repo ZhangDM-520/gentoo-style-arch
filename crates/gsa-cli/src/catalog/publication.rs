@@ -128,9 +128,9 @@ fn tree_files(listing: &str) -> Result<BTreeMap<&str, (&str, &str)>, String> {
 
 pub(super) fn refresh(url: &str, path: &Path) -> Result<Vec<u8>, String> {
     if url != gsa_model::config::DEFAULT_RECIPE_MANIFEST_URL {
-        let bytes = fetch_manifest(url, "30").ok_or(
-            "cannot refresh recipe catalog; refusing to select recipes from an unverified cache",
-        )?;
+        let bytes = fetch_manifest(url, "30").map_err(|error| format!(
+            "cannot refresh recipe catalog: {error}; refusing to select recipes from an unverified cache",
+        ))?;
         validate(&bytes)?;
         return Ok(bytes);
     }
@@ -181,7 +181,7 @@ pub(super) fn refresh(url: &str, path: &Path) -> Result<Vec<u8>, String> {
     }
     let immutable = url.replace("/main/", &format!("/{head}/"));
     let bytes = fetch_manifest(&immutable, "30")
-        .ok_or_else(|| format!("cannot refresh recipe manifest at {head}"))?;
+        .map_err(|error| format!("cannot refresh recipe manifest at {head}: {error}"))?;
     repo.verify_manifest(&head, &bytes)?;
     let catalog = validate(&bytes)?;
     repo.check_trees(&head, &catalog)?;

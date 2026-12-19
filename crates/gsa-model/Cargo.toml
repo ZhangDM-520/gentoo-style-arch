@@ -7,3 +7,4 @@ description = "Core types of the native gsa engine: recipe identity, topology re
 
 [dependencies]
 serde = { workspace = true }
+rustix = { version = "1", features = ["fs", "process"] }

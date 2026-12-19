@@ -487,6 +487,60 @@ source=("a-$pkgver.tar.gz::https://example.org/a-$pkgver.tar.gz" "b-$pkgver.tar.
 sha256sums=('old-a' 'old-b' 'old-c' 'SKIP')
 "#;
 
+#[test]
+fn stock_version_cannot_relabel_an_unchanged_primary_git_pin() {
+    let s = Scratch::new("unchanged_stock_pin");
+    for (name, pin, kind) in [
+        ("signed-tag", "tag=v1.0?signed", "tag"),
+        ("fixed-commit", "commit=1234567890abcdef", "commit"),
+    ] {
+        let recipe = format!(
+            r#"pkgname=(demo)
+pkgver=1.0
+pkgrel=1
+source=("git+https://example.org/demo-$pkgver.git#{pin}")
+sha256sums=('SKIP')
+"#,
+        );
+        let dir = s.recipe("stable", name, &recipe);
+        let before = pkgbuild_bytes(&dir);
+        fs::create_dir(dir.join("src")).unwrap();
+        let provider = FakeProvider::new(ProviderFamily::Arch, "1.1");
+        let report = sync_arch_recipe(&dir, &provider, &s.policy(), &["stock-demo".into()], None);
+        assert!(
+            matches!(
+                report.outcome,
+                SyncOutcome::Deferred { reason: DeferReason::AnchoringRefused, ref message, .. }
+                if message.contains("stock-demo")
+                    && message.contains(&format!("primary Git {kind} is unchanged"))
+                    && !message.contains(pin)
+            ),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(pkgbuild_bytes(&dir), before);
+        assert!(dir.join("src").is_dir());
+
+        let mut same_version = FakeProvider::new(ProviderFamily::Arch, "1.0");
+        same_version.answer = Ok(VersionAnswer::Found(VersionFields::parse("1.0-2").unwrap()));
+        let release = sync_arch_recipe(
+            &dir,
+            &same_version,
+            &s.policy(),
+            &["stock-demo".into()],
+            None,
+        );
+        assert!(
+            matches!(
+                release.outcome,
+                SyncOutcome::ReleaseMoved { ref new, .. } if new == "1.0-2"
+            ),
+            "{:?}",
+            release.outcome
+        );
+    }
+}
+
 /// Place the three "fetched" artifacts the rewrite will move to at 1.1.
 fn stage_rule18_fetches(scratch: &Scratch, dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let a: Vec<u8> = b"AAA-artifact-bytes".to_vec();

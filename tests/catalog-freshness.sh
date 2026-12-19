@@ -54,6 +54,10 @@ def publish():
 first = publish()
 Path('curl').write_text("""#!/bin/sh
 for url do :; done
+if [ -n "$FAIL_CURL" ]; then
+    echo "HTTP 404 $url" >&2
+    exit "$FAIL_CURL"
+fi
 echo "$url" >> requests
 case "$url" in
 *.tar.gz) cat bundle ;;
@@ -69,7 +73,22 @@ def read(error=None):
     else:
         assert not r.returncode and r.stdout==manifest.read_text(),r
     return r
+def download_failure_classes():
+    probe='https://example.invalid/catalog?token=private-fixture'
+    path=root/'cache/gsa/catalogs'/(hashlib.sha256(probe.encode()).hexdigest()+'.json')
+    path.write_bytes(manifest.read_bytes())
+    for code, cause in [('22','HTTP error'), ('28','timed out'), ('63','size limit'),
+                        ('18','transport failure'), ('','cannot start curl')]:
+        env=dict(os.environ,FAIL_CURL=code)
+        if not code:
+            env['PATH']=str(root/'empty')
+        result=subprocess.run([sys.argv[1],'--read-recipe-catalog',probe],
+                              env=env,capture_output=True,text=True)
+        assert result.returncode and not result.stdout and cause in result.stderr,result
+        assert 'private-fixture' not in result.stderr
+        assert path.read_bytes()==manifest.read_bytes()
 read()
+download_failure_classes()
 assert first in Path('requests').read_text(), 'manifest URL must pin the remote commit'
 Path("manifest.json").write_text("wrong")
 cache=root/'cache/gsa/catalogs'/(hashlib.sha256(url.encode()).hexdigest()+'.json')
@@ -158,12 +177,13 @@ cached=root/'cache/gsa/recipes/bundles'/(entry['bundle']['sha256']+'.tar.gz')
 cached.write_bytes(b'corrupt')
 stage()
 assert cached.read_bytes()==Path('bundle').read_bytes()
-cached.unlink()
+cached.write_bytes(b'corrupt')
 Path('bundle').write_bytes(b'wrong')
 Path('requests').write_text('')
 message=stage('SHA-256 mismatch').stderr
+assert 'corrupt cached bundle ignored' in message
 assert entry['bundle']['sha256'] in message and hashlib.sha256(b'wrong').hexdigest() in message,message
-assert len(Path('requests').read_text().splitlines())==2 and not cached.exists()
+assert len(Path('requests').read_text().splitlines())==2 and cached.read_bytes()==b'corrupt'
 assert 'unchanged' in message,message
 locked=entry['bundle']['sha256']
 entry['bundle']['sha256']=hashlib.sha256(b'other').hexdigest()

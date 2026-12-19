@@ -77,6 +77,7 @@ recipe external-aur external-aur 1 'fixture-provider>=2'
 recipe external-stock external-split 2 'fixture-installed>=3' 'fixture-provider=2'
 recipe external-bad external-bad 1 '' fixture-provider=2
 recipe alternate-aur alternate-aur 1 '' external-aur
+recipe outage-parent outage-parent 1 "outage>=2"
 recipe external-parent external-parent 1 external-aur
 recipe late-parent late-parent 1 sibling-b
 recipe tool-suite tool-client 1
@@ -138,7 +139,7 @@ for arg; do
         'arg[]=sibling-b')
             printf '{"results":[{"Name":"sibling-b","PackageBase":"external-aur","Version":"1-1"}]}\n'
             exit 0 ;;
-        'arg[]=external-links'|'arg[]=late-parent'|'arg[]=alternate-aur'|'arg[]=external-aur'|'arg[]=external-bad'|'arg[]=external-parent'|'arg[]=external-exact'|'arg[]=external-cycle-'*|'arg[]=external-ambiguous')
+        'arg[]=outage-parent'|'arg[]=external-links'|'arg[]=late-parent'|'arg[]=alternate-aur'|'arg[]=external-aur'|'arg[]=external-bad'|'arg[]=external-parent'|'arg[]=external-exact'|'arg[]=external-cycle-'*|'arg[]=external-ambiguous')
             name=${arg#*=}
             printf '{"results":[{"Name":"%s","PackageBase":"%s","Version":"1-1"}]}\n' "$name" "$name"
             exit 0
@@ -264,6 +265,31 @@ chmod +x "$fixture/bin/"*
 export PATH="$fixture/bin:$PATH"
 cd "$fixture/outside"
 opts=(--leaf --machine --config "$fixture/pacman.conf" --no-build-dir-prompt --no-prefetch)
+local_refusal_stays_local() {
+    local dir="$fixture/local" id target rc
+    make_workspace "$dir"
+    for id in local-base Camel camel; do
+        set_topology_record "$dir" "$id" misc
+        printf 'pkgname=%s\npkgver=1\npkgrel=1\narch=(any)\nsource=()\n' "$id" >"$dir/packages/$id/PKGBUILD"
+    done
+    touch "$fixture/log"
+    for target in local-base-snapshot CAMEL; do
+        rc=0
+        (cd "$dir" && "$engine" -S --dry-run "${opts[@]}" "$target") >"$fixture/error" 2>&1 || rc=$?
+        [[ $rc == 2 ]] || fail "$target returned $rc"
+        case $target in
+            CAMEL) grep -Fq "ambiguous case-variant reference 'CAMEL'" "$fixture/error" ;;
+            *) grep -Fq "'local-base' is not a snapshot" "$fixture/error" ;;
+        esac || { cat "$fixture/error" >&2; fail "lost local refusal for $target"; }
+        assert_absent '^(rpc|fetch) ' "$fixture/log"
+        rc=0
+        (cd "$dir" && "$engine" -S --dry-run "${opts[@]}" outage "$target") >"$fixture/error" 2>&1 || rc=$?
+        [[ $rc == 2 ]] || fail "mixed selection with $target returned $rc"
+        assert_absent '^(rpc|fetch) ' "$fixture/log"
+    done
+}
+local_refusal_stays_local
+
 
 "$engine" -S --dry-run "${opts[@]}" external-aur >"$fixture/plan" 2>"$fixture/notes"
 [[ $(rr2_scalar order <"$fixture/plan") == 'external-stock external-aur' ]]
@@ -314,10 +340,14 @@ if ! grep -qx 'order: external-stock external-exact' "$fixture/arch-plan"; then
 fi
 
 
-if "$engine" -S --dry-run "${opts[@]}" outage >"$fixture/error" 2>&1; then
-    fail 'expected a transport failure'
-fi
+rc=0
+"$engine" -S --dry-run "${opts[@]}" outage >"$fixture/error" 2>&1 || rc=$?
+[[ $rc == 3 ]] || fail "AUR outage returned $rc"
 grep -q 'AUR lookup for outage: simulated AUR outage' "$fixture/error"
+rc=0
+"$engine" -S --dry-run "${opts[@]}" outage-parent >"$fixture/error" 2>&1 || rc=$?
+[[ $rc == 3 ]] || fail "dependency outage returned $rc"
+grep -Fq "outage-parent: outage>=2: AUR lookup for outage: simulated AUR outage" "$fixture/error"
 
 if "$engine" -S --dry-run "${opts[@]}" external-cycle-a >"$fixture/error" 2>&1; then
     fail 'expected the source dependency cycle to be refused'

@@ -795,33 +795,9 @@ fn run_upgrade_inner(
             let recipe_dir = root.join(&record.path);
             match discover_recipe(&recipe_dir) {
                 Ok(found) => {
-                    // Rule 71: an unreadable file is NOT an absent one. A
-                    // sweep that dropped a damaged archive installed the rest
-                    // and reported `success rc 0` — the shrunken set was
-                    // invisible in the record (blind-review 2026-11-11,
-                    // skeptic). The subject refuses whole: `-Ua` is one
-                    // transaction, so nothing lands and the record names the
-                    // archive.
-                    if !found.unreadable.is_empty() {
-                        items.push(Item::Rejected(unreadable_row(
-                            record.id.as_str(),
-                            &found.unreadable,
-                        )));
-                        continue;
-                    }
-                    if found.candidates.is_empty() {
-                        // Not eligible: the recipe has no archives at all
-                        // (`-Ua` installs the workspace's built archives).
-                        continue;
-                    }
-                    if !found.missing.is_empty() || found.mixed_versions {
-                        items.push(Item::Rejected(vec![partial_set_row(
-                            record.id.as_str(),
-                            &recipe_dir,
-                            &found.missing,
-                            found.mixed_versions,
-                        )]));
-                    } else {
+                    if let Some(rows) = discovery_problem(record.id.as_str(), &found) {
+                        items.push(Item::Rejected(rows));
+                    } else if !found.candidates.is_empty() {
                         items.push(Item::Recipe(found.candidates));
                     }
                 }
@@ -869,26 +845,8 @@ fn run_upgrade_inner(
                 let recipe_dir = root.join(&record.path);
                 match discover_recipe(&recipe_dir) {
                     Ok(found) => {
-                        // ZERO archives is the empty-list class (the `all`
-                        // branch above skips it too): the expectation that
-                        // makes `missing` non-empty must not relabel
-                        // "nothing was built" as a shrunken set. An
-                        // unreadable archive refuses the subject whoever else
-                        // is readable (rule 71).
-                        if !found.unreadable.is_empty() {
-                            items.push(Item::Rejected(unreadable_row(
-                                record.id.as_str(),
-                                &found.unreadable,
-                            )));
-                        } else if !found.candidates.is_empty()
-                            && (!found.missing.is_empty() || found.mixed_versions)
-                        {
-                            items.push(Item::Rejected(vec![partial_set_row(
-                                record.id.as_str(),
-                                &recipe_dir,
-                                &found.missing,
-                                found.mixed_versions,
-                            )]));
+                        if let Some(rows) = discovery_problem(record.id.as_str(), &found) {
+                            items.push(Item::Rejected(rows));
                         } else {
                             items.push(Item::Recipe(found.candidates));
                         }
@@ -1056,14 +1014,27 @@ fn run_upgrade_inner(
             }
         };
         match discover_recipe(&recipe_dir) {
-            Ok(found)
-                if !found.candidates.is_empty()
-                    && found.missing.is_empty()
-                    && !found.mixed_versions =>
-            {
-                items.push(Item::Recipe(found.candidates));
+            Ok(found) => {
+                if let Some(rows) = discovery_problem(id, &found) {
+                    for row in rows {
+                        let _ = writeln!(err, "gsa: note: {}: {}", row.subject, row.reason);
+                    }
+                    items.push(uncovered());
+                } else if found.candidates.is_empty() {
+                    let _ = writeln!(
+                        err,
+                        "gsa: note: {id}: no built archives in {}; build the complete consumer archive set before retrying",
+                        found.recipe_dir.display()
+                    );
+                    items.push(uncovered());
+                } else {
+                    items.push(Item::Recipe(found.candidates));
+                }
             }
-            _ => items.push(uncovered()),
+            Err(message) => {
+                let _ = writeln!(err, "gsa: note: {id}: discover-failed {message}");
+                items.push(uncovered());
+            }
         }
     }
     candidates = items
@@ -1639,13 +1610,22 @@ fn parked_subjects(state_dir: &Path) -> Result<BTreeMap<String, String>, String>
     Ok(parks)
 }
 
-/// §E.5's park report row: a subject the build path parked stands down
-/// before discovery — "reports `parked` when no trustworthy archive or no
-/// valid install position exists at all" — so a stale twin never installs
-/// and discovery damage (a shrunken set) never preempts the park with a
-/// `refuse` row.
-/// A named recipe whose only archives are unreadable: refuse, naming each
-/// file and why (rule 71 — an unreadable archive is not an absent one).
+/// Refuse unreadable matching files or an incomplete set in every discovery path.
+fn discovery_problem(id: &str, found: &gsa_install::RecipeArchives) -> Option<Vec<DecisionRow>> {
+    if !found.unreadable.is_empty() {
+        Some(unreadable_row(id, &found.unreadable))
+    } else if !found.candidates.is_empty() && (!found.missing.is_empty() || found.mixed_versions) {
+        Some(vec![partial_set_row(
+            id,
+            &found.recipe_dir,
+            &found.missing,
+            found.mixed_versions,
+        )])
+    } else {
+        None
+    }
+}
+
 fn unreadable_row(id: &str, bad: &[(std::path::PathBuf, String)]) -> Vec<DecisionRow> {
     bad.iter()
         .map(|(path, error)| DecisionRow {

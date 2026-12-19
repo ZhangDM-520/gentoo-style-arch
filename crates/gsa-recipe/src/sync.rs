@@ -1766,6 +1766,12 @@ pub enum SnapshotRefusal {
     /// The recipe has no `pkgver()` to evaluate, so the version a pin implies
     /// cannot be derived here.
     PkgverFunctionMissing,
+    /// Recipe code ran and failed to compute a version.
+    PkgverExecutionFailed { detail: String },
+    /// Git could not compare the recorded and candidate commits.
+    AncestryProbeFailed { detail: String },
+    /// Git could not establish the mirror ref evidence.
+    RefProbeFailed { detail: String },
     /// The recipe's own `pkgver()` could not be evaluated at the new commit.
     PkgverEvaluationFailed {
         /// The tool's own words (its last line), for the message.
@@ -1788,7 +1794,10 @@ impl SnapshotRefusal {
             SnapshotRefusal::MirrorMissing { .. } => "mirror-missing",
             SnapshotRefusal::MirrorUnusable { .. } => "mirror-unusable",
             SnapshotRefusal::PkgverFunctionMissing => "pkgver-function-missing",
-            SnapshotRefusal::PkgverEvaluationFailed { .. } => "pkgver-evaluation-failed",
+            SnapshotRefusal::AncestryProbeFailed { .. } => "ancestry-probe-failed",
+            SnapshotRefusal::RefProbeFailed { .. } => "ref-probe-failed",
+            SnapshotRefusal::PkgverEvaluationFailed { .. }
+            | SnapshotRefusal::PkgverExecutionFailed { .. } => "pkgver-evaluation-failed",
             SnapshotRefusal::PkgverUnsafe { .. } => "pkgver-unsafe",
         }
     }
@@ -1811,10 +1820,13 @@ impl SnapshotRefusal {
             SnapshotRefusal::MirrorUnusable { path, detail } => format!(
                 "the source mirror '{path}' exists but is not a usable git repository ({detail}) — repair it with 'gsa -Md --fix', or delete it to re-fetch"
             ),
+            SnapshotRefusal::AncestryProbeFailed { detail }
+            | SnapshotRefusal::RefProbeFailed { detail } => detail.clone(),
             SnapshotRefusal::PkgverFunctionMissing => {
                 "the recipe has no pkgver() function, so the version its pin implies cannot be derived — pin it by hand".to_string()
             }
-            SnapshotRefusal::PkgverEvaluationFailed { detail } => format!(
+            SnapshotRefusal::PkgverEvaluationFailed { detail }
+            | SnapshotRefusal::PkgverExecutionFailed { detail } => format!(
                 "the recipe's pkgver() could not be evaluated at the new commit ({detail})"
             ),
             SnapshotRefusal::PkgverUnsafe { value } => format!(
@@ -1850,21 +1862,41 @@ fn snapshot_git() -> Command {
 }
 
 /// Verify that a candidate advances the recorded snapshot on its mirror.
-pub fn snapshot_is_ancestor(mirror: &Path, previous: &str, candidate: &str) -> bool {
+pub fn snapshot_is_ancestor(
+    mirror: &Path,
+    previous: &str,
+    candidate: &str,
+) -> Result<bool, String> {
     let valid = |sha: &str| {
         (7..=64).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
     };
     if !valid(previous) || !valid(candidate) {
-        return false;
+        return Err("snapshot ancestry requires hexadecimal commit IDs".into());
     }
-    snapshot_git()
+    let probe = || {
+        format!(
+            "git merge-base in {} comparing {previous} to {candidate}",
+            mirror.display()
+        )
+    };
+    let status = gsa_model::privilege::build_command("git")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(mirror)
         .args(["merge-base", "--is-ancestor", previous, candidate])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .map_err(|error| format!("{} could not start: {error}", probe()))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "{} returned {status}; check that the source mirror contains both commits",
+            probe()
+        )),
+    }
 }
 
 /// Recreate the `refs/` directory a bare mirror is required to have.
@@ -1991,24 +2023,44 @@ pub fn snapshot_commit_before(
     boundary: &str,
 ) -> Result<String, SnapshotRefusal> {
     let last = candidates.last().map(|s| s.as_str()).unwrap_or("HEAD");
-    let mut tip: Option<String> = None;
-    for c in candidates {
-        let out = snapshot_git()
+    let failed = |stage: &str, reference: &str, error: String| {
+        SnapshotRefusal::RefProbeFailed {
+        detail: format!(
+            "git {stage} for {reference} in {}: {error}; check that the build user can access the mirror and fetch the required refs",
+            root.display()
+        ),
+    }
+    };
+    let git = || {
+        let mut cmd = gsa_model::privilege::build_command("git");
+        cmd.env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        cmd
+    };
+    let mut tip = None;
+    for reference in candidates {
+        let out = git()
             .arg("-C")
             .arg(root)
-            .args(["rev-parse", "--verify", "--quiet"])
-            .arg(format!("{c}^{{commit}}"))
-            .output();
-        if let Ok(o) = out {
-            if o.status.success() {
-                tip = Some(String::from_utf8_lossy(&o.stdout).trim().to_string());
+            .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+            .arg(format!("{reference}^{{commit}}"))
+            .output()
+            .map_err(|error| failed("rev-parse", reference, error.to_string()))?;
+        match out.status.code() {
+            Some(0) => {
+                tip = Some((
+                    reference,
+                    String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                ));
                 break;
             }
+            Some(1) => {}
+            _ => return Err(failed("rev-parse", reference, out.status.to_string())),
         }
     }
-    let Some(tip) = tip else {
+    let Some((reference, tip)) = tip else {
         return Err(SnapshotRefusal::RefUnresolvable {
-            reference: last.to_string(),
+            reference: format!("{last} (mirror {})", root.display()),
         });
     };
     // `rev-list -1 --before` takes the boundary as EXCLUSIVE of anything at or
@@ -2022,7 +2074,7 @@ pub fn snapshot_commit_before(
     // the live `rust` mirror 25 of 30 boundaries picked off-mainline and one
     // picked a `clippy` commit, whose tree has no `compiler/` at all — a pin
     // that is not a snapshot of this project (2026-11-15).
-    let out = snapshot_git()
+    let out = git()
         .arg("-C")
         .arg(root)
         .args([
@@ -2044,12 +2096,8 @@ pub fn snapshot_commit_before(
                 Ok(sha)
             }
         }
-        Ok(_) => Err(SnapshotRefusal::RefUnresolvable {
-            reference: last.to_string(),
-        }),
-        Err(_) => Err(SnapshotRefusal::MirrorMissing {
-            path: root.display().to_string(),
-        }),
+        Ok(output) => Err(failed("rev-list", reference, output.status.to_string())),
+        Err(error) => Err(failed("rev-list", reference, error.to_string())),
     }
 }
 
@@ -2204,17 +2252,24 @@ pub fn snapshot_pkgver_at(
         .map_err(|e| SnapshotRefusal::PkgverEvaluationFailed {
             detail: format!("bash: {e}"),
         })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
     match out.status.code() {
         Some(0) => {
-            let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let value = stdout
+                .strip_prefix("pkgver-present\n")
+                .ok_or_else(|| SnapshotRefusal::PkgverExecutionFailed {
+                    detail: "the evaluator returned without running pkgver()".into(),
+                })?
+                .trim()
+                .to_string();
             if !version_value_ok(VersionField::Pkgver, &value) {
                 return Err(SnapshotRefusal::PkgverUnsafe { value });
             }
             Ok(value)
         }
-        Some(2) => Err(SnapshotRefusal::PkgverFunctionMissing),
-        _ => Err(SnapshotRefusal::PkgverEvaluationFailed {
-            detail: summary_line(&out.stderr),
+        Some(2) if stdout == "pkgver-absent\n" => Err(SnapshotRefusal::PkgverFunctionMissing),
+        _ => Err(SnapshotRefusal::PkgverExecutionFailed {
+            detail: format!("recipe evaluation returned {}", out.status),
         }),
     }
 }
@@ -2229,8 +2284,12 @@ export srcdir startdir pkgdir
 mkdir -p "$pkgdir" || exit 1
 cd "$startdir" || exit 1
 source ./PKGBUILD >/dev/null 2>&1 || exit 1
-type pkgver >/dev/null 2>&1 || exit 2
+if [[ $(type -t pkgver) != function ]]; then
+    printf 'pkgver-absent\n'
+    exit 2
+fi
 cd "$srcdir" || exit 1
+printf 'pkgver-present\n'
 pkgver
 "#;
 
@@ -2374,8 +2433,12 @@ fn sync_snapshot_inner(
     // pin already recorded (a re-run later in the same week). Only forward
     // moves are written, so a second `-Syu` in one week is a no-op rather than
     // a rewind.
-    if !snapshot_is_ancestor(&mirror, &source.commit, &sha) {
-        return SyncReport::nochange(pkg, NoChangeReason::Current);
+    match snapshot_is_ancestor(&mirror, &source.commit, &sha) {
+        Ok(true) => {}
+        Ok(false) => return SyncReport::nochange(pkg, NoChangeReason::Current),
+        Err(detail) => {
+            return defer(SnapshotRefusal::AncestryProbeFailed { detail });
+        }
     }
 
     // The version the new pin implies, from the recipe's OWN pkgver(), in the
@@ -2411,9 +2474,10 @@ fn sync_snapshot_inner(
             report.log = vec![message];
             return report;
         }
-        Err(e @ SnapshotRefusal::PkgverUnsafe { .. }) => {
-            return refuse(e, RestoreStatus::NothingToRestore)
-        }
+        Err(
+            e @ (SnapshotRefusal::PkgverUnsafe { .. }
+            | SnapshotRefusal::PkgverExecutionFailed { .. }),
+        ) => return refuse(e, RestoreStatus::NothingToRestore),
         Err(e) => return defer(e),
     };
     // The skew the pin uncovers: the committed `pkgver` must equal what the
@@ -3327,30 +3391,24 @@ pub fn arch_version(name: &str, conf: Option<&Path>) -> Result<VersionAnswer, Pr
     let err_text = String::from_utf8_lossy(&out.stderr).to_string();
     let combined = format!("{text}{err_text}");
     if out.status.success() {
-        if text.trim().is_empty() {
-            // A zero-exit answer that advertises nothing: nothing to sync to.
-            return Ok(VersionAnswer::UnknownName);
-        }
         let version = text
             .lines()
-            .find_map(|l| l.strip_prefix("Version"))
-            .and_then(|l| l.trim_start().strip_prefix(':'))
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default();
-        if version.is_empty() {
-            return Ok(VersionAnswer::UnknownName);
-        }
-        return match VersionFields::parse(&version) {
-            Some(v) => Ok(VersionAnswer::Found(v)),
-            None => Ok(VersionAnswer::QueryFailed(format!(
-                "cannot parse repository version '{version}'"
-            ))),
-        };
+            .find_map(|line| line.strip_prefix("Version"))
+            .and_then(|line| line.trim_start().strip_prefix(':'))
+            .and_then(|version| VersionFields::parse(version.trim()));
+        return Ok(match version {
+            Some(version) => VersionAnswer::Found(version),
+            None => VersionAnswer::QueryFailed("pacman returned no readable Version field".into()),
+        });
     }
-    if combined.contains("was not found") {
+    let missing = format!("error: package '{name}' was not found");
+    if combined.lines().any(|line| line.trim() == missing) {
         return Ok(VersionAnswer::UnknownName);
     }
-    Ok(VersionAnswer::QueryFailed(combined.trim().to_string()))
+    Ok(VersionAnswer::QueryFailed(format!(
+        "pacman -Si returned {}",
+        out.status
+    )))
 }
 
 impl VersionProvider for ArchOfficial {
@@ -4952,7 +5010,7 @@ pub fn sync_arch_recipe(
     // Query loop: "name unknown" continues to the next candidate; a real
     // query failure aborts as unverified-freshness.
     let mut found: Option<(String, VersionFields)> = None;
-    let mut query_failure: Option<String> = None;
+    let mut query_failure = None;
     for c in &candidates {
         let answer = if conf.is_some() {
             arch_version(c, conf)
@@ -4969,7 +5027,7 @@ pub fn sync_arch_recipe(
             | Err(ProviderError::Invalid(m))
             | Err(ProviderError::ToolMissing(m))
             | Err(ProviderError::Outage(m)) => {
-                query_failure = Some(m);
+                query_failure = Some((c, m));
                 break;
             }
             Err(ProviderError::Unsupported(m)) => {
@@ -4987,12 +5045,12 @@ pub fn sync_arch_recipe(
             }
         }
     }
-    if let Some(m) = query_failure {
+    if let Some((candidate, m)) = query_failure {
         return SyncReport {
             pkg,
             outcome: SyncOutcome::QueryFailed {
                 message: format!(
-                    "cannot query the Arch repository version — the committed version's freshness is unverified: {m}"
+                    "cannot query the Arch repository version for {candidate} — the committed version's freshness is unverified: {m}"
                 ),
             },
             anchor: None,
@@ -5173,6 +5231,65 @@ pub fn sync_arch_recipe(
         };
     }
 
+    let sources_after = match pkgbuild_array_checked(recipe_dir, "source") {
+        Ok(s) => s.into_iter().map(SourceEntry::new).collect::<Vec<_>>(),
+        Err(e) => {
+            let restored = tx.restore();
+            return SyncReport {
+                pkg,
+                outcome: SyncOutcome::Refused {
+                    class: RefusalClass::EvalFailure,
+                    message: format!("cannot evaluate the rewritten PKGBUILD source array; {e}"),
+                    restored,
+                },
+                anchor: None,
+                rows: Vec::new(),
+                log: Vec::new(),
+            };
+        }
+    };
+    let unchanged_git_pin = sources_before
+        .first()
+        .zip(sources_after.first())
+        .filter(|(old, new)| {
+            old.vcs() == Some(VcsProtocol::Git) && new.vcs() == Some(VcsProtocol::Git)
+        })
+        .and_then(|(old, new)| {
+            old.vcs_ref()
+                .filter(|pin| new.vcs_ref().as_ref() == Some(pin))
+        });
+    if let Some((kind, _)) = unchanged_git_pin.filter(|_| pkgver_changed && !stock.is_empty()) {
+        let restored = tx.restore();
+        let cause = format!(
+            "{pkg}: stock {repo_name} reports {}, but the primary Git {kind} is unchanged.",
+            repo.pkgver
+        );
+        let outcome = if restored.ok() {
+            SyncOutcome::Deferred {
+                reason: DeferReason::AnchoringRefused,
+                message: format!(
+                    "{cause} Update and verify the recipe pin before syncing, or use --no-sync to build the staged version with its existing pin."
+                ),
+                restored,
+            }
+        } else {
+            SyncOutcome::Refused {
+                class: RefusalClass::RollbackUnsafe,
+                message: format!(
+                    "{cause} Restore the recipe from reviewed inputs and verify it before retrying."
+                ),
+                restored,
+            }
+        };
+        return SyncReport {
+            pkg,
+            outcome,
+            anchor: None,
+            rows: Vec::new(),
+            log: Vec::new(),
+        };
+    }
+
     // Clear stale source/build artifacts left over from the previous version.
     if let Err(e) = clear_build_artifacts(recipe_dir) {
         let restored = tx.restore();
@@ -5191,23 +5308,6 @@ pub fn sync_arch_recipe(
         };
     }
 
-    let sources_after = match pkgbuild_array_checked(recipe_dir, "source") {
-        Ok(s) => s.into_iter().map(SourceEntry::new).collect::<Vec<_>>(),
-        Err(e) => {
-            let restored = tx.restore();
-            return SyncReport {
-                pkg,
-                outcome: SyncOutcome::Refused {
-                    class: RefusalClass::EvalFailure,
-                    message: format!("cannot evaluate the rewritten PKGBUILD source array; {e}"),
-                    restored,
-                },
-                anchor: None,
-                rows: Vec::new(),
-                log: Vec::new(),
-            };
-        }
-    };
     let moved_sources = diff_sources(&sources_before, &sources_after);
 
     let old = format!("{cur_pkgver}-{cur_pkgrel}");

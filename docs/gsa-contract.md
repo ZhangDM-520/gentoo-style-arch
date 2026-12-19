@@ -2401,6 +2401,28 @@ staging. Source preparation still verifies release inputs. A catalog lane
 with unverifiable upstream inputs defers so independent lanes can proceed.
 With `--no-sync`, the catalog recipe retains its staged versions, pins and
 checksums. The normal source verification still applies.
+
+*Amendment (2026-12-19, stable preparation and pre-dispatch deferrals; rules
+63 and 72).* A stable recipe's missing Arch lookup names and failed provider
+queries defer as `upstream-unverified` and name the lookup in the diagnostic.
+A stable declaration without a literal version refuses as `sync-refused`.
+A build-time stock version bump that leaves the primary Git tag or commit
+unchanged defers as `anchoring-refused` and restores the staged version.
+A failed restore refuses the run.
+Defective rewrites and published checksum disagreements refuse the run before
+dispatch regardless of recipe selection source. A consumer parked by a
+pre-dispatch deferral keeps `waits-on-deferred` even if preparation also
+determined that the consumer would defer.
+*Amendment (2026-12-19, preparation, acquisition and archive selection;
+rules 20, 63 and 71).* Host prerequisite queries use the effective toolchain
+of lanes the scheduler can initially build. Git ancestry and ref probe
+errors defer a snapshot as source-unfetchable. A present pkgver() that fails
+during evaluation refuses as sync-refused. Git freshness and external
+checkout waits have deadlines. External lookup follows an unknown local
+target, and a failed provider operation refuses with its context. Archive
+review distinguishes lack of a terminal from a decline. An automatically
+selected ABI consumer requires a complete readable archive set.
+
 The `version-sync=nvchecker` recipe tag still selects the pre-build source
 tracker for stable lanes. Stable update discovery uses the Arch mapping. A
 stock lookup name does not authorize rewriting a newer staged content version

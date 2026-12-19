@@ -1044,6 +1044,19 @@ impl<'a> PopulationTally<'a> {
     }
 }
 
+/// Recovery guidance carried from preparation without changing the machine record.
+pub(crate) fn render_diagnosis(diagnosis: &crate::prepare::Diagnosis) -> String {
+    format!(
+        "{} ({}): {} {}",
+        style::sanitize_data(&diagnosis.subject),
+        style::sanitize_data(&diagnosis.input),
+        style::sanitize_data(&diagnosis.cause),
+        diagnosis.next_action,
+    )
+    .trim_end()
+    .to_owned()
+}
+
 /// The prose summary of a `-Sw` fetch-only run (§I.4): the verdict tally.
 /// The verdict rows above it are the per-package surface; the run record
 /// below is the machine rendering of the same outcomes. The tally splits into

@@ -6,6 +6,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use gsa_model::bounded::{self, BoundedError};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +111,29 @@ pub(crate) fn resolve_for_build(
     serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
 }
 
+fn lock_until(file: &fs::File, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ) {
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "another checkout still holds the cache lock; retry after it finishes",
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
 pub(crate) fn read(args: &[String], out: &mut dyn std::io::Write) -> Result<(), String> {
     crate::catalog::require_unprivileged()?;
     let (source, base, reference) = match args {
@@ -149,9 +175,9 @@ pub(crate) fn read(args: &[String], out: &mut dyn std::io::Write) -> Result<(), 
     {
         return Err("recipe cache lock is not a regular file".into());
     }
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == -1 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
+    let subject = format!("{} {base}", source.name());
+    lock_until(&lock, Instant::now() + Duration::from_secs(30))
+        .map_err(|error| format!("{subject}: waiting for the recipe cache lock: {error}"))?;
 
     if !repo.join("HEAD").is_file() {
         checked(git(&repo).args(["init", "--bare", "--quiet"]))?;
@@ -165,14 +191,28 @@ pub(crate) fn read(args: &[String], out: &mut dyn std::io::Write) -> Result<(), 
     };
     let revision = format!("{pinned_ref}^{{commit}}");
     if !matches!(source, Source::Official) || resolve_commit(&repo, &revision).is_err() {
-        checked(git(&repo).args([
+        let mut command = git(&repo);
+        command.args([
             "fetch",
             "--quiet",
             "--no-tags",
             "--",
             &source.url(base),
             &format!("+{reference}:{pinned_ref}"),
-        ]))?;
+        ]);
+        match bounded::output(&mut command, Duration::from_secs(120)) {
+            Ok(result) if result.status.success() => {}
+            Ok(result) => return Err(format!(
+                "{subject}: Git fetch for {reference} returned {}; check the packaging ref and network access",
+                result.status
+            )),
+            Err(BoundedError::Timeout) => return Err(format!(
+                "{subject}: Git fetch for {reference} timed out after 120 seconds; retry when the remote is reachable"
+            )),
+            Err(BoundedError::Io(error)) => return Err(format!(
+                "{subject}: could not run Git fetch for {reference}: {error}"
+            )),
+        }
     }
     let commit = resolve_commit(&repo, &revision)?;
     let srcinfo = read_metadata(
@@ -415,4 +455,21 @@ fn oversized_metadata_closes_the_pipe_before_the_producer_finishes() {
         fs::remove_file(marker).unwrap();
     }
     assert!(!finished, "oversized metadata was read in full");
+}
+
+#[test]
+fn external_cache_lock_times_out_then_recovers() {
+    let path = std::env::temp_dir().join(format!("gsa-test-checkout-lock-{}", std::process::id()));
+    let holder = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let waiter = fs::File::open(&path).unwrap();
+    lock_until(&holder, Instant::now()).unwrap();
+    let error = lock_until(&waiter, Instant::now() + Duration::from_millis(10)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    drop(holder);
+    lock_until(&waiter, Instant::now()).unwrap();
+    fs::remove_file(path).unwrap();
 }

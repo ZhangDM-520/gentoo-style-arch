@@ -1326,6 +1326,49 @@ impl<'a> SupCtx<'a> {
     }
 }
 
+fn initial_machine(
+    nodes: &[SupNode],
+    batches: Vec<Vec<usize>>,
+    policy: Policy,
+    lanes: usize,
+) -> Machine {
+    let nodes: Vec<Node> = nodes
+        .iter()
+        .map(|n| Node {
+            id: n.id.clone(),
+            prereqs: n.prereqs.clone(),
+            consumers: n.consumers.clone(),
+            core: n.core,
+            build_tools: n.build_tools,
+            batch: n.batch,
+            latent: n.latent,
+        })
+        .collect();
+    Machine::new(nodes, batches, policy, lanes)
+}
+
+/// Active build nodes after the scheduler applies pre-dispatch deferral cones.
+pub fn initial_builds(nodes: &[SupNode]) -> Vec<usize> {
+    // Pre-dispatch deferral parks the same consumer cone under either policy
+    // and does not consult the lane budget or coupled batches.
+    let mut machine = initial_machine(nodes, Vec::new(), Policy::ConeStop, 1);
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some(PreSettle::Defer { reason }) = &node.pre {
+            if !machine.is_settled(index) {
+                machine.record_pre(index, RowStatus::Deferred, Some(99), reason);
+            }
+        }
+    }
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, node)| {
+            node.pre.is_none() && matches!(machine.node_phase(*index), NodePhase::Pending)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Run one build: dispatch lanes until the machine settles, applying the
 /// failure policy (§I) and signal teardown (§K.3). `events` receives the
 /// streaming dashboard view; `err` receives loud diagnostics (foreign or
@@ -1344,21 +1387,8 @@ pub fn run(
         events(&SupEvent::Diagnostic(format!("lane-state: {error}")));
     }
 
-    let nodes: Vec<Node> = setup
-        .nodes
-        .iter()
-        .map(|n| Node {
-            id: n.id.clone(),
-            prereqs: n.prereqs.clone(),
-            consumers: n.consumers.clone(),
-            core: n.core,
-            build_tools: n.build_tools,
-            batch: n.batch,
-            latent: n.latent,
-        })
-        .collect();
-    let mut machine = Machine::new(
-        nodes,
+    let mut machine = initial_machine(
+        &setup.nodes,
         setup.batches.clone(),
         setup.policy,
         setup.budget.lanes as usize,
@@ -1422,6 +1452,10 @@ pub fn run(
         .map(|(index, _)| index)
         .collect();
     for index in pre_defers {
+        if ctx.machine.is_settled(index) {
+            // A previously deferred prerequisite already parked this node.
+            continue;
+        }
         let Some(PreSettle::Defer { reason }) = ctx.setup.nodes[index].pre.clone() else {
             continue;
         };

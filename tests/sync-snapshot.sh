@@ -446,6 +446,81 @@ srcdest_for() {
         || fail "a deferred recipe was mutated:" "$recipe/PKGBUILD"
 )
 
+# A usable repository can still lack the recorded object.
+(
+    set -euo pipefail
+    ws="$fixture/missing-object/ws"
+    make_workspace "$ws" 1 1 low
+    write_stub_pacman "$ws"
+    write_stub_makepkg "$ws"
+    export PATH="$ws/bin:$PATH"
+    export GSA_FAKE_SNAPSHOT_MAKEPKG_LOG="$fixture/missing-object/makepkg.log"
+
+    srcdest="$fixture/missing-object/srcdest"
+    mkdir -p "$srcdest"
+    mapfile -t shas < <(make_mirror "$srcdest" demo)
+    snapshot_recipe "$ws" demo "https://example.invalid/demo" \
+        0123456789abcdef0123456789abcdef01234567 old
+    srcdest_for "$ws" "$srcdest"
+
+    recipe="$ws/packages/demo"
+    cp "$recipe/PKGBUILD" "$fixture/missing-object/PKGBUILD.pre"
+    : >"$recipe/demo-aaa-1-any.pkg.tar.zst"
+    run_sync_phase "$ws" "$fixture/missing-object/out" "$fixture/missing-object/err" "$fixture/missing-object/state"
+
+    [ "$SY_RC" = 5 ] \
+        || fail "an absent recorded commit is a DEFERRAL (rc 5), never a refusal, got $SY_RC:" "$fixture/missing-object/err"
+    [[ $(rr2_outcome demo reason <"$fixture/missing-object/out") == source-unfetchable ]] || fail "missing deferral reason" "$fixture/missing-object/out"
+    grep -F 'merge-base' "$fixture/missing-object/err" >/dev/null \
+        || fail "the deferral does not name the failed ancestry probe:" "$fixture/missing-object/err"
+    if grep -F 'refusing to rewrite' "$fixture/missing-object/err" >/dev/null; then
+        fail "an un-fetched mirror became an integrity stop:" "$fixture/missing-object/err"
+    fi
+    cmp -s "$fixture/missing-object/PKGBUILD.pre" "$recipe/PKGBUILD" \
+        || fail "a deferred recipe was mutated:" "$recipe/PKGBUILD"
+
+    recipe="$ws/packages/demo"
+    sed -i "s/0123456789abcdef0123456789abcdef01234567/${shas[0]}/" "$recipe/PKGBUILD"
+    printf '\npkgver() { return 2; }\n' >>"$recipe/PKGBUILD"
+    cp "$recipe/PKGBUILD" "$fixture/missing-object/PKGBUILD.pre"
+    run_sync_phase "$ws" "$fixture/missing-object/out" "$fixture/missing-object/err" "$fixture/missing-object/state"
+    [ "$SY_RC" = 3 ] \
+        || fail "a present pkgver function returning 2 must refuse, got $SY_RC:" "$fixture/missing-object/err"
+    [[ $(rr2_outcome demo reason <"$fixture/missing-object/out") == sync-refused ]] \
+        || fail "missing sync refusal" "$fixture/missing-object/out"
+    cmp -s "$fixture/missing-object/PKGBUILD.pre" "$recipe/PKGBUILD" \
+        || fail "the failed evaluation changed the recipe" "$recipe/PKGBUILD"
+
+    recipe="$ws/packages/demo"
+    sed -i '/^pkgver() {$/,/^}$/d; /^pkgver() { return 2; }$/d' "$recipe/PKGBUILD"
+    run_sync_phase "$ws" "$fixture/missing-object/out" "$fixture/missing-object/err" "$fixture/missing-object/state"
+    [ "$SY_RC" = 0 ] && grep -F 'has no pkgver() function' "$fixture/missing-object/err" >/dev/null \
+        || fail "a genuinely absent snapshot function keeps its pin:" "$fixture/missing-object/err"
+
+    recipe="$ws/packages/demo"
+    printf '\n[[ ${pkgdir:-} != */eval-pkgdir ]] || exit 2\n' >>"$recipe/PKGBUILD"
+    run_sync_phase "$ws" "$fixture/missing-object/out" "$fixture/missing-object/err" "$fixture/missing-object/state"
+    [ "$SY_RC" = 3 ] && [[ $(rr2_outcome demo reason <"$fixture/missing-object/out") == sync-refused ]] \
+        || fail "a sourcing failure is not an absent function:" "$fixture/missing-object/err"
+
+    recipe="$ws/packages/demo"
+    sed -i '/eval-pkgdir/d' "$recipe/PKGBUILD"
+    cat >"$ws/bin/git" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" rev-parse "* && " $* " == *" refs/remotes/origin/HEAD^{commit} "* ]]; then
+    exit 128
+fi
+exec /usr/bin/git "$@"
+STUB
+    chmod +x "$ws/bin/git"
+    run_sync_phase "$ws" "$fixture/missing-object/out" "$fixture/missing-object/err" "$fixture/missing-object/state"
+    [ "$SY_RC" = 5 ] && [[ $(rr2_outcome demo reason <"$fixture/missing-object/out") == source-unfetchable ]] \
+        || fail "a fatal ref probe must stop before trying the next ref:" "$fixture/missing-object/err"
+    grep -F 'rev-parse for refs/remotes/origin/HEAD' "$fixture/missing-object/err" >/dev/null \
+        || fail "fatal ref probe should name the failed phase and ref:" "$fixture/missing-object/err"
+
+)
+
 # ─── 4. multi-source evaluation + makepkg's name rule ─────────────────────
 (
     set -euo pipefail

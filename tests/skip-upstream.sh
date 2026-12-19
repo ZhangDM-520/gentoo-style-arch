@@ -524,10 +524,10 @@ EOF
     chmod +x "$dir/bin/svn" "$dir/bin/hg" "$dir/bin/bzr"
 }
 
-# install_lsremote_stub $1 workspace — $1/lsremote.mode = off|once|always:
+# install_lsremote_stub $1 workspace — $1/lsremote.mode = off|once|always|missing|absent:
 # `git ls-remote` fails per mode (exit 128 = transport failure, the retryable
 # class) and counts every attempt; everything else execs the real git.
-install_lsremote_stub() { # $1 workspace — $1/lsremote.mode = off|once|always
+install_lsremote_stub() { # $1 workspace — $1/lsremote.mode = off|once|always|missing|absent
     local dir=$1 real_git
     real_git=$(command -v git)
     cat >"$dir/bin/git" <<EOF
@@ -538,6 +538,10 @@ if [[ " \$* " == *" ls-remote "* ]]; then
     count=\$((count + 1))
     printf '%s\n' "\$count" >"$dir/lsremote.count"
     mode=\$(cat "$dir/lsremote.mode" 2>/dev/null || echo off)
+    case \$mode in
+        missing) exit 127 ;;
+        absent) exit 2 ;;
+    esac
     if [[ \$mode == always ]] || { [[ \$mode == once ]] && [[ \$count -eq 1 ]]; }; then
         printf 'fatal: unable to access: TLS handshake failure (fixture)\n' >&2
         exit 128
@@ -890,6 +894,34 @@ assert_makepkg_count "$T2_dir/workspace" 1 'moved ref after a flaky attempt must
 attempts=$(lsremote_attempts "$T2_dir/workspace")
 ((attempts >= 2)) ||
     fail "flaky-moved: expected a retry, saw $attempts ls-remote attempt(s)"
+
+# The drift precheck must retain the upstream failure and skip cleanup.
+vcs_probe_causes() {
+    local mode ws hint attempts
+    for mode in missing absent always; do
+        ws="$fixture/probe-$mode"
+        make_vcs_workspace "$ws" "$T1_dir/repository/remote.git" branch main
+        install_lsremote_stub "$ws"
+        stage_vcs_set "$ws" "upstream::git+file://$T1_dir/repository/remote.git#branch=main" \
+            git "$(git_fixture -C "$T1_dir/repository/work" rev-parse HEAD)"
+        rm -f "$ws/state/toolchains/p1"
+        printf '%s' "$mode" >"$ws/lsremote.mode"
+        run_case "$ws" -B --skip -- p1
+        case $mode in
+            missing) hint='install Git'; attempts=1 ;;
+            absent) hint='repair the pin'; attempts=1 ;;
+            always) hint='retry transport'; attempts=6 ;;
+        esac
+        [[ $(rr2_outcome p1 reason <<<"$FIXTURE_OUTPUT") == upstream-unverified &&
+            $FIXTURE_OUTPUT == *"upstream"*refs/heads/main*"$hint"* &&
+            $(lsremote_attempts "$ws") == "$attempts" ]] ||
+            fail "probe $mode lost cause or retry count: $FIXTURE_OUTPUT"
+        grep -F 'gsa: p1 (--skip):' <<<"$FIXTURE_OUTPUT" | grep -F "$hint" >/dev/null ||
+            fail "summary omitted the original $mode diagnosis: $FIXTURE_OUTPUT"
+        assert_makepkg_count "$ws" 0 "probe $mode before drift clean"
+    done
+}
+vcs_probe_causes
 
 # T3: the upstream NEVER answers and p1's only consumer (p2) can wait — p1
 # parks (defer, not fail, not skip), p2 holds with it, p3 keeps building and

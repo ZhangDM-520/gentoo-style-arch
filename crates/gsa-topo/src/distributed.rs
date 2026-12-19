@@ -104,6 +104,14 @@ fn borrow_fields(fields: &SourceFields) -> gsa_recipe::SrcinfoFields<'_> {
 }
 
 impl CatalogSources {
+    pub fn full_version(&self) -> Option<String> {
+        gsa_recipe::SrcinfoSections {
+            base: borrow_fields(&self.base),
+            outputs: Vec::new(),
+        }
+        .full_version()
+    }
+
     pub fn vcs_sources(&self) -> impl Iterator<Item = &str> {
         self.base
             .iter()

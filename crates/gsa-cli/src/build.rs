@@ -689,6 +689,9 @@ fn run_build_with(
     //    other row is `never-started - - startup-refused`, plan rows keep
     //    the planned action.
     if let Some(at) = prepared.first_refusal() {
+        if let Some(diagnosis) = &prepared.packages[at].diagnosis {
+            let _ = writeln!(err, "gsa: {}", render::render_diagnosis(diagnosis));
+        }
         return Err(refuse_prepared(
             inv, &selection, &budget, &state_dir, &prepared, at, out, err,
         ));
@@ -716,26 +719,37 @@ fn run_build_with(
     //    absent compiler is named (§G.1 rc 3, the full record). No build means
     //    no prerequisite: a run whose every node is pre-settled (skip /
     //    defer) spawns no makepkg and must not refuse.
-    if pre.len() < selection.listed.len() {
-        // The families this run can build with: the override wins, then each
-        // selected record's declared `toolchain=` tag, then the default. The
-        // linker prerequisite is judged against THEIR effective configuration,
-        // never the shipped body alone (a site that links with lld must not be
-        // refused for a missing mold).
-        let override_family = gsa_model::toolchain::override_value();
-        let default_family = override_family.unwrap_or(gsa_model::toolchain::Toolchain::DEFAULT);
-        let mut families: Vec<gsa_model::toolchain::Toolchain> = Vec::new();
-        let mut push = |family: gsa_model::toolchain::Toolchain| {
+    let mut nodes = build_nodes(&root, &graph, &selection, &pre, &latents, err);
+    let runnable = supervisor::initial_builds(&nodes);
+    if !runnable.is_empty() {
+        let mut families = Vec::new();
+        for index in runnable {
+            let node = &nodes[index];
+            let idx = graph
+                .index_of(node.id.as_str())
+                .expect("selection ids resolve");
+            let family = match prepare::selected_toolchain(
+                node.id.as_str(),
+                graph.record(idx),
+                &node.recipe_dir,
+            ) {
+                Ok(family) => family,
+                Err(error) => {
+                    let _ = writeln!(err, "gsa: {}: {error}", node.id);
+                    return Err(refuse_before_dispatch(
+                        inv,
+                        &selection,
+                        &budget,
+                        &state_dir,
+                        out,
+                        err,
+                        RefusalClass::PreflightRefused,
+                    ));
+                }
+            };
             if !families.contains(&family) {
                 families.push(family);
             }
-        };
-        push(default_family);
-        for (_, id) in &selection.listed {
-            let declared = graph
-                .index_of(id.as_str())
-                .and_then(|idx| graph.record(idx).toolchain());
-            push(override_family.or(declared).unwrap_or(default_family));
         }
         if let Some(tool) = gsa_build::prereq::missing(&families) {
             let _ = writeln!(
@@ -757,8 +771,6 @@ fn run_build_with(
             ));
         }
     }
-    // ── dispatch nodes: the selection in canonical build order ────────────
-    let mut nodes = build_nodes(&root, &graph, &selection, &pre, &latents, err);
     for node in &mut nodes {
         let id = node.id.as_str();
         if external.recipes.contains_key(id) {
@@ -1260,6 +1272,13 @@ fn run_build_with(
         "{}",
         render::render_prefetch_notes(&outcome.prefetch_warnings)
     );
+    for (prep, row) in prepared.packages.iter().zip(&record.outcomes) {
+        if row.status == RowStatus::Deferred {
+            if let Some(diagnosis) = &prep.diagnosis {
+                let _ = writeln!(err, "gsa: {}", render::render_diagnosis(diagnosis));
+            }
+        }
+    }
     // The machine block AND the side-car run history: the §H.1 amendment
     // stores the same structure, never a fourth derivation.
     record::emit_machine_record(out, &record, &state_dir, err);

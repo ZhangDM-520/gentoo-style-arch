@@ -322,14 +322,26 @@ pub(super) fn stage(
         )
         .map_err(|e| e.to_string())?;
         copies.map_err(|e| format!("inspection file copy failed: {e}"))?;
-        if blocked > 0 {
-            return Err("unsafe recipe archive cannot be approved".into());
-        }
-        if !review.confirm()? {
-            return Err("recipe archive requires explicit interactive approval".into());
-        }
+        consent(blocked, review.interactive, || review.confirm())?;
     }
     extract(root, bytes, &items, false).map_err(|e| e.to_string())
+}
+
+fn consent(
+    blocked: usize,
+    interactive: bool,
+    confirm: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    if blocked > 0 {
+        return Err("unsafe recipe archive cannot be approved".into());
+    }
+    if !interactive {
+        return Err("recipe archive requires explicit interactive approval".into());
+    }
+    if !confirm()? {
+        return Err("recipe archive approval declined".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -350,6 +362,24 @@ mod tests {
             tar.append_data(&mut header, name, io::empty()).unwrap();
         }
         tar.into_inner().unwrap()
+    }
+
+    #[test]
+    fn archive_consent_classes() {
+        let mut blocked_extractions = 0;
+        for (blocked, interactive, reason) in [
+            (0, true, "declined"),
+            (0, false, "requires explicit interactive approval"),
+            (1, true, "unsafe recipe archive"),
+        ] {
+            let result = consent(blocked, interactive, || {
+                assert!(interactive && blocked == 0);
+                Ok(false)
+            })
+            .map(|()| blocked_extractions += 1);
+            assert!(result.unwrap_err().contains(reason), "{reason}");
+        }
+        assert_eq!(blocked_extractions, 0);
     }
 
     #[test]

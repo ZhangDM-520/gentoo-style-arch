@@ -136,12 +136,43 @@ fn limited(reader: impl Read) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn bounded(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= limit).then_some(bytes)
+    read_limited(reader, limit).ok()
 }
 
-fn fetch_manifest(url: &str, seconds: &str) -> Option<Vec<u8>> {
+#[derive(Debug)]
+enum FetchError {
+    Spawn,
+    Http,
+    Timeout,
+    TooLarge,
+    Transport,
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Spawn => "cannot start curl",
+            Self::Http => "HTTP error",
+            Self::Timeout => "download timed out",
+            Self::TooLarge => "download exceeds size limit",
+            Self::Transport => "transport failure",
+        })
+    }
+}
+
+fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, FetchError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FetchError::Transport)?;
+    if bytes.len() as u64 > limit {
+        return Err(FetchError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn fetch_manifest(url: &str, seconds: &str) -> Result<Vec<u8>, FetchError> {
     fetch(
         url,
         seconds,
@@ -150,7 +181,7 @@ fn fetch_manifest(url: &str, seconds: &str) -> Option<Vec<u8>> {
     )
 }
 
-fn fetch(url: &str, seconds: &str, limit: u64, options: &[&str]) -> Option<Vec<u8>> {
+fn fetch(url: &str, seconds: &str, limit: u64, options: &[&str]) -> Result<Vec<u8>, FetchError> {
     let size = limit.to_string();
     let mut child = Command::new("curl")
         .args([
@@ -175,13 +206,17 @@ fn fetch(url: &str, seconds: &str, limit: u64, options: &[&str]) -> Option<Vec<u
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let bytes = child
-        .stdout
-        .take()
-        .and_then(|reader| bounded(reader, limit));
-    let status = child.wait().ok()?;
-    bytes.filter(|_| status.success())
+        .map_err(|_| FetchError::Spawn)?;
+    let bytes = read_limited(child.stdout.take().expect("piped curl output"), limit);
+    let status = child.wait().map_err(|_| FetchError::Transport)?;
+    let bytes = bytes?;
+    match status.code() {
+        Some(0) => Ok(bytes),
+        Some(22) => Err(FetchError::Http),
+        Some(28) => Err(FetchError::Timeout),
+        Some(63) => Err(FetchError::TooLarge),
+        _ => Err(FetchError::Transport),
+    }
 }
 
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -229,7 +264,7 @@ fn advisory(url: &str) -> Option<(Catalog, bool)> {
     if matches!(cached, Some((_, true))) {
         return cached;
     }
-    if let Some(bytes) = fetch_manifest(url, "1") {
+    if let Ok(bytes) = fetch_manifest(url, "1") {
         if let Ok(catalog) = validate(&bytes) {
             let _ = save(&path, &bytes);
             return Some((catalog, true));
@@ -289,6 +324,8 @@ fn validate(data: &[u8]) -> Result<Catalog, String> {
 pub(crate) struct RecipePolicy {
     pub mode: UpdateMode,
     pub stock: Vec<String>,
+    pub has_stock_mapping: bool,
+    pub staged_version: Option<String>,
 }
 
 pub(crate) fn local_policies(
@@ -317,7 +354,16 @@ pub(crate) fn local_policies(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        policies.insert(id, RecipePolicy { mode, stock });
+        let staged_version = db.get(&id).and_then(|info| info.full_version().ok());
+        policies.insert(
+            id,
+            RecipePolicy {
+                mode,
+                stock,
+                has_stock_mapping: !policy.stock.is_empty(),
+                staged_version,
+            },
+        );
     }
     Ok(policies)
 }
@@ -341,6 +387,8 @@ impl Catalog {
                     RecipePolicy {
                         mode: entry.update_mode,
                         stock,
+                        has_stock_mapping: !entry.stock.is_empty(),
+                        staged_version: entry.metadata.srcinfo.full_version(),
                     },
                 )
             })
@@ -900,15 +948,18 @@ fn bundle_bytes(base: &Path, bundle: &Bundle) -> Result<Vec<u8>, String> {
         Some(_) => "corrupt cached bundle ignored",
         None => "no usable cached bundle",
     };
-    let bytes = fetch(&bundle.url, "60", BUNDLE_LIMIT, &[]).ok_or_else(|| {
+    let bytes = fetch(&bundle.url, "60", BUNDLE_LIMIT, &[]).map_err(|error| {
         format!(
-            "cannot download recipe bundle (expected SHA-256 {}, {cache})",
+            "cannot download recipe bundle: {error} (expected SHA-256 {}, {cache})",
             bundle.sha256
         )
     })?;
     let received = digest(&bytes);
     if received != bundle.sha256 {
-        return Err(format!("recipe bundle SHA-256 mismatch ({cache})\n  expected {}\n  received {received} from download",bundle.sha256));
+        return Err(format!(
+            "recipe bundle SHA-256 mismatch ({cache})\n  expected {}\n  received {received} from download",
+            bundle.sha256
+        ));
     }
     save(&path, &bytes).map_err(|error| error.to_string())?;
     Ok(bytes)
@@ -1118,12 +1169,10 @@ fn snapshot_update_reason(
     {
         return Ok(None);
     }
-    if owner
-        .snapshot_commit
-        .as_ref()
-        .is_some_and(|previous| !gsa_recipe::sync::snapshot_is_ancestor(mirror, previous, revision))
-    {
-        return Err("weekly snapshot does not advance the installed pin".into());
+    if let Some(previous) = &owner.snapshot_commit {
+        if !gsa_recipe::sync::snapshot_is_ancestor(mirror, previous, revision)? {
+            return Err("weekly snapshot does not advance the installed pin".into());
+        }
     }
     Ok(Some(format!("weekly snapshot candidate {revision}")))
 }

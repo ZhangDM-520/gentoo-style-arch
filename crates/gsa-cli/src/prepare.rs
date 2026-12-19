@@ -45,6 +45,9 @@ use crate::args::Invocation;
 use crate::exit::RefusalClass;
 use crate::select::{self, Ctx, Selection};
 
+mod diagnosis;
+pub(crate) use diagnosis::Diagnosis;
+
 /// How many transitive consumers may wait on one parked recipe before the
 /// chain "cannot absorb the wait" (fish `_DEFER_WAITER_CAP`).
 pub const DEFER_WAITER_CAP: usize = 3;
@@ -77,6 +80,7 @@ pub struct PackagePrep {
     /// Loud per-recipe lines (waivers, drift notes, provider errors) —
     /// rendered to stderr and never re-derived.
     pub log: Vec<String>,
+    pub(crate) diagnosis: Option<Diagnosis>,
 }
 
 /// The whole pass over one selection, in canonical build order.
@@ -398,85 +402,6 @@ pub enum SyncClass {
     Refuse(RefusalClass),
 }
 
-/// Classify one sync report. `absorb` answers whether the consumer chain can
-/// wait (only the query-failure path consults it — an anchoring refusal
-/// always parks, fish `sync_stable_version`'s rc 99).
-pub fn classify_sync(report: &SyncReport, absorb: bool) -> (SyncClass, Vec<String>) {
-    // The report's own log is the loud render — owner-labelled anchor lines,
-    // integrity message, provider extras note — and is printed verbatim;
-    // classification only adds its own context. Re-rendering the anchor here
-    // with a guessed owner label doubled the article ("the the provider") and
-    // dropped the extras note `SyncReport::log` carried.
-    let mut notes: Vec<String> = report.log.clone();
-    // Anchor outcomes refine the pass outcome first: an anchoring deferral or
-    // integrity stop stands whatever the rewrite said.
-    match &report.anchor {
-        Some(anchor) => match anchor {
-            AnchorOutcome::Defer { reason, .. } => {
-                return (SyncClass::Defer(reason.clone().key()), notes);
-            }
-            AnchorOutcome::IntegrityStop { .. } => {
-                return (SyncClass::Refuse(RefusalClass::IntegrityStop), notes);
-            }
-            AnchorOutcome::Refused { message, .. } => {
-                push_once(&mut notes, message.clone());
-                return (SyncClass::Refuse(RefusalClass::AnchorRefused), notes);
-            }
-            _ => {}
-        },
-        None => {}
-    }
-    match &report.outcome {
-        SyncOutcome::NoChange { .. }
-        | SyncOutcome::VersionMoved { .. }
-        | SyncOutcome::ReleaseMoved { .. } => {
-            let rewritten = !matches!(report.outcome, SyncOutcome::NoChange { .. });
-            if rewritten {
-                (SyncClass::Rewritten, notes)
-            } else {
-                (SyncClass::Continue, notes)
-            }
-        }
-        SyncOutcome::QueryFailed { message } => {
-            push_once(&mut notes, message.clone());
-            if absorb {
-                notes.push(format!(
-                    "{}: consumer chain can absorb the wait — parking this recipe (deferred)",
-                    report.pkg
-                ));
-                notes.push(
-                    "  Nothing was built or installed; dependents wait (waits-on-deferred)."
-                        .to_string(),
-                );
-                (SyncClass::Defer("upstream-unverified"), notes)
-            } else {
-                notes.push(format!(
-                    "{}: consumers cannot wait — building the committed version as-is (its freshness is unverified)",
-                    report.pkg
-                ));
-                (SyncClass::Rewritten, notes)
-            }
-        }
-        SyncOutcome::Deferred {
-            reason, message, ..
-        } => {
-            push_once(&mut notes, message.clone());
-            (SyncClass::Defer(reason.clone().key()), notes)
-        }
-        SyncOutcome::Refused { message, .. } | SyncOutcome::Unsupported { message, .. } => {
-            push_once(&mut notes, message.clone());
-            (SyncClass::Refuse(RefusalClass::SyncRefused), notes)
-        }
-    }
-}
-
-/// A message the report's log already carries verbatim is never printed twice.
-fn push_once(notes: &mut Vec<String>, message: String) {
-    if !notes.iter().any(|line| line.contains(&message)) {
-        notes.push(message);
-    }
-}
-
 /// The toolchain-drift clean of one recipe (trees + archives + VCS
 /// baselines). Returns loud error lines instead of failing the caller — a
 /// clean that cannot remove something is named, never masked.
@@ -602,7 +527,7 @@ pub(crate) fn merge_prerequisites(
 /// The `--skip` / `--skip-built` claim decision for one recipe (the pure
 /// port of fish `freshness_skip_decision`, minus the sync interleaving the
 /// pass owns). `skip_allowed` is the pass's "nothing to do" answer.
-pub fn skip_decision(
+fn skip_decision(
     recipe_dir: &Path,
     id: &str,
     state_dir: &Path,
@@ -611,27 +536,27 @@ pub fn skip_decision(
     graph: &Graph<'_>,
     idx: usize,
     log: &mut Vec<String>,
-) -> NodePlan {
+) -> (NodePlan, Option<Diagnosis>) {
+    let build = |reason: &str| {
+        (
+            NodePlan::Build {
+                reason: reason.into(),
+            },
+            None,
+        )
+    };
     let mode = match cfg.skip_mode {
         Some(mode) => mode,
-        None => {
-            return NodePlan::Build {
-                reason: "ok".to_string(),
-            }
-        }
+        None => return build("ok"),
     };
     if state_dir.join("abi-repair").join(id).exists() {
         log.push(format!(
             "{id}: pending ABI repair (a provider's soname surface moved) — forcing rebuild, not skip"
         ));
-        return NodePlan::Build {
-            reason: "abi-repair-pending".to_string(),
-        };
+        return build("abi-repair-pending");
     }
     if !skip_allowed {
-        return NodePlan::Build {
-            reason: "ok".to_string(),
-        };
+        return build("ok");
     }
     let mut ctx = FreshnessContext::new(id.to_string(), mode);
     ctx.discovery = match mode {
@@ -700,9 +625,7 @@ pub fn skip_decision(
                 log.push(format!(
                     "{id}: cannot evaluate the PKGBUILD source array — freshness is unverifiable; this run will not skip"
                 ));
-                return NodePlan::Build {
-                    reason: "discovery-unestablished".to_string(),
-                };
+                return build("discovery-unestablished");
             }
         };
         let opts = ProbeOptions {
@@ -733,12 +656,16 @@ pub fn skip_decision(
                 .filter_map(|a| a.file_name().map(|s| s.to_string_lossy().to_string()))
                 .collect();
             log.push(format!("{id}: already built ({})", names.join(", ")));
-            NodePlan::Skip {
-                reason: reason.to_string(),
-                archives,
-            }
+            (
+                NodePlan::Skip {
+                    reason: reason.to_string(),
+                    archives,
+                },
+                None,
+            )
         }
-        Verdict::Defer { reason } => {
+        Verdict::Defer { reason, detail } => {
+            log.push(format!("{id}: {detail}"));
             log.push(format!(
                 "{id}: --skip cannot verify upstream VCS freshness — consumer chain can absorb the wait — parking this recipe (deferred)"
             ));
@@ -746,18 +673,19 @@ pub fn skip_decision(
                 "  Nothing was built or installed; dependents wait (waits-on-deferred)."
                     .to_string(),
             );
-            NodePlan::Defer {
-                reason: reason.to_string(),
-            }
+            (
+                NodePlan::Defer {
+                    reason: reason.to_string(),
+                },
+                Some(diagnosis::freshness(id, detail)),
+            )
         }
         Verdict::Build { reason } => {
             // The detail is diagnostics, not a row reason (§H.3 keeps the
             // rows to the named keys) — but it is still the run's explanation
             // for a rebuild and must reach the log.
             log.push(format!("{id}: {reason}"));
-            NodePlan::Build {
-                reason: build_reason_key(&reason).to_string(),
-            }
+            build(build_reason_key(&reason))
         }
     }
 }
@@ -802,6 +730,7 @@ pub fn prepare_all(
                     reason: "ok".to_string(),
                 },
                 log: Vec::new(),
+                diagnosis: None,
             });
             continue;
         }
@@ -837,6 +766,7 @@ fn prepare_one(
                 plan: NodePlan::Refuse {
                     reason: "toolchain-identity".to_string(),
                 },
+                diagnosis: None,
                 log: vec![format!("{name}: {error}")],
             };
         }
@@ -848,6 +778,7 @@ fn prepare_one(
                 plan: NodePlan::Refuse {
                     reason: "toolchain-identity".to_string(),
                 },
+                diagnosis: None,
                 log: vec![format!(
                     "{name}: could not determine the {toolchain} build identity ({error})"
                 )],
@@ -871,6 +802,7 @@ fn prepare_one(
                     reason: "toolchain-unavailable".to_string(),
                 },
                 log,
+                diagnosis: None,
             };
         }
     }
@@ -880,7 +812,8 @@ fn prepare_one(
         // The ordering hard rule: resolve the selected refs BEFORE the drift
         // clean destroys the archive and its baseline — act on the deferral
         // only; a skip verdict falls through to the clean + rebuild.
-        let probe = skip_decision(
+        let mut probe_log = Vec::new();
+        let (probe, diagnosis) = skip_decision(
             recipe_dir,
             name,
             state_dir,
@@ -888,15 +821,17 @@ fn prepare_one(
             true,
             graph,
             idx,
-            &mut Vec::new(),
+            &mut probe_log,
         );
         if let NodePlan::Defer { reason } = probe {
+            log.extend(probe_log);
             log.push(format!(
                 "{name}: --skip cannot verify upstream VCS freshness — parking before the drift clean (deferred)"
             ));
             return PackagePrep {
                 plan: NodePlan::Defer { reason },
                 log,
+                diagnosis,
             };
         }
     }
@@ -920,24 +855,8 @@ fn prepare_one(
             catalog,
             cfg.pacman_conf.as_deref(),
         );
-        if catalog.is_some()
-            && matches!(
-                report.outcome,
-                SyncOutcome::QueryFailed { .. }
-                    | SyncOutcome::NoChange {
-                        reason: sync::NoChangeReason::UnknownInRepos
-                            | sync::NoChangeReason::PkgverFunction
-                    }
-            )
-        {
-            return PackagePrep {
-                plan: NodePlan::Defer {
-                    reason: "upstream-unverified".into(),
-                },
-                log: vec![format!("{name}: cannot establish live recipe inputs")],
-            };
-        }
-        let (class, mut notes) = classify_sync(&report, absorb_wait(graph, idx));
+        let (class, mut notes, diagnosis) =
+            diagnosis::classify_sync(&report, absorb_wait(graph, idx), catalog);
         log.append(&mut notes);
         match class {
             SyncClass::Defer(reason) => {
@@ -946,14 +865,7 @@ fn prepare_one(
                         reason: reason.to_string(),
                     },
                     log,
-                };
-            }
-            SyncClass::Refuse(class) if catalog.is_some() => {
-                return PackagePrep {
-                    plan: NodePlan::Defer {
-                        reason: class.key().to_string(),
-                    },
-                    log,
+                    diagnosis,
                 };
             }
             SyncClass::Refuse(class) => {
@@ -962,6 +874,7 @@ fn prepare_one(
                         reason: class.key().to_string(),
                     },
                     log,
+                    diagnosis,
                 };
             }
             SyncClass::Rewritten => skip_allowed = false,
@@ -985,7 +898,7 @@ fn prepare_one(
     }
 
     // ── 4. the skip claim (§B.8) ───────────────────────────────────────────
-    let plan = skip_decision(
+    let (plan, diagnosis) = skip_decision(
         recipe_dir,
         name,
         state_dir,
@@ -995,7 +908,11 @@ fn prepare_one(
         idx,
         &mut log,
     );
-    PackagePrep { plan, log }
+    PackagePrep {
+        plan,
+        log,
+        diagnosis,
+    }
 }
 
 /// The selection a whole-set pass uses (`-Syu`/`-Su`, contract §B.4): the
@@ -1315,6 +1232,8 @@ mod tests {
                 crate::catalog::RecipePolicy {
                     mode: gsa_topo::UpdateMode::WeeklySnapshot,
                     stock: Vec::new(),
+                    has_stock_mapping: false,
+                    staged_version: None,
                 },
             )]
             .into(),
@@ -1371,7 +1290,7 @@ mod tests {
             pacman_conf: None,
         };
         let mut log = Vec::new();
-        let plan = skip_decision(
+        let (plan, _) = skip_decision(
             &dir.join("recipe"),
             "consumer-app",
             &state,

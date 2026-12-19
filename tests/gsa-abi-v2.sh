@@ -1145,6 +1145,19 @@ $FIXTURE_OUTPUT"
             || fail "i: -U --leaf refused a member the operator did not name:
 $FIXTURE_OUTPUT"
 
+        # A complete readable set still refuses if a matching sibling is corrupt.
+        corrupt="$ws/packages/app1/app1-2.0.0-1-any.pkg.tar.zst"
+        printf 'truncated fixture archive\n' >"$corrupt"
+        run_engine "$ws" -U --dry-run --state-dir "$state" --config "$ws/pacman.conf" lib
+        [ "$FIXTURE_RC" = 3 ] && [[ "$FIXTURE_OUTPUT" == *"abi-consumer-uncovered lib"* ]] \
+            || fail "i: automatic wave accepted an unreadable consumer sibling: $FIXTURE_OUTPUT"
+        [[ "$FIXTURE_OUTPUT" == *"$corrupt"* ]] \
+            || fail "i: automatic wave did not name the unreadable archive: $FIXTURE_OUTPUT"
+        run_engine "$ws" -U --dry-run --leaf --state-dir "$state" --config "$ws/pacman.conf" app1
+        [ "$FIXTURE_RC" = 3 ] && [[ "$FIXTURE_OUTPUT" == *"$corrupt"* ]] \
+            || fail "i: explicit selection accepted an unreadable sibling: $FIXTURE_OUTPUT"
+        rm -- "$corrupt"
+
         # Control: WITHOUT --leaf the wave is a candidate set, and its
         # archives are gone — the half-covered swap refuses by name, rc 3.
         rm -f "$ws/packages/app1/"*.pkg.tar.zst "$ws/packages/app2/"*.pkg.tar.zst

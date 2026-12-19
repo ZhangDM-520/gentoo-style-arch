@@ -339,7 +339,10 @@ pub enum Verdict {
     Build { reason: String },
     /// Park the recipe (lane rc 99): [`REASON_UPSTREAM_UNVERIFIED`] is the
     /// only key this module emits.
-    Defer { reason: &'static str },
+    Defer {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 impl Verdict {
@@ -348,7 +351,7 @@ impl Verdict {
     pub fn reason_key(&self) -> &str {
         match self {
             Verdict::Skip { reason, .. } => reason,
-            Verdict::Defer { reason } => reason,
+            Verdict::Defer { reason, .. } => reason,
             Verdict::Build { reason } => reason.split(": ").next().unwrap_or(reason.as_str()),
         }
     }
@@ -364,6 +367,7 @@ fn unverifiable_verdict(ctx: &FreshnessContext, error: &str) -> Verdict {
     if ctx.absorb_wait {
         return Verdict::Defer {
             reason: REASON_UPSTREAM_UNVERIFIED,
+            detail: error.to_owned(),
         };
     }
     build(
@@ -1946,9 +1950,13 @@ pub enum LsRemoteOutcome {
     Answered(Vec<String>),
     /// Exit 2: the queried ref does not exist — a completed answer.
     NoSuchRef,
+    MissingGit,
+    Timeout,
     /// Every attempt failed to answer. The caller reports "unverifiable",
     /// never "moved".
-    TransportExhausted { status: i32 },
+    TransportExhausted {
+        status: i32,
+    },
 }
 
 /// The bounded backoff schedule for `git ls-remote` transport retries.
@@ -1965,42 +1973,84 @@ pub const LS_REMOTE_BACKOFF: [Duration; 5] = [
 /// `--symref` before the URL — is the caller's). Sleeps go through the
 /// injected `sleeper` so no test ever waits.
 pub fn git_ls_remote(args: &[String], sleeper: &mut dyn FnMut(Duration)) -> LsRemoteOutcome {
-    let mut attempt = 0u32;
+    let mut cmd = gsa_model::privilege::build_command("git");
+    cmd.env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file")
+        .arg("-c")
+        .arg("safe.bareRepository=all")
+        .arg("ls-remote")
+        .args(args);
+    retry_remote(&mut cmd, Duration::from_secs(30), sleeper)
+}
+
+fn retry_remote(
+    cmd: &mut Command,
+    limit: Duration,
+    sleeper: &mut dyn FnMut(Duration),
+) -> LsRemoteOutcome {
+    use gsa_model::bounded::{output, BoundedError};
+    let mut delays = LS_REMOTE_BACKOFF.into_iter();
     loop {
-        attempt += 1;
-        let mut cmd = gsa_model::privilege::build_command("git");
-        cmd.env("GIT_CONFIG_COUNT", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file");
-        cmd.arg("-c")
-            .arg("safe.bareRepository=all")
-            .arg("ls-remote")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let status = match cmd.output() {
-            Ok(output) => {
-                let code = output.status.code().unwrap_or(1);
-                if code == 0 {
-                    let rows: Vec<String> = String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .map(|l| l.to_string())
-                        .collect();
-                    return LsRemoteOutcome::Answered(rows);
+        let failure = match output(cmd, limit) {
+            Ok(out) => match out.status.code() {
+                Some(0) => {
+                    return LsRemoteOutcome::Answered(
+                        String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(str::to_owned)
+                            .collect(),
+                    )
                 }
-                if code == 2 {
-                    return LsRemoteOutcome::NoSuchRef;
-                }
-                code
+                Some(2) => return LsRemoteOutcome::NoSuchRef,
+                // setpriv propagates a missing program as status 127.
+                Some(127) => return LsRemoteOutcome::MissingGit,
+                status => LsRemoteOutcome::TransportExhausted {
+                    status: status.unwrap_or(1),
+                },
+            },
+            Err(BoundedError::Timeout) => LsRemoteOutcome::Timeout,
+            Err(BoundedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LsRemoteOutcome::MissingGit
             }
-            // A missing git binary is indistinguishable from a dead transport
-            // to this caller — retry, then report unverifiable.
-            Err(_) => 127,
+            Err(BoundedError::Io(_)) => LsRemoteOutcome::TransportExhausted { status: 1 },
         };
-        if attempt >= 6 {
-            return LsRemoteOutcome::TransportExhausted { status };
-        }
-        sleeper(LS_REMOTE_BACKOFF[(attempt - 1) as usize]);
+        let Some(delay) = delays.next() else {
+            return failure;
+        };
+        sleeper(delay);
+    }
+}
+
+fn probe_label(value: &str) -> String {
+    value
+        .chars()
+        .take(128)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-/".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+impl LsRemoteOutcome {
+    fn rows(self, target: &str) -> Result<Vec<String>, FreshnessError> {
+        let cause = match self {
+            Self::Answered(rows) => return Ok(rows),
+            Self::NoSuchRef => "ref absent, repair the pin".to_string(),
+            Self::MissingGit => "Git unavailable, install Git".to_string(),
+            Self::Timeout => "Git timed out, retry transport".to_string(),
+            Self::TransportExhausted { status } => {
+                format!("Git transport exhausted (status {status}), retry transport")
+            }
+        };
+        Err(FreshnessError::Probe(format!(
+            "{}: {cause}",
+            probe_label(target)
+        )))
     }
 }
 
@@ -2052,17 +2102,16 @@ pub fn vcs_remote_revision(
                     &["--exit-code".to_string(), vref.url.clone(), target.clone()],
                     sleeper,
                 );
-                if let LsRemoteOutcome::Answered(rows) = rows {
-                    for row in rows {
-                        if let Some((hash, name)) = split_ls_row(&row) {
-                            if name == target && hash_is_full(hash) {
-                                return Ok(hash.to_lowercase());
-                            }
+                for row in rows.rows(&target)? {
+                    if let Some((hash, name)) = split_ls_row(&row) {
+                        if name == target && hash_is_full(hash) {
+                            return Ok(hash.to_lowercase());
                         }
                     }
                 }
                 Err(FreshnessError::Probe(format!(
-                    "cannot resolve branch ref {target}"
+                    "cannot resolve branch ref {}",
+                    probe_label(&target)
                 )))
             }
             RefKind::Tag => {
@@ -2082,14 +2131,12 @@ pub fn vcs_remote_revision(
                     sleeper,
                 );
                 let (mut tag_revision, mut peeled_revision) = (String::new(), String::new());
-                if let LsRemoteOutcome::Answered(rows) = rows {
-                    for row in rows {
-                        if let Some((hash, name)) = split_ls_row(&row) {
-                            if name == target {
-                                tag_revision = hash.to_string();
-                            } else if name == peeled {
-                                peeled_revision = hash.to_string();
-                            }
+                for row in rows.rows(&target)? {
+                    if let Some((hash, name)) = split_ls_row(&row) {
+                        if name == target {
+                            tag_revision = hash.to_string();
+                        } else if name == peeled {
+                            peeled_revision = hash.to_string();
                         }
                     }
                 }
@@ -2104,7 +2151,8 @@ pub fn vcs_remote_revision(
                     return Ok(revision.to_lowercase());
                 }
                 Err(FreshnessError::Probe(format!(
-                    "cannot resolve tag ref {target}"
+                    "cannot resolve tag ref {}",
+                    probe_label(&target)
                 )))
             }
             RefKind::Default => {
@@ -2117,14 +2165,12 @@ pub fn vcs_remote_revision(
                     ],
                     sleeper,
                 );
-                if let LsRemoteOutcome::Answered(rows) = rows {
-                    for row in rows {
-                        // The symref row (`ref: refs/heads/main`) fails the
-                        // hash shape; the hash row wins.
-                        if let Some((hash, name)) = split_ls_row(&row) {
-                            if name == "HEAD" && hash_is_full(hash) {
-                                return Ok(hash.to_lowercase());
-                            }
+                for row in rows.rows("HEAD")? {
+                    // The symref row (`ref: refs/heads/main`) fails the
+                    // hash shape; the hash row wins.
+                    if let Some((hash, name)) = split_ls_row(&row) {
+                        if name == "HEAD" && hash_is_full(hash) {
+                            return Ok(hash.to_lowercase());
                         }
                     }
                 }
@@ -2582,9 +2628,12 @@ pub fn probe_archive(
         };
         let current = match vcs_remote_revision(info, sleeper) {
             Ok(current) => current,
-            Err(_) => {
+            Err(error) => {
                 states.push(base_state(RemoteRevisionState::Unverifiable {
-                    error: format!("cannot query upstream revision for {}", src.name),
+                    error: format!(
+                        "cannot query upstream revision for {}: {error}",
+                        probe_label(&src.name)
+                    ),
                 }));
                 return ArchiveFreshness {
                     archive: archive.to_path_buf(),
@@ -2680,8 +2729,11 @@ fn queryable_states(
                 let pinned = info.kind == RefKind::Commit;
                 let remote = match vcs_remote_revision(info, sleeper) {
                     Ok(_) => RemoteRevisionState::Resolved,
-                    Err(_) => RemoteRevisionState::Unverifiable {
-                        error: format!("cannot query upstream revision for {}", src.name),
+                    Err(error) => RemoteRevisionState::Unverifiable {
+                        error: format!(
+                            "cannot query upstream revision for {}: {error}",
+                            probe_label(&src.name)
+                        ),
                     },
                 };
                 VcsSourceState {
@@ -2798,4 +2850,21 @@ mod source_protocol_tests {
             );
         }
     }
+}
+
+#[test]
+fn vcs_probe_timeout() {
+    let mut delays = Vec::new();
+    let outcome = retry_remote(
+        Command::new("sleep").arg("5"),
+        Duration::from_millis(20),
+        &mut |d| delays.push(d),
+    );
+    assert_eq!(delays, LS_REMOTE_BACKOFF);
+    assert_eq!(outcome, LsRemoteOutcome::Timeout);
+    assert!(outcome
+        .rows("refs/heads/main")
+        .unwrap_err()
+        .to_string()
+        .contains("refs/heads/main: Git timed out"));
 }

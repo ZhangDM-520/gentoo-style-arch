@@ -572,10 +572,28 @@ the manual `updpkgsums` recovery line. An opted-in provider outage or AUR
 metadata race instead defers for a retry; never clear it by treating a
 fetch-generated hash as provider verification. A published-checksum mismatch
 stops the run and restores the original recipe.
+
+If a stable output is absent from the Arch sync databases, check the names
+gsa tried and the enabled repositories. A custom output may need an explicit
+`[stock]` mapping supplied by the recipe maintainer. Start a fresh selection
+after the corrected catalog is available. Use `--no-sync` only for an
+intentional build of the staged version across the selection. A failed
+provider query calls for checking database access before retrying. If a stock
+version moves while the recipe still uses the same primary Git tag or commit,
+update and verify the recipe pin before retrying sync.
 Signature verification is a separate check throughout — it is enforced
 wherever the recipe has a `validpgpkeys` source, and several stable
 recipes anchor authenticity that way rather than by checksum (`grep -l
 validpgpkeys packages/*/PKGBUILD`).
+
+For a snapshot ref or ancestry failure, check the named source mirror and
+fetch the required commits before retrying. A recipe evaluator failure needs
+a recipe correction. If an external recipe cache lock times out, let the
+holder finish and retry. For a Git fetch timeout, verify remote access before
+retrying. An archive awaiting interactive approval must be reviewed from a
+terminal. An unreadable archive in an automatic ABI wave prevents the
+transaction. Build a complete matching archive set and clear the broken
+archive from the candidate set before retrying the install.
 
 ## Privilege model
 

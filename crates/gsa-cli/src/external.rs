@@ -173,20 +173,27 @@ struct AurPackage {
     provides: Vec<String>,
 }
 
-fn aur(kind: &str, name: &str) -> Result<Vec<AurPackage>, String> {
+fn aur(kind: &str, name: &str, deadline: std::time::Instant) -> Result<Vec<AurPackage>, String> {
     #[derive(Deserialize)]
     struct Response {
         #[serde(default)]
         results: Vec<AurPackage>,
         error: Option<String>,
     }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "AUR lookup for {name}: provider resolution timed out"
+        ));
+    }
+    let timeout = format!("{:.3}", remaining.as_secs_f64().clamp(0.001, 30.0));
     let mut curl = gsa_model::privilege::build_command("curl");
     curl.args([
         "--fail",
         "--silent",
         "--show-error",
         "--max-time",
-        "30",
+        &timeout,
         "--proto",
         "=https",
         "--get",
@@ -439,9 +446,10 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    fn stock(&mut self) -> Result<&[Stock], String> {
+    fn stock(&mut self) -> Result<&[Stock], ProviderError> {
         if self.stock.is_none() {
-            self.stock = Some(official(self.conf, self.pacman_root)?);
+            self.stock =
+                Some(official(self.conf, self.pacman_root).map_err(ProviderError::Operational)?);
         }
         Ok(self.stock.as_deref().expect("stock loaded"))
     }
@@ -530,7 +538,7 @@ impl Resolver<'_> {
         gsa_model::read::optional(&path).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    fn stock_satisfies(&mut self, requirement: &Requirement<'_>) -> Result<bool, String> {
+    fn stock_satisfies(&mut self, requirement: &Requirement<'_>) -> Result<bool, ProviderError> {
         for pkg in self.stock()? {
             if requirement.matches(&pkg.name, Some(&pkg.version))?
                 || requirement.provided_by(&pkg.provides)?
@@ -545,7 +553,7 @@ impl Resolver<'_> {
         &mut self,
         requirement: &Requirement<'_>,
         exclude_base: Option<&str>,
-    ) -> Result<Provider, String> {
+    ) -> Result<Provider, ProviderError> {
         let candidates = self
             .stock()?
             .iter()
@@ -567,7 +575,8 @@ impl Resolver<'_> {
             let (version, name) = &official[&base];
             return self.fetch(Source::Official, &base, Some(version), name, requirement);
         }
-        for pkg in aur("info", requirement.name)? {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        for pkg in aur("info", requirement.name, deadline).map_err(ProviderError::Operational)? {
             if Some(pkg.package_base.as_str()) != exclude_base
                 && requirement.matches(&pkg.name, Some(&pkg.version))?
             {
@@ -578,8 +587,10 @@ impl Resolver<'_> {
             return Ok(provider);
         }
         let mut candidates = BTreeMap::new();
-        for candidate in aur("search", requirement.name)? {
-            for pkg in aur("info", &candidate.name)? {
+        for candidate in
+            aur("search", requirement.name, deadline).map_err(ProviderError::Operational)?
+        {
+            for pkg in aur("info", &candidate.name, deadline).map_err(ProviderError::Operational)? {
                 if Some(pkg.package_base.as_str()) != exclude_base
                     && requirement.provided_by(&pkg.provides)?
                 {
@@ -606,15 +617,16 @@ impl Resolver<'_> {
         version: Option<&str>,
         output: &str,
         requirement: &Requirement<'_>,
-    ) -> Result<Provider, String> {
+    ) -> Result<Provider, ProviderError> {
         if self.gsa.graph.index_of(base).is_some() {
-            return Err(format!(
-                "external package base {base} collides with a GSA recipe ID"
-            ));
+            return Err(
+                format!("external package base {base} collides with a GSA recipe ID").into(),
+            );
         }
         if !self.plan.recipes.contains_key(base) {
-            let recipe = resolve_for_build(source, base, version)
-                .map_err(|error| format!("{} {base}: {error}", source.name()))?;
+            let recipe = resolve_for_build(source, base, version).map_err(|error| {
+                ProviderError::Operational(format!("{} {base}: {error}", source.name()))
+            })?;
             self.plan.recipes.insert(base.to_owned(), recipe);
         }
         let recipe = &self.plan.recipes[base];
@@ -623,7 +635,8 @@ impl Resolver<'_> {
                 "{base}: selected from both {} and {}",
                 recipe.checkout.source.name(),
                 source.name()
-            ));
+            )
+            .into());
         }
         let sections =
             parse_srcinfo_sections(&recipe.srcinfo, base).map_err(|error| error.to_string())?;
@@ -634,9 +647,7 @@ impl Resolver<'_> {
             .copied()
             != Some(base)
         {
-            return Err(format!(
-                "{base}: recipe metadata has a different package base"
-            ));
+            return Err(format!("{base}: recipe metadata has a different package base").into());
         }
         let fields = active_output(&sections, output).ok_or_else(|| {
             format!("{base}: recipe metadata does not describe {output} on this architecture")
@@ -649,13 +660,15 @@ impl Resolver<'_> {
             return Err(format!(
                 "{base}: fetched output {output} cannot satisfy {}",
                 requirement.name
-            ));
+            )
+            .into());
         }
         if let Some(version) = version {
             if vercmp(&actual, version) != Some(0) {
                 return Err(format!(
                     "{base}: official recipe version {actual} differs from sync version {version}"
-                ));
+                )
+                .into());
             }
         }
         self.plan
@@ -706,7 +719,7 @@ impl Resolver<'_> {
         }))
     }
 
-    fn requirements(&mut self, id: &str, visited: &mut BTreeSet<String>) -> Result<(), String> {
+    fn requirements(&mut self, id: &str, visited: &mut BTreeSet<String>) -> Result<(), PlanError> {
         let external = self.plan.recipes.get(id);
         let flat_workspace = gsa_model::config::is_flat_recipe_store(&self.gsa.project.root)
             && !self.gsa.project.root.as_os_str().is_empty();
@@ -800,7 +813,7 @@ impl Resolver<'_> {
             }
         }
         if own.is_empty() {
-            return Err(format!("{id}: no outputs for {}", std::env::consts::ARCH));
+            return Err(format!("{id}: no outputs for {}", std::env::consts::ARCH).into());
         }
         runtime.extend(extra_requirements.iter().cloned());
         for raw in runtime.union(&build).cloned() {
@@ -870,13 +883,15 @@ impl Resolver<'_> {
                 // it cannot see GSA-only requirements.
                 if curated.is_some()
                     && !extra_requirements.contains(&raw)
-                    && self.stock_satisfies(&requirement)?
+                    && self.stock_satisfies(&requirement).map_err(|error| {
+                        error.into_plan(|message| format!("{id}: {raw}: {message}"))
+                    })?
                 {
                     self.plan.stock_dependencies.insert(id.to_owned());
                     continue;
                 }
                 self.external(&requirement, needs_tool.then_some(id))
-                    .map_err(|error| format!("{id}: {raw}: {error}"))?
+                    .map_err(|error| error.into_plan(|message| format!("{id}: {raw}: {message}")))?
             };
             self.plan
                 .bindings
@@ -899,22 +914,29 @@ pub(crate) fn is_external_record(record: &TopologyRecord) -> bool {
     Path::new(&record.path).starts_with(".gsa-external")
 }
 
-fn missing_targets(ctx: &Ctx<'_>, inv: &Invocation) -> Vec<(usize, String)> {
+fn missing_targets<'a>(
+    ctx: &'a Ctx<'_>,
+    inv: &'a Invocation,
+) -> impl Iterator<Item = Result<(usize, String), select::SelectError>> + 'a {
     inv.targets
         .iter()
         .enumerate()
-        .filter(|(_, target)| {
-            !target.starts_with('@')
+        .filter_map(|(index, target)| {
+            let error = select::resolve_ref(ctx, target, 0).err()?;
+            if error.unknown
                 && crate::catalog::valid_id(target)
-                && select::resolve_ref(ctx, target, 0).is_err()
                 && ctx.db.by_pkgname(target).is_none()
+            {
+                Some(Ok((index, target.clone())))
+            } else {
+                Some(Err(error))
+            }
         })
-        .map(|(idx, target)| (idx, target.clone()))
-        .collect()
 }
 
 pub(crate) fn has_missing_targets(ctx: &Ctx<'_>, inv: &Invocation) -> bool {
-    !missing_targets(ctx, inv).is_empty()
+    // Keep the usage preflight when the first unresolved target is a local refusal.
+    matches!(missing_targets(ctx, inv).next(), Some(Ok(_)))
 }
 
 #[derive(Default)]
@@ -1052,10 +1074,36 @@ fn verify_official_replay(plan: &ExternalPlan) -> Result<(), String> {
     Ok(())
 }
 
+enum ProviderError {
+    Usage(String),
+    Operational(String),
+}
+
+impl From<String> for ProviderError {
+    fn from(message: String) -> Self {
+        Self::Usage(message)
+    }
+}
+
+impl ProviderError {
+    fn into_plan(self, context: impl FnOnce(String) -> String) -> PlanError {
+        match self {
+            Self::Usage(message) => context(message).into(),
+            Self::Operational(message) => PlanError::operational(context(message)),
+        }
+    }
+}
+
+impl From<ProviderError> for PlanError {
+    fn from(error: ProviderError) -> Self {
+        error.into_plan(std::convert::identity)
+    }
+}
+
 pub(crate) struct PlanError(pub crate::exit::Exit);
 
 impl PlanError {
-    fn world(message: String) -> Self {
+    fn operational(message: String) -> Self {
         use crate::exit::{Exit, Refusal, RefusalClass};
         Self(Exit::Refuse(Refusal::noted(
             RefusalClass::StartupRefused,
@@ -1104,7 +1152,9 @@ fn plan(
     updates: &Updates,
     menu: &mut dyn Write,
 ) -> Result<ExternalPlan, PlanError> {
-    let missing = missing_targets(ctx, inv);
+    let missing = missing_targets(ctx, inv)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| PlanError(error.into_exit()))?;
     for (index, target) in inv.targets.iter().enumerate() {
         if updates.by_output.contains_key(target) && !missing.iter().any(|(idx, _)| *idx == index) {
             return Err(format!(
@@ -1128,7 +1178,7 @@ fn plan(
                 ..ExternalPlan::default()
             });
         }
-        Err(message) => return Err(PlanError::world(message)),
+        Err(message) => return Err(PlanError::operational(message)),
     };
     let mut resolver = Resolver {
         gsa: ctx,
@@ -1215,7 +1265,7 @@ fn plan(
                         ..ExternalPlan::default()
                     });
                 }
-                Err(message) => return Err(PlanError::world(message)),
+                Err(message) => return Err(PlanError::operational(message)),
             }
         };
         resolver.plan.selected_world = world;

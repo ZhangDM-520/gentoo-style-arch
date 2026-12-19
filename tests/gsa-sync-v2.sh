@@ -416,6 +416,8 @@ run_sync_phase() {
     ws="$fixture/s3/ws"
     make_workspace "$ws" 1 1 low
     stable_recipe "$ws" demo
+    printf 'id="demo"\ngroups=["stable"]\nupdate_mode="stable"\n' \
+        >"$ws/packages/stable/demo/gsa.toml"
     write_stub_pacman "$ws"
     write_stub_curl "$ws"
     write_stub_updpkgsums "$ws"
@@ -698,5 +700,97 @@ run_sync_phase() {
     grep -F 'makepkg ' "$GSA_FAKE_SYNC_MAKEPKG_LOG" >/dev/null \
         || fail "the bypass run never invoked makepkg:" "$GSA_FAKE_SYNC_MAKEPKG_LOG"
 )
+
+# A stable custom output needs an explicit version authority.
+catalog_live_inputs() (
+    ws="$fixture/live/ws"
+    make_workspace "$ws" 1 1 low
+    stable_recipe "$ws" custom
+    recipe="$ws/packages/stable/custom"
+    printf 'id="custom"\ngroups=["stable"]\nupdate_mode="stable"\n' >"$recipe/gsa.toml"
+    write_stub_pacman "$ws"
+    write_stub_makepkg "$ws"
+    export PATH="$ws/bin:$PATH"
+    export GSA_FAKE_SYNC_PACMAN_LOG="$fixture/live/pacman.log"
+    export GSA_FAKE_SYNC_SI_LOG="$fixture/live/si.log"
+    export GSA_FAKE_SYNC_MAKEPKG_LOG="$fixture/live/makepkg.log"
+    export GSA_FAKE_SYNC_SI_MODE=unknown
+    run_engine "$ws" -B --no-prefetch --state-dir "$fixture/live/state" custom
+    printf '%s\n' "$FIXTURE_OUTPUT" >"$fixture/live/out"
+    [ "$FIXTURE_RC" = 5 ] \
+        || fail "missing stock authority must defer:" "$fixture/live/out"
+    [ "$(rr2_outcome custom reason <<<"$FIXTURE_OUTPUT")" = upstream-unverified ] \
+        || fail "wrong deferral reason:" "$fixture/live/out"
+    [ ! -s "$GSA_FAKE_SYNC_MAKEPKG_LOG" ] || fail "missing authority dispatched makepkg"
+    [[ "$FIXTURE_OUTPUT" == *"no explicit stock mapping"* ]] \
+        || fail "missing mapping diagnosis:" "$fixture/live/out"
+
+    export GSA_FAKE_SYNC_SI_LOG="$fixture/live/no-sync.log"
+    run_engine "$ws" -B --no-sync --no-prefetch --state-dir "$fixture/live/state" custom
+    [ "$FIXTURE_RC" = 0 ] && [ ! -s "$GSA_FAKE_SYNC_SI_LOG" ] \
+        || fail "--no-sync must build without querying a provider"
+
+    printf '\n[stock]\ncustom="stock-custom"\n' >>"$recipe/gsa.toml"
+    export GSA_FAKE_SYNC_SI_MODE=found GSA_FAKE_SYNC_SI_VERSION=1.0.0-1
+    run_engine "$ws" -B --no-prefetch --state-dir "$fixture/live/state" custom
+    [ "$FIXTURE_RC" = 0 ] && grep -qx 'query stock-custom' "$GSA_FAKE_SYNC_SI_LOG" \
+        || fail "mapped equal version must reach the build"
+
+    export GSA_FAKE_SYNC_SI_MODE=outage
+    run_engine "$ws" -B --no-prefetch --state-dir "$fixture/live/state" custom
+    [ "$FIXTURE_RC" = 5 ] && [[ "$FIXTURE_OUTPUT" == *"stock-custom"* ]] \
+        || fail "query failure must defer and name the attempted provider"
+
+
+    local -a selection=(independent custom)
+    for n in {1..10}; do
+        consumer="consumer$n"
+        stable_recipe "$ws" "$consumer"
+        set_topology_record "$ws" "$consumer" stable custom '' "packages/stable/$consumer"
+        printf 'update_mode="stable"\n' >>"$ws/packages/stable/$consumer/gsa.toml"
+        selection+=("$consumer")
+    done
+    add_package "$ws" independent "$gsa_meta_any" git
+    local -a argv=()
+    rr2_engine_argv sudo "$ws" argv -B --no-prefetch --state-dir "$fixture/live/state" "${selection[@]}"
+    rc=0
+    (cd "$ws" && "${argv[@]}") >"$fixture/live/overlap.out" 2>"$fixture/live/overlap.err" || rc=$?
+    [ "$rc" = 5 ] \
+        || fail "overlapping pre-deferrals must settle once:" "$fixture/live/overlap.err"
+    [ "$(rr2_outcome_rows <"$fixture/live/overlap.out" | grep -c 'waits-on-deferred$')" = 10 ] \
+        || fail "all ten consumers must retain parked provenance:" "$fixture/live/overlap.out"
+    [ "$(rr2_outcome independent status <"$fixture/live/overlap.out")" = succeeded ] \
+        || fail "independent build did not complete:" "$fixture/live/overlap.out"
+
+    diagnosis='The selected version provider could not verify freshness'
+    [ "$(grep -Fc "$diagnosis" "$fixture/live/overlap.err")" = 1 ] \
+        && ! grep -Fq "$diagnosis" "$fixture/live/overlap.out" \
+        || fail "only the root should be diagnosed, on stderr:" "$fixture/live/overlap.err"
+
+    runner="$fixture/live/pty-runner"
+    {
+        printf 'cd %q || exit 127\n' "$ws"
+        printf 'exec'
+        printf ' %q' "${argv[@]}"
+        printf '\n'
+    } >"$runner"
+    rc=0
+    timeout 60 env TERM=dumb script -qec "/bin/bash $(printf %q "$runner")" /dev/null \
+        </dev/null >"$fixture/live/pty" 2>&1 || rc=$?
+    [ "$rc" = 5 ] && [ "$(grep -Fc "$diagnosis" "$fixture/live/pty")" = 1 ] \
+        || fail "the root cause should survive the terminal summary:" "$fixture/live/pty"
+    cmp -s <(rr2_plan_rows <"$fixture/live/overlap.out") <(rr2_plan_rows <"$fixture/live/pty") \
+        && cmp -s \
+            <(rr2_outcome_rows <"$fixture/live/overlap.out" | awk '{$4="-"; print}') \
+            <(rr2_outcome_rows <"$fixture/live/pty" | awk '{$4="-"; print}') \
+        || fail "the terminal and pipe records disagree on decisions:" "$fixture/live/pty"
+
+    sed -i '/^pkgver=/d' "$recipe/PKGBUILD"
+    run_engine "$ws" -B --no-prefetch --state-dir "$fixture/live/state" custom
+    [ "$FIXTURE_RC" = 3 ] && [ "$(rr2_outcome custom reason <<<"$FIXTURE_OUTPUT")" = sync-refused ] \
+        || fail "stable declaration without literal pkgver must refuse"
+
+)
+catalog_live_inputs
 
 printf 'gsa sync v2 fixture: PASS\n'

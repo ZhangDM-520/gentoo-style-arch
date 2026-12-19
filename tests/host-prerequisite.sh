@@ -64,6 +64,7 @@ tar --zstd -cf "$dest/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
 rm -rf -- "$stage"
 EOF
 chmod +x "$ws/bin/makepkg"
+cp "$ws/bin/makepkg" "$fixture/build-makepkg"
 
 # The box under test: every /usr/bin tool EXCEPT fakeroot — exactly what
 # makepkg's `type -p fakeroot` sees on a host without it.
@@ -211,4 +212,51 @@ done
         fail "E: row wrong: $(rr2_outcome p1 <"$fixture/e/out.txt")" "$fixture/e/out.txt"
     [ ! -s "$fixture/e/makepkg.log" ] ||
         fail 'E: the run refused but still spawned makepkg:' "$fixture/e/makepkg.log"
+)
+
+# An explicitly selected lld build owes no GCC linker.
+(
+    ws="$fixture/f/ws"
+    make_workspace "$ws" 1 1 low
+    add_package "$ws" p1
+    set_topology_record "$ws" p1 misc '' 'toolchain=clang'
+    cp "$fixture/build-makepkg" "$ws/bin/makepkg"
+    export PATH="$ws/bin:$fixture/farm-nomold"
+    export GSA_CONF_DIR="$fixture/f/conf"
+    mkdir -p "$GSA_CONF_DIR"
+    printf 'LDFLAGS="-fuse-ld=lld"\nRUSTFLAGS=""\n' >"$GSA_CONF_DIR/clang-makepkg.conf"
+    export GSA_FAKE_MAKEPKG_LOG="$fixture/f/makepkg.log"
+    run_engine "$ws" -B --leaf --no-sync \
+        --state-dir "$fixture/f/state" --build-dir "$fixture/f/build" p1
+    printf '%s\n' "$FIXTURE_OUTPUT" >"$fixture/f/out.txt"
+    [ "$FIXTURE_RC" = 0 ] \
+        || fail "F: the Clang/lld build should start without mold:" "$fixture/f/out.txt"
+    [ "$(rr2_outcome p1 status <<<"$FIXTURE_OUTPUT")" = succeeded ] \
+        || fail "F: the Clang/lld build did not complete:" "$fixture/f/out.txt"
+
+    add_package "$ws" deferred
+    printf "\npkgver=1.0.0\npkgrel=1\n" >>"$ws/packages/deferred/PKGBUILD"
+    printf 'update_mode="stable"\n' >>"$ws/packages/deferred/gsa.toml"
+    cat >"$ws/bin/pacman" <<'STUB'
+#!/usr/bin/env bash
+if [[ $1 == -Si ]]; then
+    printf "error: package '%s' was not found\n" "${@: -1}" >&2
+fi
+exit 1
+STUB
+    chmod +x "$ws/bin/pacman"
+    run_engine "$ws" -B --leaf --state-dir "$fixture/f/state" --build-dir "$fixture/f/build" deferred p1
+    printf '%s\n' "$FIXTURE_OUTPUT" >"$fixture/f/mixed.txt"
+    [ "$FIXTURE_RC" = 5 ] \
+        && [ "$(rr2_outcome deferred status <<<"$FIXTURE_OUTPUT")" = deferred ] \
+        && [ "$(rr2_outcome p1 status <<<"$FIXTURE_OUTPUT")" = succeeded ] \
+        || fail "F: a deferred GCC lane must not impose mold on Clang:" "$fixture/f/mixed.txt"
+
+    export PATH="$ws/bin:$farm"
+    run_engine "$ws" -B --leaf --state-dir "$fixture/f/state" --build-dir "$fixture/f/build" deferred
+    printf '%s\n' "$FIXTURE_OUTPUT" >"$fixture/f/all-deferred.txt"
+    [ "$FIXTURE_RC" = 5 ] \
+        && [ "$(rr2_outcome deferred status <<<"$FIXTURE_OUTPUT")" = deferred ] \
+        || fail "F: a fully deferred run needs no fakeroot:" "$fixture/f/all-deferred.txt"
+
 )
