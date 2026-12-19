@@ -101,11 +101,19 @@ pub fn render_rows(rows: &[Row]) -> String {
     out
 }
 
-/// Everything a maintain verb reads: the recipe repository (strict-loaded),
+/// Only a development workspace supplies real recipe directories.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    Workspace(&'a Path),
+    Catalog,
+    StateOnly,
+}
+
+/// Maintenance inputs selected for this operation,
 /// and the state root the surface is acting on (§J.3's override resolved by
 /// the caller — flag beats `GSA_STATE_DIR` beats `/var/lib/gsa`).
 pub struct MaintCtx<'a> {
-    pub root: &'a Path,
+    pub source: Source<'a>,
     pub project: &'a ProjectConfig,
     pub graph: &'a Graph<'a>,
     pub db: &'a RecipeDb,
@@ -113,12 +121,26 @@ pub struct MaintCtx<'a> {
 }
 
 impl MaintCtx<'_> {
+    pub fn workspace(&self) -> Option<&Path> {
+        match self.source {
+            Source::Workspace(root) => Some(root),
+            _ => None,
+        }
+    }
+
+    pub fn metadata_available(&self) -> bool {
+        !matches!(self.source, Source::StateOnly)
+    }
+
     /// Every topology record's recipe directory, in topology order.
     pub fn recipe_dirs(&self) -> Vec<(String, PathBuf)> {
+        let Some(root) = self.workspace() else {
+            return Vec::new();
+        };
         self.graph
             .records()
             .iter()
-            .map(|record| (record.id.as_str().to_string(), self.root.join(&record.path)))
+            .map(|record| (record.id.as_str().to_string(), root.join(&record.path)))
             .collect()
     }
 

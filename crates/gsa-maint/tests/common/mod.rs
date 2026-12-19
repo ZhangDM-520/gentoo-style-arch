@@ -190,7 +190,7 @@ impl Fixture {
             .expect("fixture recipe db loads");
         let state = self.state();
         f(&gsa_maint::MaintCtx {
-            root: &self.root,
+            source: gsa_maint::Source::Workspace(&self.root),
             project: &project,
             graph: &graph,
             db: &db,

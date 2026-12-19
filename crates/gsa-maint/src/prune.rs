@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use gsa_model::config::{build_layout_for_run, resolve_srcdest, BuildLayout};
+use gsa_model::config::{build_layout_for_run, resolve_srcdest_checked, BuildLayout};
 use gsa_recipe::{RecipeMeta, SourceKind};
 use gsa_state::{prune_instance, BinpkgIndex};
 
@@ -178,6 +178,16 @@ fn staging_targets(dir: &Path, strength3: bool, root: PathBuf) -> Vec<Target> {
 /// else's tree).
 fn live_staging_targets(layout: &BuildLayout, pkgbase: &str) -> Vec<Target> {
     let mut out = Vec::new();
+    if pkgbase.is_empty() || pkgbase.contains('/') || matches!(pkgbase, "." | "..") {
+        let mut invalid = Target::new(
+            layout.builddir.join(pkgbase),
+            "staging",
+            false,
+            layout.root.clone(),
+        );
+        invalid.guard = Some("outside-workspace");
+        return vec![invalid];
+    }
     for dir in [layout.builddir.join(pkgbase), layout.pkgdir.join(pkgbase)] {
         let Ok(meta) = std::fs::symlink_metadata(&dir) else {
             continue;
@@ -257,6 +267,12 @@ fn source_targets(home: &Path, root: &Path, meta: &RecipeMeta, patterns: &[Strin
     let mut out = Vec::new();
     for source in meta.sources() {
         let name = match source.kind {
+            SourceKind::Vcs(gsa_recipe::VcsKind::Git) => {
+                match gsa_recipe::sync::git_mirror_name_of(&source) {
+                    Some(name) => name,
+                    None => continue,
+                }
+            }
             SourceKind::Vcs(_) => {
                 let mut name = gsa_fetch::candidacy::source_filename(&source);
                 if name.ends_with(".git") {
@@ -267,7 +283,7 @@ fn source_targets(home: &Path, root: &Path, meta: &RecipeMeta, patterns: &[Strin
             SourceKind::Remote => gsa_fetch::candidacy::source_filename(&source),
             SourceKind::Local => continue,
         };
-        if name.is_empty() || name == "." || name == ".." {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             continue;
         }
         let path = home.join(&name);
@@ -290,7 +306,7 @@ fn source_targets(home: &Path, root: &Path, meta: &RecipeMeta, patterns: &[Strin
             }
             SourceKind::Remote => {
                 let is_download = patterns.iter().any(|p| glob_match(p, &name));
-                if is_download && path.exists() {
+                if is_download && path.is_file() {
                     let symlink = std::fs::symlink_metadata(&path)
                         .map(|m| m.file_type().is_symlink())
                         .unwrap_or(false);
@@ -302,7 +318,7 @@ fn source_targets(home: &Path, root: &Path, meta: &RecipeMeta, patterns: &[Strin
                     ));
                     for suffix in COMPANION_SUFFIXES {
                         let companion = PathBuf::from(format!("{}.{}", path.display(), suffix));
-                        if companion.exists() {
+                        if companion.is_file() {
                             let symlink = std::fs::symlink_metadata(&companion)
                                 .map(|m| m.file_type().is_symlink())
                                 .unwrap_or(false);
@@ -534,12 +550,15 @@ pub fn strength1(ctx: &MaintCtx<'_>, recipes: &[String], apply: bool) -> Vec<Row
     let mut seen = BTreeSet::new();
     for id in recipes {
         let mut mine: Vec<(String, Target)> = Vec::new();
-        if let Some(record) = ctx.graph.records().iter().find(|r| r.id.as_str() == id) {
-            let dir = ctx.root.join(&record.path);
-            for target in staging_targets(&dir, false, ctx.root.to_path_buf()) {
+        if let (Some(root), Some(record)) = (
+            ctx.workspace(),
+            ctx.graph.records().iter().find(|r| r.id.as_str() == id),
+        ) {
+            let dir = root.join(&record.path);
+            for target in staging_targets(&dir, false, root.to_path_buf()) {
                 mine.push((id.clone(), target));
             }
-            for target in archive_targets(&dir, ctx.root.to_path_buf()) {
+            for target in archive_targets(&dir, root.to_path_buf()) {
                 mine.push((id.clone(), target));
             }
         }
@@ -587,12 +606,14 @@ pub fn strength2(ctx: &MaintCtx<'_>, apply: bool) -> Vec<Row> {
     };
     let mut targets: Vec<(String, Target)> = Vec::new();
     let mut seen = BTreeSet::new();
-    for (id, dir) in ctx.recipe_dirs() {
-        let mine: Vec<(String, Target)> = archive_targets(&dir, ctx.root.to_path_buf())
-            .into_iter()
-            .map(|target| (id.clone(), target))
-            .collect();
-        push_unique(&mut targets, &mut seen, mine);
+    if let Some(root) = ctx.workspace() {
+        for (id, dir) in ctx.recipe_dirs() {
+            let mine: Vec<(String, Target)> = archive_targets(&dir, root.to_path_buf())
+                .into_iter()
+                .map(|target| (id.clone(), target))
+                .collect();
+            push_unique(&mut targets, &mut seen, mine);
+        }
     }
     push_unique(
         &mut targets,
@@ -620,22 +641,45 @@ pub fn strength3(ctx: &MaintCtx<'_>, apply: bool) -> Vec<Row> {
         Ok(index) => index,
         Err(rows) => return rows,
     };
-    let patterns = download_patterns(ctx.root);
-    let srcdest = resolve_srcdest();
+    let patterns = ctx.workspace().map(download_patterns).unwrap_or_else(|| {
+        [
+            "*.tar", "*.tar.*", "*.tgz", "*.zip", "*.jar", "*.ttf", "*.whl", "*.sig", "*.asc",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    });
+    let srcdest = match resolve_srcdest_checked() {
+        Ok((path, _)) => path,
+        Err(error) => return vec![Row::new("srcdest", "failed", error)],
+    };
     let mut targets: Vec<(String, Target)> = Vec::new();
     let mut seen = BTreeSet::new();
-    for (id, dir) in ctx.recipe_dirs() {
+    let origins = if ctx.workspace().is_none() {
+        match crate::mirrors::catalog_origins(ctx) {
+            Ok(origins) => origins,
+            Err(error) => return vec![Row::new("mirrors", "failed", error)],
+        }
+    } else {
+        BTreeMap::new()
+    };
+    let mut shared = BTreeSet::new();
+    for record in ctx.graph.records() {
+        let id = record.id.as_str().to_owned();
         let meta = ctx.db.get(&id);
         let mut mine: Vec<(String, Target)> = Vec::new();
-        for target in archive_targets(&dir, ctx.root.to_path_buf()) {
-            mine.push((id.clone(), target));
-        }
-        for target in staging_targets(&dir, true, ctx.root.to_path_buf()) {
-            mine.push((id.clone(), target));
-        }
-        if let Some(meta) = &meta {
-            for target in source_targets(&dir, ctx.root, meta, &patterns) {
+        if let Some(root) = ctx.workspace() {
+            let dir = root.join(&record.path);
+            for target in archive_targets(&dir, root.to_path_buf()) {
                 mine.push((id.clone(), target));
+            }
+            for target in staging_targets(&dir, true, root.to_path_buf()) {
+                mine.push((id.clone(), target));
+            }
+            if let Some(meta) = &meta {
+                for target in source_targets(&dir, root, meta, &patterns) {
+                    mine.push((id.clone(), target));
+                }
             }
         }
         let base = meta
@@ -646,11 +690,32 @@ pub fn strength3(ctx: &MaintCtx<'_>, apply: bool) -> Vec<Row> {
             mine.push((id.clone(), target));
         }
         if let (Some(srcdest), Some(meta)) = (&srcdest, &meta) {
-            for target in source_targets(srcdest, srcdest, meta, &patterns) {
+            for mut target in source_targets(srcdest, srcdest, meta, &patterns) {
+                // A catalog alias alone does not establish that an existing
+                // directory in the shared cache is a disposable VCS clone.
+                if ctx.workspace().is_none()
+                    && target.kind == "source-clone"
+                    && !target.symlink
+                    && !origins.get(&target.path).is_some_and(|url| {
+                        crate::mirrors::verified_catalog_mirror(&target.path, url)
+                    })
+                {
+                    target.guard = Some("unverified-mirror");
+                }
                 mine.push((id.clone(), target));
             }
         }
+        for (_, target) in &mine {
+            if seen.contains(&target.path) {
+                shared.insert(target.path.clone());
+            }
+        }
         push_unique(&mut targets, &mut seen, mine);
+    }
+    for (_, target) in &mut targets {
+        if shared.contains(&target.path) {
+            target.guard = Some("shared-source");
+        }
     }
     push_unique(
         &mut targets,

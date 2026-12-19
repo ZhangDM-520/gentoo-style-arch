@@ -1220,11 +1220,33 @@ fn run_build_with(
     // install decisions, which the one decision seam made (rule 20).
     let qa = if is_install_run {
         let qa_targets: Vec<String> = ids.iter().map(|id| id.as_str().to_string()).collect();
-        crate::qa::report_lines(
+        let workspace = gsa_qa::input::selected_workspace(&project, &record_root, |row| {
+            let id = row.id.as_str();
+            if qa_targets.iter().any(|target| target == id) {
+                // Use the staged metadata, including any version synchronization.
+                return Ok(None);
+            }
+            if let Some(recipe) = catalog
+                .as_ref()
+                .and_then(|catalog| catalog.source_metadata(id))
+            {
+                return Ok(Some(recipe.srcinfo.render()));
+            }
+            if let Some(text) = external.srcinfo(row) {
+                return Ok(Some(text.to_owned()));
+            }
+            if staged.is_some() && catalog.is_none() {
+                let path = project.root.join(&row.path).join(".SRCINFO");
+                return gsa_model::read::optional(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()));
+            }
+            Ok(None)
+        });
+        Some(crate::qa::report_workspace(
             &qa_targets,
-            inv.state_dir.as_deref(),
+            workspace,
             inv.config.as_deref().map(Path::new),
-        )
+        ))
     } else {
         None
     };

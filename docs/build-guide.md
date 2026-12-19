@@ -617,7 +617,23 @@ credential" distinct from "installs are impossible":
 `gsa -Ua` behaves the same way — it never prompts either. `sudo gsa …` is the
 option-free way to avoid credential expiry altogether.
 
+Outside a checkout, `-U` loads verified catalog metadata for split outputs and
+ABI checks, even for an explicit path. Use a pinned replay when offline.
+`-Ua` covers the current catalog. Supply external or retired archives by path.
+
 ## Maintain and cleanup
+
+No development checkout is required for routine maintenance. Start with
+`gsa -Md`, inspect `gsa -Md --fix --dry-run`, then use `sudo gsa -Md --fix`.
+On a cold cache, doctor still checks runtime state and indexed archives.
+A `recipes incomplete` row means mirror checks and orphan discovery were
+skipped. Populate the catalog with `gsa -Qt` and retry with network access
+for those repairs. Ownership drift has its own `--refresh-ownership` action.
+
+History, direct log names and saved set members work offline. Catalog
+`-Ma` prints coverage. Run it inside a development workspace with no
+explicit manifest for full file lints. Catalog pruning uses the configured
+cache and source paths. Inspect its dry run before confirming deletion.
 
 The `-M` family is engine-state self-healing only — it never touches `/usr` or
 `/var/lib/pacman` (contract §B.7):

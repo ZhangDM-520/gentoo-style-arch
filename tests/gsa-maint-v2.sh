@@ -1554,8 +1554,7 @@ if want j; then
     # `-Ma` run outside any workspace used to clone the whole recipe
     # repository from the network and then die on the unwritable
     # `recipes.last-fetch` stamp, reporting a permission failure as a usage
-    # error (2026-11-11 blind-review finding). `gsa -Sy` is the one refresh;
-    # a report verb answers the same workspace guidance `-Sl` does.
+    # error. A cold audit must still report runtime coverage without a clone.
     (
         set -euo pipefail
         nowhere="$fixture/j/nowhere"
@@ -1563,18 +1562,16 @@ if want j; then
         mkdir -p "$nowhere" "$fixture/j/conf"
         set +e
         out=$(cd "$nowhere" && env \
-            GSA_CONF_DIR="$fixture/j/conf" \
+            XDG_CACHE_HOME="$fixture/j/cache" GSA_CONF_DIR="$fixture/j/conf" \
             GSA_STATE_DIR="$fixture/j/state" \
             GSA_BUILD_DIR="$fixture/j/build" \
             "${GSA_TEST_GSA_BIN}" -Ma 2>&1)
         rc=$?
         set -e
-        [ "$rc" -eq 2 ] || fail "j: -Ma without a workspace is a usage error (rc 2), got rc=$rc:
-$out"
-        case $out in
-        *'cannot find a recipe workspace'*) ;;
-        *) fail "j: -Ma must answer the workspace guidance: $out" ;;
-        esac
+        [ "$rc" -eq 0 ] || fail "j: offline audit failed rc=$rc: $out"
+        [[ $out == *'scope=catalog'* && $out == *'metadata unavailable'* && $out == *'state-integrity'* ]] \
+            || fail "j: offline coverage missing: $out"
+        [ ! -e "$fixture/j/cache/gsa/catalogs" ] || fail 'j: offline audit populated cache'
         [ ! -e "$recipes/.git" ] \
             || fail "j: a report verb must never fetch the store into $recipes"
     )
@@ -1950,6 +1947,16 @@ fi
     if grep -F "mirror:$srcdest/swept-mirror" <<<"$FIXTURE_OUTPUT" >/dev/null; then
         fail "z: the repaired mirror still reports a finding:" <<<"$FIXTURE_OUTPUT"
     fi
+    # Restoring refs cannot cure unrelated Git damage.
+    printf 'invalid head\n' >"$srcdest/swept-mirror/HEAD"
+    run_engine "$ws" -Md --fix --state-dir "$state"
+    [[ $FIXTURE_RC == 3 && $FIXTURE_OUTPUT == *'swept-mirror failed'* ]] ||
+        fail "z: malformed HEAD with existing refs was blessed: $FIXTURE_OUTPUT"
+    rmdir "$srcdest/swept-mirror/refs"
+    run_engine "$ws" -Md --fix --state-dir "$state"
+    [[ $FIXTURE_RC == 3 && $FIXTURE_OUTPUT == *'mirror remains unusable'* ]] ||
+        fail "z: restoring refs did not fix malformed HEAD: $FIXTURE_OUTPUT"
+
 )
 
 # ─── the fixture never touched the real state root (§J.3) ──────────────────

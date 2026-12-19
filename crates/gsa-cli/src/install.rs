@@ -306,7 +306,20 @@ enum GroupFate {
 /// The recipe id of one candidate ("record matched via recipe dir name"):
 /// the recipe directory's name when it names a topology record or a record
 /// path, else that name as-is, else the archive's pkgname.
-fn candidate_id(graph: &Graph<'_>, candidate: &Candidate, pkgname: &str) -> String {
+fn candidate_id(
+    graph: &Graph<'_>,
+    owners: &BTreeMap<String, String>,
+    candidate: &Candidate,
+    pkgname: &str,
+) -> String {
+    // Explicit paths often live together in PKGDEST. Its basename says
+    // nothing about ownership, even when it happens to match a recipe.
+    if !candidate.recipe_trusted {
+        return owners
+            .get(pkgname)
+            .cloned()
+            .unwrap_or_else(|| pkgname.to_string());
+    }
     let Some(name) = candidate
         .recipe_dir
         .as_deref()
@@ -375,7 +388,7 @@ fn compute_swap(
         let Ok(info) = read_pkginfo(&candidate.archive) else {
             continue;
         };
-        let id = candidate_id(graph, candidate, &info.pkgname);
+        let id = candidate_id(graph, recipe_of_name, candidate, &info.pkgname);
         planned.insert(id.clone());
         let rev = graph
             .records()
@@ -553,7 +566,12 @@ fn grouped_txn_outcome_rows(
 /// The wave's same-version-skip suppression set (plan §4.5): the wave's
 /// provider and members, in recipe ids AND the names the decision seam's
 /// name chain carries (pkgbase/pkgname of the candidate archives).
-fn wave_heal_names(graph: &Graph<'_>, plan: &WavePlan, candidates: &[Candidate]) -> Vec<String> {
+fn wave_heal_names(
+    graph: &Graph<'_>,
+    recipe_of_name: &BTreeMap<String, String>,
+    plan: &WavePlan,
+    candidates: &[Candidate],
+) -> Vec<String> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for wave in &plan.waves {
         ids.extend(wave.providers.iter().cloned());
@@ -564,7 +582,12 @@ fn wave_heal_names(graph: &Graph<'_>, plan: &WavePlan, candidates: &[Candidate])
         let Ok(info) = read_pkginfo(&candidate.archive) else {
             continue;
         };
-        if ids.contains(&candidate_id(graph, candidate, &info.pkgname)) {
+        if ids.contains(&candidate_id(
+            graph,
+            recipe_of_name,
+            candidate,
+            &info.pkgname,
+        )) {
             names.insert(info.pkgbase);
             names.insert(info.pkgname);
         }
@@ -600,6 +623,58 @@ enum Item {
     Recipe(Vec<Candidate>),
     /// Fail-closed discovery trouble (rule 25(h)): synthesized `refuse` rows.
     Rejected(Vec<DecisionRow>),
+}
+
+/// The archive and ABI gates consume on-disk declarations. Give them only
+/// verified metadata, never a worker tree, executable recipe or cwd files.
+struct ArchiveMetadata(PathBuf);
+
+impl Drop for ArchiveMetadata {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl ArchiveMetadata {
+    fn new(catalog: &crate::catalog::Catalog) -> Result<(Self, gsa_topo::ProjectConfig), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let path = PathBuf::from(format!("/tmp/gsa-archives-{}-{nonce}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| format!("cannot create archive metadata directory: {e}"))?;
+        let guard = Self(path);
+        let project = catalog.project(&guard.0)?;
+        guard
+            .write(catalog, &project)
+            .map_err(|e| format!("cannot stage archive metadata: {e}"))?;
+        Ok((guard, project))
+    }
+
+    fn write(
+        &self,
+        catalog: &crate::catalog::Catalog,
+        project: &gsa_topo::ProjectConfig,
+    ) -> std::io::Result<()> {
+        use std::fs;
+        fs::create_dir(self.0.join("config"))?;
+        // Even an empty policy must mask any ancestor config.
+        let mut policy = fs::File::create(self.0.join("config/abi-exclusions.conf"))?;
+        for entry in &project.abi_exclusions {
+            writeln!(policy, "{}|{}|{}", entry.id, entry.reason, entry.review_by)?;
+        }
+        fs::create_dir(self.0.join("packages"))?;
+        for entry in &catalog.recipes {
+            let dir = self.0.join(&entry.metadata.path);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join(".SRCINFO"), entry.metadata.srcinfo.render())?;
+        }
+        Ok(())
+    }
 }
 
 /// `gsa -U <ref…|archive…>`, `gsa -Ua`, `gsa -Uf` (contract §B.6): install
@@ -640,7 +715,7 @@ fn run_upgrade_inner(
     // ── privilege gate (contract §B.10): every usage preflight this family
     //    has is the argv check above, so the gate answers BEFORE the
     //    workspace is resolved — an unprivileged `-U` refuses rc 3 without
-    //    reaching for the store, and `-U --dry-run` never fetches it
+    //    reaching for the store. A catalog plan reads only metadata
     //    (round-2 audit, F-R2-C-01).
     if let Some(exit) = crate::privilege_gate(
         &inv.spelling(),
@@ -652,8 +727,23 @@ fn run_upgrade_inner(
     }
 
     // ── workspace, topology (usage class: rc 2) ─────────────────────────
-    let root = crate::resolve_workspace(inv)?;
-    let project = load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
+    let catalog_url = if inv.standalone_root.is_some() {
+        None
+    } else {
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
+    };
+    let (_metadata, project) = if let Some(url) = catalog_url {
+        let catalog = crate::catalog::load_for_build(&url).map_err(Exit::Usage)?;
+        let (metadata, project) = ArchiveMetadata::new(&catalog).map_err(Exit::Usage)?;
+        (Some(metadata), project)
+    } else {
+        let root = crate::resolve_workspace(inv)?;
+        (
+            None,
+            load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?,
+        )
+    };
+    let root = project.root.clone();
     let graph = Graph::build(&project.topology.records)
         .map_err(|error| Exit::Usage(format!("recipe workspace: {error}")))?;
     let db =
@@ -680,6 +770,7 @@ fn run_upgrade_inner(
             // (the same class the local-DB read failure uses).
             Err(message) => {
                 return Ok(finish_refused(
+                    &project,
                     inv,
                     out,
                     err,
@@ -848,6 +939,7 @@ fn run_upgrade_inner(
         Ok(root) => root,
         Err(message) => {
             return Ok(finish_refused(
+                &project,
                 inv,
                 out,
                 err,
@@ -862,6 +954,7 @@ fn run_upgrade_inner(
         Ok(localdb) => localdb,
         Err(message) => {
             return Ok(finish_refused(
+                &project,
                 inv,
                 out,
                 err,
@@ -872,20 +965,15 @@ fn run_upgrade_inner(
             ));
         }
     };
+    let owners = workspace_recipe_of_name(&db);
     let swap_plan = if all {
         WavePlan::default()
     } else {
-        match compute_swap(
-            &graph,
-            &db,
-            &candidates,
-            &localdb,
-            &state_dir,
-            &workspace_recipe_of_name(&db),
-        ) {
+        match compute_swap(&graph, &db, &candidates, &localdb, &state_dir, &owners) {
             Ok(plan) => plan,
             Err(message) => {
                 return Ok(finish_refused(
+                    &project,
                     inv,
                     out,
                     err,
@@ -929,6 +1017,7 @@ fn run_upgrade_inner(
     };
     if !swap_plan.uncovered.is_empty() {
         return Ok(finish_refused(
+            &project,
             inv,
             out,
             err,
@@ -987,7 +1076,7 @@ fn run_upgrade_inner(
         .collect();
     // A wave must land wholly (plan §4.5): its members' (and provider's)
     // same-version skip is suppressed so the swap cannot half-land.
-    let wave_heal = wave_heal_names(&graph, &swap_plan, &candidates);
+    let wave_heal = wave_heal_names(&graph, &owners, &swap_plan, &candidates);
     let decision_ctx = DecisionContext {
         mode,
         empty_list: if mode == DecideMode::Force {
@@ -1029,6 +1118,7 @@ fn run_upgrade_inner(
             }
             Err(message) => {
                 return Ok(finish_refused(
+                    &project,
                     inv,
                     out,
                     err,
@@ -1110,6 +1200,7 @@ fn run_upgrade_inner(
     // ── a refusing plan is pacman-free end to end (rule 25(h)) ──────────
     if rows.iter().any(|row| row.decision == Decision::Refuse) {
         return Ok(finish_refused(
+            &project,
             inv,
             out,
             err,
@@ -1134,12 +1225,22 @@ fn run_upgrade_inner(
             })
             .collect();
         return Ok(finish_record(
-            inv, out, err, plan, outcomes, true, false, &log_dir,
+            &project,
+            &[],
+            inv,
+            out,
+            err,
+            plan,
+            outcomes,
+            true,
+            false,
+            &log_dir,
         ));
     }
     if let Err(message) = gsa_sched::lock::ensure_state_dirs(&state_dir, err) {
         let _ = writeln!(err, "gsa: {message}");
         return Ok(finish_refused(
+            &project,
             inv,
             out,
             err,
@@ -1155,6 +1256,7 @@ fn run_upgrade_inner(
         Err(message) => {
             let _ = writeln!(err, "gsa: {message}");
             return Ok(finish_refused(
+                &project,
                 inv,
                 out,
                 err,
@@ -1216,6 +1318,7 @@ fn run_upgrade_inner(
                         format!("names-unestablished {message}"),
                     )];
                     return Ok(finish_refused(
+                        &project,
                         inv,
                         out,
                         err,
@@ -1257,6 +1360,7 @@ fn run_upgrade_inner(
                     .map(|subject| (subject.clone(), format!("register-failed {message}")))
                     .collect();
                 return Ok(finish_refused(
+                    &project,
                     inv,
                     out,
                     err,
@@ -1279,7 +1383,7 @@ fn run_upgrade_inner(
         .map(|(row, candidate)| {
             let candidate = candidate.as_ref().expect("checked");
             let id = read_pkginfo(&candidate.archive)
-                .map(|info| candidate_id(&graph, candidate, &info.pkgname))
+                .map(|info| candidate_id(&graph, &owners, candidate, &info.pkgname))
                 .unwrap_or_else(|_| record::subject_id(&row.subject).as_str().to_string());
             (id, candidate.archive.clone())
         })
@@ -1298,6 +1402,7 @@ fn run_upgrade_inner(
             let mut all_rows = rows.clone();
             all_rows.extend(refusals);
             return Ok(finish_refused(
+                &project,
                 inv,
                 out,
                 err,
@@ -1383,7 +1488,7 @@ fn run_upgrade_inner(
         let Ok(info) = read_pkginfo(&candidate.archive) else {
             continue;
         };
-        let id = candidate_id(&graph, candidate, &info.pkgname);
+        let id = candidate_id(&graph, &owners, candidate, &info.pkgname);
         if let Err(error) = gsa_install::record_subscriptions(
             &state_dir,
             &id,
@@ -1405,13 +1510,31 @@ fn run_upgrade_inner(
         let signal_code = signals::signal_lane_code(signal);
         let outcomes = interrupted_txn_outcome_rows(&paired, &fates, signal_code, dur);
         return Ok(finish_record(
-            inv, out, err, plan, outcomes, false, true, &log_dir,
+            &project,
+            &install_archives,
+            inv,
+            out,
+            err,
+            plan,
+            outcomes,
+            false,
+            true,
+            &log_dir,
         ));
     }
 
     let outcomes = grouped_txn_outcome_rows(&paired, &fates, dur);
     Ok(finish_record(
-        inv, out, err, plan, outcomes, false, false, &log_dir,
+        &project,
+        &install_archives,
+        inv,
+        out,
+        err,
+        plan,
+        outcomes,
+        false,
+        false,
+        &log_dir,
     ))
 }
 
@@ -1678,6 +1801,7 @@ pub(crate) fn record_state_dir(inv: &Invocation, err: &mut dyn std::io::Write) -
 /// subjects carry `install-refused …`; everything else records why the plan
 /// stayed pacman-free.
 fn finish_refused(
+    project: &gsa_topo::ProjectConfig,
     inv: &Invocation,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -1688,12 +1812,25 @@ fn finish_refused(
 ) -> i32 {
     let outcomes = refusal_outcome_rows(&rows, overrides, others);
     let plan: Vec<PlanRow> = rows.iter().map(record::decision_plan_row).collect();
-    finish_record(inv, out, err, plan, outcomes, true, false, log_dir)
+    finish_record(
+        project,
+        &[],
+        inv,
+        out,
+        err,
+        plan,
+        outcomes,
+        true,
+        false,
+        log_dir,
+    )
 }
 
 /// Render the one run record three ways (§H) and return its rc. The machine
 /// block and the side-car run history are one emission (§H.1's amendment).
 fn finish_record(
+    project: &gsa_topo::ProjectConfig,
+    archives: &[(String, PathBuf)],
     inv: &Invocation,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -1709,25 +1846,18 @@ fn finish_record(
     // summary (prose-only — the §H.2 choice in `gsa-qa::report`). It never
     // touches the decision rows above: those were computed once, by the one
     // decision seam (rule 20).
-    // Unique subjects (a multi-row candidate is one QA subject), first
-    // appearance order.
-    let mut qa_targets: Vec<String> = Vec::new();
-    for row in &plan {
-        let target = row.pkg.as_str().to_string();
-        if !qa_targets.contains(&target) {
-            qa_targets.push(target);
-        }
-    }
-    let qa = crate::qa::report_lines(
-        &qa_targets,
-        inv.state_dir.as_deref(),
+    let workspace = gsa_qa::input::selected_workspace(project, &project.root, |_| Ok(None));
+    let qa = crate::qa::report_transaction(
+        archives,
+        &plan,
+        workspace,
         inv.config.as_deref().map(Path::new),
     );
     let record = record::build_txn_record(inv, &inv.targets, plan, outcomes, &run_outcome);
     let _ = write!(
         out,
         "{}",
-        render::render_run_prose(&record, log_dir, &[], qa.as_deref())
+        render::render_run_prose(&record, log_dir, &[], Some(&qa))
     );
     let rec_state = record_state_dir(inv, err);
     record::emit_machine_record(out, &record, &rec_state, err);
@@ -2252,6 +2382,22 @@ fn run_register_ignorepkg_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_archive_does_not_inherit_its_parent_directory_as_recipe_id() {
+        let graph = Graph::build(&[]).unwrap();
+        let archive = Candidate {
+            recipe_dir: Some(PathBuf::from("/tmp/build/pkgs")),
+            archive: PathBuf::from("/tmp/build/pkgs/demo.pkg.tar.zst"),
+            recipe_trusted: false,
+        };
+        let owners = BTreeMap::from([("demo-tools".to_owned(), "demo".to_owned())]);
+        assert_eq!(candidate_id(&graph, &owners, &archive, "demo"), "demo");
+        assert_eq!(
+            candidate_id(&graph, &owners, &archive, "demo-tools"),
+            "demo"
+        );
+    }
 
     fn row(subject: &str, decision: Decision, reason: &str) -> DecisionRow {
         DecisionRow {

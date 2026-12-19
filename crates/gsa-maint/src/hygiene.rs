@@ -137,7 +137,7 @@ pub fn prune_logs(state: &Path, keep: usize, apply: bool) -> Vec<Row> {
 /// drift): `.lane*.result`, `*.tmp.*`, `*.srcinfo.err` recursively under the
 /// state root; `.srcinfo.err`, `*.gsa-vcs-revisions.tmp.*` in the packages
 /// tree outside `src/`/`pkg/`/`build/`. Returns `(path, class)`.
-pub fn stale_artifacts(state: &Path, repo_root: &Path) -> Vec<(PathBuf, &'static str)> {
+pub fn stale_artifacts(state: &Path, repo_root: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
     let mut out = Vec::new();
     let mut stack = vec![state.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -159,8 +159,10 @@ pub fn stale_artifacts(state: &Path, repo_root: &Path) -> Vec<(PathBuf, &'static
             }
         }
     }
-    let packages = repo_root.join("packages");
-    let mut stack = vec![packages.clone()];
+    let mut stack: Vec<_> = repo_root
+        .map(|root| root.join("packages"))
+        .into_iter()
+        .collect();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -259,7 +261,7 @@ pub fn ownership_rows(state: &Path) -> Vec<Row> {
 /// artifacts are REPORTED and left alone — a maintain repair never writes
 /// outside the state root. Rows:
 /// `<path> <prune|pruned|kept> stale-artifact <class>`.
-pub fn prune_stale_artifacts(state: &Path, repo_root: &Path, apply: bool) -> Vec<Row> {
+pub fn prune_stale_artifacts(state: &Path, repo_root: Option<&Path>, apply: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for (path, class) in stale_artifacts(state, repo_root) {
         let in_state = path.starts_with(state);

@@ -114,6 +114,7 @@ pub struct SelectError {
     /// The operator declined a prompt (`q`/EOF) instead of making a bad
     /// request: a refusal class (§G.1 rc 3), never a usage error.
     pub declined: bool,
+    pub unknown: bool,
 }
 
 impl SelectError {
@@ -121,6 +122,7 @@ impl SelectError {
         SelectError {
             message: message.into(),
             declined: false,
+            unknown: false,
         }
     }
 
@@ -129,6 +131,7 @@ impl SelectError {
         SelectError {
             message: message.into(),
             declined: true,
+            unknown: false,
         }
     }
 
@@ -299,14 +302,16 @@ fn unknown_reference(ctx: &Ctx<'_>, token: &str, namespace: bool) -> SelectError
         ));
     }
     let candidates = nearest_candidates(ctx, token, namespace);
-    if candidates.is_empty() {
+    let mut error = if candidates.is_empty() {
         SelectError::new(format!("unknown reference '{token}'"))
     } else {
         SelectError::new(format!(
             "unknown reference '{token}' (nearest candidates: {})",
             candidates.join(", ")
         ))
-    }
+    };
+    error.unknown = !namespace;
+    error
 }
 
 const MAX_SET_DEPTH: usize = 4;

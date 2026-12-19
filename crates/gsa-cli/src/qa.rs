@@ -6,9 +6,10 @@
 //! renders nothing itself.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::exit::{self, Exit};
-use gsa_qa::input::{collect_archives, load_workspace, QaInput};
+use gsa_qa::input::{collect_archives_checked, QaArchive, QaInput, Workspace};
 use gsa_qa::QaInstalled;
 
 /// The installed-DB view the installed-DB-scope checks read: `gsa-install`'s
@@ -68,20 +69,88 @@ fn run_qa_check_inner(
     ))
 }
 
-/// The report surface's prose lines for one install run (contract §E.4:
-/// `report`-severity findings appended to the run record's prose summary —
-/// prose-only by the §H.2 choice recorded in `gsa-qa::report`): every
-/// report-severity check over the run's subjects with workspace-wide
-/// context, the run's own archive sets probed. `None` when no workspace is
-/// reachable from the run.
-pub fn report_lines(
+/// Explicit archives can live outside every cache. Preserve the exact
+/// paths and resolved recipe identities that formed the transaction.
+pub fn report_transaction(
+    archives: &[(String, PathBuf)],
+    plan: &[gsa_model::PlanRow],
+    workspace: Result<Workspace, String>,
+    conf: Option<&Path>,
+) -> Vec<String> {
+    let mut targets = Vec::new();
+    // A refusal or skip can still report recipe lints. It has no
+    // transaction payload, so never substitute an archive from the cache.
+    if archives.is_empty() {
+        for row in plan {
+            let id = row.pkg.as_str().to_owned();
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
+        }
+        if targets.is_empty() {
+            return Vec::new();
+        }
+    }
+    let mut lines = Vec::new();
+    let mut selected = Vec::new();
+    for (id, path) in archives {
+        if !targets.contains(id) {
+            targets.push(id.clone());
+        }
+        match gsa_recipe::pkginfo::read_pkginfo(path) {
+            Ok(pkginfo) => selected.push(QaArchive {
+                recipe_id: id.clone(),
+                path: path.clone(),
+                pkginfo: Some(pkginfo),
+            }),
+            Err(error) => lines.push(format!(
+                "QA incomplete: cannot read {} for {id}: {error}",
+                path.display()
+            )),
+        }
+    }
+    lines.extend(report(&targets, workspace, conf, Some(selected)));
+    lines
+}
+
+pub fn report_workspace(
     targets: &[String],
-    state_flag: Option<&str>,
-    conf: Option<&std::path::Path>,
-) -> Option<Vec<String>> {
-    let root = crate::find_root_opt(state_flag)?;
-    let workspace = load_workspace(&root).ok()?;
-    let archives = collect_archives(&workspace.recipes, targets);
+    workspace: Result<Workspace, String>,
+    conf: Option<&Path>,
+) -> Vec<String> {
+    report(targets, workspace, conf, None)
+}
+
+fn report(
+    targets: &[String],
+    workspace: Result<Workspace, String>,
+    conf: Option<&Path>,
+    selected: Option<Vec<QaArchive>>,
+) -> Vec<String> {
+    let workspace = match workspace {
+        Ok(workspace) => workspace,
+        Err(error) => return vec![format!("QA incomplete: {error}")],
+    };
+    let mut lines = Vec::new();
+    for id in targets {
+        if !workspace.recipes.iter().any(|recipe| recipe.id == *id) {
+            lines.push(format!("QA incomplete: no recipe metadata for {id}"));
+        }
+    }
+    let mut warnings = Vec::new();
+    let archives = selected.unwrap_or_else(|| {
+        collect_archives_checked(&workspace.recipes, targets, &mut warnings).unwrap_or_else(
+            |error| {
+                lines.push(format!("QA incomplete: {error}"));
+                Vec::new()
+            },
+        )
+    });
+    lines.extend(
+        String::from_utf8_lossy(&warnings)
+            .lines()
+            .map(str::to_owned),
+    );
     let installed = installed_view_for(conf);
     let input = QaInput {
         recipes: &workspace.recipes,
@@ -91,13 +160,46 @@ pub fn report_lines(
         exclusions: &workspace.exclusions,
     };
     let findings = gsa_qa::report::report_findings(&input);
-    Some(gsa_qa::report::render_lines(&findings))
+    lines.extend(gsa_qa::report::render_lines(&findings));
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn transaction_qa_names_the_selected_archive_even_outside_the_cache() {
+        let root = std::env::temp_dir().join(format!("gsa-qa-explicit-{}", std::process::id()));
+        let path = root.join("external-1.pkg.tar.zst");
+        let workspace = Workspace {
+            recipes: Vec::new(),
+            exclusions: Vec::new(),
+            unlintable: Vec::new(),
+        };
+        let lines = report_transaction(
+            &[("external".into(), path.clone())],
+            &[],
+            Ok(workspace),
+            Some(&root.join("missing.conf")),
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&path.display().to_string())),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("no recipe metadata for external")));
+    }
+
+    #[test]
+    fn missing_qa_context_reports_incomplete_coverage() {
+        let lines = report_workspace(&["demo".into()], Err("missing metadata".into()), None);
+        assert!(lines.iter().any(|line| line.contains("incomplete")));
+    }
 
     #[test]
     fn installed_view_respects_explicit_pacman_config_dbpath() {

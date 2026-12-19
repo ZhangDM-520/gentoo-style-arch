@@ -171,12 +171,26 @@ pub struct CurrentOwner {
 
 /// Read ownership against the live pacman database after the stock transaction.
 pub fn current(state: &Path, root: &Path) -> Result<Vec<CurrentOwner>, String> {
+    let (snapshot, installed) = live_snapshot(state, root)?;
+    reconcile_owners(&snapshot, &installed)
+}
+
+/// Explicit archive installs can be protected without being update candidates.
+pub fn current_output_names(state: &Path, root: &Path) -> Result<Vec<String>, String> {
+    let (snapshot, installed) = live_snapshot(state, root)?;
+    Ok(current_owners(&installed, &snapshot)?
+        .into_iter()
+        .filter_map(|(name, status)| (status == OwnerStatus::Current).then_some(name))
+        .collect())
+}
+
+fn live_snapshot(state: &Path, root: &Path) -> Result<(Snapshot, LocalDb), String> {
     let (mut snapshot, receipts) = read_ownership(state, root)?;
     let installed = complete_db(root, !snapshot.owners.is_empty() || receipts.is_some())?;
     if let Some(receipts) = receipts {
         replay_receipts(&installed, &mut snapshot, receipts)?;
     }
-    reconcile_owners(&snapshot, &installed)
+    Ok((snapshot, installed))
 }
 
 /// Reconcile ownership against the caller's installed package view.

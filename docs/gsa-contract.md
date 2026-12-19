@@ -2553,3 +2553,42 @@ candidate discovery as the update planner. It lists one rebuild target
 per line and sends evidence and deferred checks to stderr. Like an update
 dry run, it leaves weekly snapshot materialization to an update run.
 It performs no package transaction.
+
+*Amendment (2026-12-19, checkout-free maintenance and archive installation, §§B.3–B.7, D.1, E.4, J.2).*
+A configured manifest takes precedence over a development checkout. Otherwise
+the ordinary project, cwd and default catalog selection applies. Standalone
+targets retain their own root. Catalog paths describe metadata and confer no
+access to like-named directories under cwd.
+
+- History and direct log reads, retention and pruning use state alone.
+  Log aliases use recipe resolution. Doctor checks state, locks, the local
+  database and indexed archives offline. An absent catalog cache leaves
+  mirror and orphan discovery incomplete, explicitly reported. A warm
+  doctor repair revalidates declarations first. Verification failure skips
+  recipe repairs with a warning and still permits independent repairs.
+  Ownership reconciliation remains a separate operation.
+- Catalog audit reports state and runtime findings, adding declared remote
+  sums and version skew with cached metadata. The coverage row identifies
+  checks requiring a developer checkout. A missing cache never implies
+  clean recipe coverage. Reports using expired metadata warn on stderr.
+  Completion remains silent. The internal build-user helper
+  `--read-recipe-catalog URL --cached` reads without network access and
+  returns one TTL byte (0 expired or 1 fresh) followed by validated JSON.
+  This advisory result cannot authorize a destructive operation.
+- World and user-set listings retain persisted members offline and disclose
+  unchecked drift. Literal persisted IDs remain removable after retirement.
+  Current owned outputs can resolve to their recipe when no catalog name
+  matches. Catalog IgnorePkg reconciliation includes current ownership
+  evidence even after archive pruning. A declaration alone cannot backfill a
+  stock package. Incomplete installed evidence blocks destructive pruning.
+- Catalog cleanup uses the configured build layout, index and declared
+  sources. Shared targets and unverified mirror directories are protected.
+  Mirror deduplication uses existing source mirrors with matching origins.
+  Confirmation, run protection and privilege rules still apply.
+- Catalog `-U` (including plans and explicit archives) requires verified
+  metadata or a pinned replay for ABI planning. It materializes declarations
+  and policy temporarily without downloading recipe bundles. Bulk `-Ua`
+  enumerates the current catalog. Retired and external archives require
+  explicit paths. The split completeness checks for recipe references
+  remain mandatory. Install QA uses the selected project and reports
+  incomplete recipe coverage in prose without changing the machine block.

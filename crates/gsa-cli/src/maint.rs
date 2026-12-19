@@ -235,6 +235,61 @@ fn preflight_selection(
     Ok(())
 }
 
+/// Diagnostic caches are hints. A repair may use their presence to
+/// request verified declarations, never their contents as write authority.
+fn maintenance_catalog(
+    url: &str,
+    verb: MaintVerb,
+    inv: &Invocation,
+    err: &mut dyn Write,
+) -> Result<Option<crate::catalog::Catalog>, Exit> {
+    use crate::catalog::{cached_for_report, load_for_build};
+    let editing = has_flag(inv, "--add") || has_flag(inv, "--remove");
+    if matches!(verb, MaintVerb::Doctor | MaintVerb::Audit)
+        || (matches!(verb, MaintVerb::World | MaintVerb::Sets) && !editing)
+    {
+        let Some((cached, fresh)) = cached_for_report(url) else {
+            return Ok(None);
+        };
+        if verb == MaintVerb::Doctor
+            && (has_flag(inv, "--fix") || gsa_model::privilege::effective_uid() == 0)
+        {
+            return match load_for_build(url) {
+                Ok(catalog) => Ok(Some(catalog)),
+                Err(message) => {
+                    let _=writeln!(err,"gsa: warning: recipe repairs skipped, catalog verification failed: {message}");
+                    Ok(None)
+                }
+            };
+        }
+        if !fresh {
+            let _ = writeln!(
+                err,
+                "gsa: warning: using stale cached recipe metadata for diagnostics"
+            );
+        }
+        return Ok(Some(cached));
+    }
+    if matches!(verb, MaintVerb::World | MaintVerb::Sets) && has_flag(inv, "--remove") {
+        let dir = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+        let state = StateRoot::open_readonly(&dir);
+        let (key, refs) = if verb == MaintVerb::World {
+            (
+                gsa_maint::sets::WORLD_KEY.to_owned(),
+                inv.targets.as_slice(),
+            )
+        } else {
+            let name = gsa_maint::sets::user_set_name(&inv.targets[0]).map_err(Exit::Usage)?;
+            (gsa_maint::sets::set_key(&name), &inv.targets[1..])
+        };
+        let members = gsa_maint::sets::kv_members(&state, &key).map_err(cmd_error)?;
+        if refs.iter().all(|id| members.contains(id)) {
+            return Ok(None);
+        }
+    }
+    load_for_build(url).map(Some).map_err(cmd_error)
+}
+
 fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, Exit> {
     let verb = verb_of(inv).map_err(Exit::Usage)?;
 
@@ -322,59 +377,91 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         ));
     }
 
-    // A REPORT-ONLY maintain verb never fetches the recipe store. A first-run `-Ma` used to clone the whole
-    // repository from the network and then die on the unwritable
-    // `recipes.last-fetch` stamp — a permission failure wearing a usage
-    // error's rc (2026-11-11 blind review). Read-only resolution answers the
-    // same guidance `-Sl` does when no workspace exists.
     let read_only = matches!(privilege(inv), super::Privilege::ReadOnly);
-    let mut preloaded = None;
-    // A standalone-target run staged its own workspace (plan W4): the probe
-    // must answer with THAT root, or `gsa -Mc --dry-run /tmp/foo/PKGBUILD`
-    // validated against the host workspace and refused `unknown reference`
-    // (round-2 audit, F-R2-C-02).
-    let ro_probe = match &inv.standalone_root {
-        Some(root) => Ok(root.clone()),
-        None => crate::resolve_root(),
-    };
-    if read_only {
-        let root = ro_probe.map_err(|e| Exit::Usage(e.message()))?;
-        preloaded = Some(root);
-    } else if let Ok(root) = ro_probe {
-        let project = load_project(&root).map_err(|error| cmd_error(error.to_string()))?;
-        let graph = gsa_graph::Graph::build(&project.topology.records)
-            .map_err(|error| Exit::Usage(format!("recipe workspace: {error}")))?;
-        let db =
-            RecipeDb::load(&root, graph.records()).map_err(|error| cmd_error(error.to_string()))?;
-        let sel_ctx = Ctx {
-            project: &project,
-            graph: &graph,
-            db: &db,
-            user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
-        };
-        preflight_selection(verb, inv, &sel_ctx, err)?;
-        preloaded = Some(root);
-    } else if let Err(crate::RootFailure::Usage(msg)) = ro_probe {
-        return Err(Exit::Usage(msg));
-    }
-
-    // ── privilege gate (contract §B.10; after every usage preflight and
-    //    before the first state access) ──────────────────────────────────
-    if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
-        return Err(exit);
-    }
-
-    let root = match preloaded {
-        Some(root) => root,
-        None => crate::resolve_workspace(inv)?,
-    };
-    let project = load_project(&root).map_err(|error| cmd_error(error.to_string()))?;
-    let graph = gsa_graph::Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("recipe workspace: {error}")))?;
-    let db =
-        RecipeDb::load(&root, graph.records()).map_err(|error| cmd_error(error.to_string()))?;
-
     let state_dir = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
+    let direct_log = inv.tail.as_ref().is_none_or(|spec| {
+        !spec.is_empty()
+            && spec != "."
+            && spec != ".."
+            && !spec.contains(['/', '\\'])
+            && state_dir.join("logs").join(format!("{spec}.log")).is_file()
+    });
+    let state_only = verb == MaintVerb::History || (verb == MaintVerb::Logs && direct_log);
+    let url = if state_only || inv.standalone_root.is_some() {
+        None
+    } else {
+        crate::catalog::manifest_url().map_err(Exit::Usage)?
+    };
+    let workspace = if state_only || url.is_some() {
+        None
+    } else {
+        Some(crate::resolve_workspace(inv)?)
+    };
+    // Keep developer selection errors ahead of the privilege gate. Never
+    // request a remote catalog on behalf of an unauthorized write.
+    if workspace.is_none() {
+        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
+            return Err(exit);
+        }
+    }
+    let catalog = url
+        .map(|url| maintenance_catalog(&url, verb, inv, err))
+        .transpose()?
+        .flatten();
+    use gsa_maint::Source;
+    let (source, project) = if let Some(root) = &workspace {
+        (
+            Source::Workspace(root),
+            load_project(root).map_err(|error| cmd_error(error.to_string()))?,
+        )
+    } else if let Some(catalog) = &catalog {
+        (
+            Source::Catalog,
+            catalog
+                .project(std::path::Path::new(""))
+                .map_err(cmd_error)?,
+        )
+    } else {
+        (
+            Source::StateOnly,
+            gsa_topo::ProjectConfig {
+                root: PathBuf::new(),
+                topology: Default::default(),
+                defaults: Default::default(),
+                abi_exclusions: Vec::new(),
+                sets: Vec::new(),
+            },
+        )
+    };
+    let graph = gsa_graph::Graph::build(&project.topology.records)
+        .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))?;
+    let db = match &catalog {
+        Some(catalog) => catalog.recipe_db(&project.root, graph.records()),
+        None => RecipeDb::load(&project.root, graph.records()),
+    }
+    .map_err(|error| cmd_error(error.to_string()))?;
+    let sel_ctx = Ctx {
+        project: &project,
+        graph: &graph,
+        db: &db,
+        user_sets: if matches!(
+            verb,
+            MaintVerb::Prune(1) | MaintVerb::Sets | MaintVerb::World
+        ) || (verb == MaintVerb::Logs && !direct_log)
+        {
+            select::load_user_sets(inv).map_err(select::user_sets_exit)?
+        } else {
+            Vec::new()
+        },
+    };
+    if workspace.is_some() {
+        if !read_only {
+            preflight_selection(verb, inv, &sel_ctx, err)?;
+        }
+        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
+            return Err(exit);
+        }
+    }
     // A read-only verb NEVER creates the state root (contract §B.10: "any
     // user; never writes state"). The creating constructor made a fresh box
     // — the box as the package leaves it, since nothing creates
@@ -389,19 +476,12 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         StateRoot::open(&state_dir).map_err(|error| refuse_note(format!("gsa: {error}")))?
     };
     let ctx = MaintCtx {
-        root: &root,
+        source,
         project: &project,
         graph: &graph,
         db: &db,
         state: &state,
     };
-    let sel_ctx = Ctx {
-        project: &project,
-        graph: &graph,
-        db: &db,
-        user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
-    };
-
     let mut rows: Vec<Row> = Vec::new();
     let rc = RC_OK;
     match verb {
@@ -448,32 +528,10 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         }
         MaintVerb::Logs => {
             if let Some(spec) = &inv.tail {
-                // The log listing is GLOBAL (one `logs/` tree per state root)
-                // while a workspace ref resolves over the CURRENT topology:
-                // a log the listing showed must stay tail-able, including one
-                // a sibling workspace built (2026-11-11 blind review). A bare
-                // name with no separator indexes `logs/<name>.log` directly;
-                // anything path-shaped still goes through ref resolution.
-                let direct = !spec.is_empty()
-                    && !spec.contains('/')
-                    && !spec.contains('\\')
-                    && spec != ".."
-                    && spec != ".";
-                let id = match resolve_one(&sel_ctx, spec, err) {
-                    Ok(id) => id,
-                    Err(exit) => {
-                        if direct
-                            && state
-                                .path()
-                                .join("logs")
-                                .join(format!("{spec}.log"))
-                                .is_file()
-                        {
-                            spec.clone()
-                        } else {
-                            return Err(exit);
-                        }
-                    }
+                let id = if direct_log {
+                    spec.clone()
+                } else {
+                    resolve_one(&sel_ctx, spec, err)?
                 };
                 let path = state.path().join("logs").join(format!("{id}.log"));
                 if path.is_file() {
@@ -644,13 +702,18 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
                 // A name that is not an editable user set (computed set or
                 // bad id class) is a USAGE error (§G.1), before any kv work;
                 // what remains after this gate are write failures (rc 3).
-                gsa_maint::sets::user_set_name(&name).map_err(Exit::Usage)?;
+                let key = gsa_maint::sets::set_key(
+                    &gsa_maint::sets::user_set_name(&name).map_err(Exit::Usage)?,
+                );
                 let mut ids = Vec::new();
                 for spec in refs {
-                    match resolve_one(&sel_ctx, spec, err) {
-                        Ok(id) => ids.push(id),
-                        Err(exit) => return Err(exit),
-                    }
+                    ids.push(member_id(
+                        &sel_ctx,
+                        &state,
+                        remove.then_some(&key),
+                        spec,
+                        err,
+                    )?);
                 }
                 if ids.is_empty() {
                     return Err(Exit::Usage(
@@ -681,10 +744,13 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
             if add || remove {
                 let mut ids = Vec::new();
                 for spec in &inv.targets {
-                    match resolve_one(&sel_ctx, spec, err) {
-                        Ok(id) => ids.push(id),
-                        Err(exit) => return Err(exit),
-                    }
+                    ids.push(member_id(
+                        &sel_ctx,
+                        &state,
+                        remove.then_some(gsa_maint::sets::WORLD_KEY),
+                        spec,
+                        err,
+                    )?);
                 }
                 if ids.is_empty() {
                     return Err(Exit::Usage(
@@ -755,10 +821,38 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     Ok(rc)
 }
 
+fn member_id(
+    ctx: &Ctx<'_>,
+    state: &StateRoot,
+    remove_key: Option<&str>,
+    spec: &str,
+    err: &mut dyn Write,
+) -> Result<String, Exit> {
+    if let Some(key) = remove_key {
+        if gsa_maint::sets::persisted_member(state, key, spec).map_err(cmd_error)? {
+            return Ok(spec.to_owned());
+        }
+    }
+    match select::resolve_ref(ctx, spec, 0) {
+        Err(error) if error.unknown => gsa_maint::sets::resolve_local(state, spec)
+            .map_err(cmd_error)?
+            .ok_or_else(|| error.into_exit()),
+        result => resolved_id(ctx, result, err),
+    }
+}
+
 /// Resolve one §C.1 reference to its recipe id (typo = usage error with
 /// nearest candidates, from the ordinary selection layer).
 fn resolve_one(ctx: &Ctx<'_>, spec: &str, err: &mut dyn Write) -> Result<String, Exit> {
-    let (found, notes) = select::resolve_ref(ctx, spec, 0).map_err(|e| cmd_error(e.to_string()))?;
+    resolved_id(ctx, select::resolve_ref(ctx, spec, 0), err)
+}
+
+fn resolved_id(
+    ctx: &Ctx<'_>,
+    result: Result<(Vec<usize>, Vec<String>), select::SelectError>,
+    err: &mut dyn Write,
+) -> Result<String, Exit> {
+    let (found, notes) = result.map_err(select::SelectError::into_exit)?;
     write_notes(err, &notes);
     match found.first() {
         Some(&idx) => Ok(ctx.graph.record(idx).id.as_str().to_string()),

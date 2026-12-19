@@ -122,13 +122,13 @@ fn cache_path(url: &str) -> Option<PathBuf> {
     Some(cache_base()?.join("catalogs").join(format!("{key}.json")))
 }
 
-fn read_cache(path: &Path) -> Option<(Catalog, bool)> {
+fn read_cache(path: &Path) -> Option<(Vec<u8>, bool)> {
     let (bytes, metadata) = read_regular(path, LIMIT)?;
     let fresh = metadata
         .modified()
         .ok()
         .is_some_and(|mtime| mtime.elapsed().is_ok_and(|age| age < TTL));
-    Some((decode(&bytes)?, fresh))
+    Some((bytes, fresh))
 }
 
 fn limited(reader: impl Read) -> Option<Vec<u8>> {
@@ -204,24 +204,71 @@ pub(crate) fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Completion is advisory. A failed refresh must never replace a good cache.
 pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
+    advisory(url).map(|(catalog, _)| catalog)
+}
+
+pub(crate) fn for_report(url: &str, err: &mut dyn Write) -> Option<Catalog> {
+    let (catalog, fresh) = advisory(url)?;
+    if !fresh {
+        let _ = writeln!(
+            err,
+            "gsa: warning: refresh failed, using stale recipe catalog"
+        );
+    }
+    Some(catalog)
+}
+
+fn advisory(url: &str) -> Option<(Catalog, bool)> {
     // Completion normally runs in the invoking shell before sudo. Never
     // write to a user cache (or follow its paths) from a privileged process.
     if !https(url) || gsa_model::privilege::effective_uid() == 0 {
         return None;
     }
     let path = cache_path(url)?;
-    let cached = match read_cache(&path) {
-        Some((catalog, true)) => return Some(catalog),
-        Some((catalog, false)) => Some(catalog),
-        None => None,
-    };
+    let cached = cached_for_report(url);
+    if matches!(cached, Some((_, true))) {
+        return cached;
+    }
     if let Some(bytes) = fetch_manifest(url, "1") {
         if let Ok(catalog) = validate(&bytes) {
             let _ = save(&path, &bytes);
-            return Some(catalog);
+            return Some((catalog, true));
         }
     }
     cached
+}
+
+/// TTL freshness is advisory only. A cache hit does not authenticate a publication.
+pub(crate) fn cached_for_report(url: &str) -> Option<(Catalog, bool)> {
+    if !https(url) {
+        return None;
+    }
+    if gsa_model::privilege::effective_uid() != 0 {
+        let (bytes, fresh) = read_cache(&cache_path(url)?)?;
+        return Some((validate(&bytes).ok()?, fresh));
+    }
+    let output = gsa_model::privilege::build_command(std::env::current_exe().ok()?)
+        .args(["--read-recipe-catalog", url, "--cached"])
+        .output()
+        .ok()?;
+    let (&fresh, bytes) = output.stdout.split_first()?;
+    if !output.status.success() || fresh > 1 || bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    Some((validate(bytes).ok()?, fresh == 1))
+}
+
+pub(crate) fn read_cached(url: &str, out: &mut dyn Write) -> Result<(), String> {
+    require_unprivileged()?;
+    if !https(url) {
+        return Err("recipe catalog URL must use HTTPS".into());
+    }
+    let path = cache_path(url).ok_or("cannot resolve catalog cache directory")?;
+    let (bytes, fresh) = read_cache(&path).ok_or("recipe catalog cache unavailable")?;
+    validate(&bytes)?;
+    out.write_all(&[u8::from(fresh)])
+        .and_then(|_| out.write_all(&bytes))
+        .map_err(|error| error.to_string())
 }
 
 /// Validate the publishable artifact using the same provider and cycle checks

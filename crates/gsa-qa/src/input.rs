@@ -101,14 +101,28 @@ pub struct Workspace {
 /// file (the strict-loader contract, `docs/architecture.md`).
 pub fn load_workspace(root: &Path) -> Result<Workspace, String> {
     let project = gsa_topo::load_project(root).map_err(|e| format!("config: {e}"))?;
+    selected_workspace(&project, root, |_| Ok(None))
+}
+
+/// Use the selected topology, even when only this run's subjects were staged.
+/// Supplied metadata provides context without fetching nonselected recipes.
+pub fn selected_workspace(
+    project: &gsa_topo::ProjectConfig,
+    root: &Path,
+    metadata: impl Fn(&gsa_model::TopologyRecord) -> Result<Option<String>, String>,
+) -> Result<Workspace, String> {
     let mut recipes = Vec::new();
     let mut unlintable = Vec::new();
     for record in &project.topology.records {
         let dir = root.join(&record.path);
         let srcinfo = dir.join(".SRCINFO");
-        let Some(content) = gsa_model::read::optional(&srcinfo)
-            .map_err(|e| format!("cannot read committed metadata {}: {e}", srcinfo.display()))?
-        else {
+        let content = match metadata(record)? {
+            Some(text) => Some(text),
+            None => gsa_model::read::optional(&srcinfo).map_err(|e| {
+                format!("cannot read committed metadata {}: {e}", srcinfo.display())
+            })?,
+        };
+        let Some(content) = content else {
             unlintable.push((
                 record.id.as_str().to_string(),
                 format!(
@@ -266,4 +280,43 @@ pub fn collect_archives(recipes: &[QaRecipe], targets: &[String]) -> Vec<QaArchi
             Vec::new()
         }
     }
+}
+
+#[test]
+fn catalog_context_does_not_need_a_checkout() {
+    let root = std::env::temp_dir().join(format!("gsa-qa-stage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join("demo")).unwrap();
+    std::fs::write(
+        root.join("demo/.SRCINFO"),
+        "pkgbase = demo\npkgname = staged\n",
+    )
+    .unwrap();
+    let mut topology = gsa_topo::Topology::default();
+    for id in ["demo", "provider"] {
+        topology.records.push(gsa_model::TopologyRecord {
+            id: gsa_model::RecipeId::new(id).unwrap(),
+            path: id.into(),
+            groups: vec![],
+            edges: vec![],
+            tags: vec![],
+            source_line: 1,
+        });
+    }
+    let project = gsa_topo::ProjectConfig {
+        root: Default::default(),
+        topology,
+        defaults: gsa_topo::parse_build_defaults("lanes=auto\n", "defaults").unwrap(),
+        abi_exclusions: vec![],
+        sets: vec![],
+    };
+    let qa = selected_workspace(&project, &root, |row| {
+        Ok((row.id.as_str() == "provider")
+            .then(|| "pkgbase = provider\npkgname = libprovider\n".into()))
+    })
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(qa.unlintable.is_empty());
+    assert_eq!(qa.recipes[0].rows.outputs(), ["staged"]);
+    assert_eq!(qa.recipes[1].rows.outputs(), ["libprovider"]);
 }

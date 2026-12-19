@@ -125,17 +125,17 @@ fn legacy_layout(root: &std::path::Path) -> Vec<(String, String)> {
 }
 
 /// The `package-drift` family.
-fn package_drift(ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
+fn package_drift(root: &std::path::Path, ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut recorded: Vec<String> = Vec::new();
     for record in ctx.graph.records() {
         recorded.push(record.path.clone());
-        let dir = ctx.root.join(&record.path);
+        let dir = root.join(&record.path);
         if !dir.is_dir() {
             out.push((record.id.as_str().to_string(), "missing-path".to_string()));
         }
     }
-    let packages = ctx.root.join("packages");
+    let packages = root.join("packages");
     let mut stack = vec![packages.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -147,7 +147,7 @@ fn package_drift(ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
                 continue;
             }
             let rel = path
-                .strip_prefix(ctx.root)
+                .strip_prefix(root)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if path.join("PKGBUILD").is_file() && !recorded.iter().any(|r| *r == rel) {
@@ -163,14 +163,14 @@ fn package_drift(ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
 
 /// The `toolchain-edge` family: non-comment PKGBUILD lines naming `cargo`
 /// or `rustc` as a bare word.
-fn toolchain_edges(ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
+fn toolchain_edges(root: &std::path::Path, ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for record in ctx.graph.records() {
         let id = record.id.as_str();
         if id == "rust-git" {
             continue;
         }
-        let pkgbuild = ctx.root.join(&record.path).join("PKGBUILD");
+        let pkgbuild = root.join(&record.path).join("PKGBUILD");
         let text = match gsa_model::read::optional(&pkgbuild) {
             Ok(Some(text)) => text,
             Ok(None) => continue,
@@ -245,27 +245,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// `-Ma`: the whole report. Full rows per family; rc stays 0.
-pub fn report(ctx: &MaintCtx<'_>) -> Vec<Row> {
-    let mut rows = Vec::new();
-
-    let legacy = legacy_layout(ctx.root);
-    push_family(&mut rows, "legacy-layout", legacy);
-
-    let drift = package_drift(ctx);
-    push_family(&mut rows, "package-drift", drift);
-
-    let toolchain = toolchain_edges(ctx);
-    push_family(&mut rows, "toolchain-edge", toolchain);
-
-    let stale: Vec<(String, String)> = hygiene::stale_artifacts(ctx.state.path(), ctx.root)
-        .into_iter()
-        .map(|(path, class)| (path.display().to_string(), class.to_string()))
-        .collect();
-    push_family(&mut rows, "stale-artifact", stale);
-
-    // The recipe-contract lints (the QA registry's report checks).
-    let qa: Vec<(String, String)> = match load_workspace(ctx.root) {
+fn recipe_contract(root: &std::path::Path) -> Vec<(String, String)> {
+    match load_workspace(root) {
         Ok(workspace) => {
             let mut archive_warn = Vec::new();
             let mut rows = Vec::new();
@@ -324,42 +305,83 @@ pub fn report(ctx: &MaintCtx<'_>) -> Vec<Row> {
             rows
         }
         Err(error) => vec![("(workspace)".to_string(), error.to_string())],
-    };
-    push_family(&mut rows, "recipe-contract", qa);
+    }
+}
 
-    // The stale-set skew lint (docs/plans/plan-gentoo-qol.md shortlist 6), scoped to
-    // what the side-car records know.
-    let skew: Vec<(String, String)> = match crate::version_skew_rows(ctx) {
-        Ok(items) => items
-            .into_iter()
-            .map(|(id, built, committed)| (id, format!("built={built} committed={committed}")))
-            .collect(),
-        Err(error) => vec![("(index)".to_string(), error)],
-    };
-    push_family(&mut rows, "version-sync-skew", skew);
-    rows.push(Row::new(
-        "audit",
-        "version-sync-skew",
-        "scope=side-car-records-only — provider queries land with the version-sync phase",
-    ));
+/// `-Ma`: the whole report. Full rows per family; rc stays 0.
+pub fn report(ctx: &MaintCtx<'_>) -> Vec<Row> {
+    let mut rows = Vec::new();
 
-    let pgo = installed_pgo(ctx);
-    push_family(&mut rows, "installed-pgo", pgo);
+    if let Some(root) = ctx.workspace() {
+        let legacy = legacy_layout(root);
+        push_family(&mut rows, "legacy-layout", legacy);
 
-    let recipe_integrity = recipe_integrity(ctx);
-    push_family(&mut rows, "recipe-integrity", recipe_integrity);
-    // What the family MEANS. A wrong-but-present sum is not its question: an
-    // unverified-sums finding says the local declaration anchors nothing, and
-    // comparing a present sum against upstream is the version-sync pass's job
-    // (2026-11-15, the family read as "your sums are wrong").
-    rows.push(Row::new(
-        "audit",
-        "recipe-integrity",
-        "scope=declared-sources-only — an absent local source, and a REMOTE \
+        let drift = package_drift(root, ctx);
+        push_family(&mut rows, "package-drift", drift);
+
+        let toolchain = toolchain_edges(root, ctx);
+        push_family(&mut rows, "toolchain-edge", toolchain);
+    }
+    let stale: Vec<(String, String)> = hygiene::stale_artifacts(ctx.state.path(), ctx.workspace())
+        .into_iter()
+        .map(|(path, class)| (path.display().to_string(), class.to_string()))
+        .collect();
+    push_family(&mut rows, "stale-artifact", stale);
+
+    if let Some(root) = ctx.workspace() {
+        let qa = recipe_contract(root);
+        push_family(&mut rows, "recipe-contract", qa);
+
+        let pgo = installed_pgo(ctx);
+        push_family(&mut rows, "installed-pgo", pgo);
+
+        let recipe_integrity = recipe_integrity(ctx);
+        push_family(&mut rows, "recipe-integrity", recipe_integrity);
+        // What the family MEANS. A wrong-but-present sum is not its question: an
+        // unverified-sums finding says the local declaration anchors nothing, and
+        // comparing a present sum against upstream is the version-sync pass's job
+        // (2026-11-15, the family read as "your sums are wrong").
+        rows.push(Row::new(
+            "audit",
+            "recipe-integrity",
+            "scope=declared-sources-only — an absent local source, and a REMOTE \
          non-signature source pinned SKIP; a present sum's agreement with \
          upstream is the version-sync pass's question",
-    ));
-
+        ));
+    } else {
+        rows.push(Row::new(
+            "audit",
+            "coverage",
+            "scope=catalog without checkout; skipped layout, drift, toolchain, \
+             recipe-contract, installed-pgo and local source checks",
+        ));
+    }
+    if ctx.metadata_available() {
+        if ctx.workspace().is_none() {
+            push_family(&mut rows, "remote-sums", recipe_integrity(ctx));
+        }
+        // The stale-set skew lint (docs/plans/plan-gentoo-qol.md shortlist 6), scoped to
+        // what the side-car records know.
+        let skew: Vec<(String, String)> = match crate::version_skew_rows(ctx) {
+            Ok(items) => items
+                .into_iter()
+                .map(|(id, built, committed)| (id, format!("built={built} committed={committed}")))
+                .collect(),
+            Err(error) => vec![("(index)".to_string(), error)],
+        };
+        push_family(&mut rows, "version-sync-skew", skew);
+        rows.push(Row::new(
+            "audit",
+            "version-sync-skew",
+            "scope=side-car-records-only — provider queries land with the version-sync phase",
+        ));
+    } else {
+        rows.push(Row::new(
+            "audit",
+            "coverage",
+            "metadata unavailable; version skew and source checks skipped",
+        ));
+    }
     let integrity = state_integrity(ctx);
     push_family(&mut rows, "state-integrity", integrity);
 
@@ -393,8 +415,10 @@ fn recipe_integrity(ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
         let Some(meta) = ctx.db.get(id) else {
             continue;
         };
-        let dir = ctx.root.join(&record.path);
-        let missing = meta.missing_local_sources(&dir);
+        let missing = ctx
+            .workspace()
+            .map(|root| meta.missing_local_sources(&root.join(&record.path)))
+            .unwrap_or_default();
         if !missing.is_empty() {
             out.push((
                 id.to_string(),

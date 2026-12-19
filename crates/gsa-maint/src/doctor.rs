@@ -84,8 +84,8 @@ fn unusable_mirrors(ctx: &MaintCtx<'_>) -> Vec<(PathBuf, String)> {
         return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
-    for (id, _dir) in ctx.recipe_dirs() {
-        let Some(meta) = ctx.db.get(&id) else {
+    for record in ctx.graph.records() {
+        let Some(meta) = ctx.db.get(record.id.as_str()) else {
             continue;
         };
         // ONE mirror-name derivation, shared with the snapshot pass and the
@@ -95,7 +95,7 @@ fn unusable_mirrors(ctx: &MaintCtx<'_>) -> Vec<(PathBuf, String)> {
         // spawns no shell per recipe.
         for source in meta.sources() {
             if let Some(name) = gsa_recipe::sync::git_mirror_name_of(&source) {
-                if !names.contains(&name) {
+                if Path::new(&name).file_name() == Some(name.as_ref()) && !names.contains(&name) {
                     names.push(name);
                 }
             }
@@ -105,7 +105,7 @@ fn unusable_mirrors(ctx: &MaintCtx<'_>) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for name in names {
         let path = srcdest.join(&name);
-        if !looks_like_bare_mirror(&path) {
+        if path.is_symlink() || !looks_like_bare_mirror(&path) {
             continue;
         }
         if let gsa_model::mirror::MirrorState::Unusable { detail } =
@@ -143,7 +143,7 @@ pub fn findings(ctx: &MaintCtx<'_>) -> Findings {
     out.run_lock_path = gsa_sched::lock::run_lock_path(ctx.state.path());
     out.mirrors = unusable_mirrors(ctx);
     out.wrong_owner = hygiene::ownership_rows(ctx.state.path());
-    out.stale = hygiene::stale_artifacts(ctx.state.path(), ctx.root);
+    out.stale = hygiene::stale_artifacts(ctx.state.path(), ctx.workspace());
     let loaded_db = match gsa_install::LocalDb::load(&gsa_install::localdb::pacman_db_root()) {
         Ok(db) => {
             out.installed_known = true;
@@ -279,6 +279,9 @@ fn index_findings(
     }
     match gsa_model::config::build_layout_for_run() {
         Ok(layout) => {
+            if !ctx.metadata_available() {
+                return;
+            }
             let declared = ctx.declared_names();
             let Ok(entries) = std::fs::read_dir(&layout.pkgdest) else {
                 return;
@@ -300,12 +303,24 @@ fn index_findings(
     }
 }
 
+/// State and indexed archives remain checkable without recipe declarations.
+fn coverage(ctx: &MaintCtx<'_>) -> Vec<Row> {
+    if ctx.metadata_available() {
+        return Vec::new();
+    }
+    vec![Row::new(
+        "recipes",
+        "incomplete",
+        "metadata unavailable — skipped mirror checks and orphan archive discovery",
+    )]
+}
+
 /// `-Md` default: the report. Rows: `doctor report <N> finding(s)` (or
 /// `doctor clean`) plus one row per finding. Report-only — findings never
 /// change rc (§E.4).
 pub fn report(ctx: &MaintCtx<'_>) -> Vec<Row> {
     let found = findings(ctx);
-    let mut rows = Vec::new();
+    let mut rows = coverage(ctx);
     rows.extend(found.wrong_owner.clone());
     for (path, class) in &found.stale {
         rows.push(Row::new(
@@ -449,7 +464,7 @@ pub fn fix(ctx: &MaintCtx<'_>, apply: bool) -> Result<FixOutcome, String> {
     if let Some(error) = &found.index_error {
         return Err(error.clone());
     }
-    let mut rows = Vec::new();
+    let mut rows = coverage(ctx);
     let mut failed = 0;
 
     for row in &found.orphan_rows {
@@ -538,24 +553,50 @@ pub fn fix(ctx: &MaintCtx<'_>, apply: bool) -> Result<FixOutcome, String> {
     // failure must not abort the others, so each is counted and reported.
     for (path, detail) in &found.mirrors {
         let shown = path.display().to_string();
-        if !apply {
-            rows.push(Row::new(shown, "repair", "refs-restore"));
-            continue;
-        }
-        match gsa_recipe::sync::ensure_mirror_refs(path) {
-            Ok(()) => rows.push(Row::new(shown, "repaired", "refs-restored")),
-            Err(error) => {
+        let refs = path.join("refs");
+        match std::fs::symlink_metadata(&refs) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
                 failed += 1;
                 rows.push(Row::new(
                     shown,
                     "failed",
-                    format!("refs-restore: {error} (was: {detail})"),
+                    format!(
+                        "refs-restore: refs already exists or cannot be inspected (was: {detail})"
+                    ),
                 ));
+                continue;
             }
+        }
+        if !apply {
+            rows.push(Row::new(shown, "repair", "refs-restore"));
+            continue;
+        }
+        let result = gsa_model::privilege::build_command("mkdir")
+            .arg("--")
+            .arg(&refs)
+            .status();
+        let error = match result {
+            Ok(status) if status.success() => match gsa_model::mirror::mirror_state(path) {
+                gsa_model::mirror::MirrorState::Usable => None,
+                other => Some(format!("mirror remains unusable: {other:?}")),
+            },
+            Ok(status) => Some(format!("mkdir exited {status}")),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(error) = error {
+            failed += 1;
+            rows.push(Row::new(
+                shown,
+                "failed",
+                format!("refs-restore: {error} (was: {detail})"),
+            ));
+        } else {
+            rows.push(Row::new(shown, "repaired", "refs-restored"));
         }
     }
 
-    let hygiene_rows = hygiene::prune_stale_artifacts(ctx.state.path(), ctx.root, apply);
+    let hygiene_rows = hygiene::prune_stale_artifacts(ctx.state.path(), ctx.workspace(), apply);
     failed += hygiene_rows.iter().filter(|r| r.action == "failed").count();
     rows.extend(hygiene_rows);
     // A corrupt store line is a finding `--fix` must name and must NOT apply:

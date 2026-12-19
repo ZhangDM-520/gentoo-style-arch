@@ -63,12 +63,22 @@ pub fn shipped_names(ctx: &MaintCtx<'_>) -> Result<BTreeSet<String>, String> {
 /// provide names). `None` + a note when the local DB cannot be read — the
 /// prune then stays conservative and says so, never pretending nothing is
 /// installed.
-pub fn installed_names(conf: Option<&Path>) -> (Option<BTreeSet<String>>, String) {
-    let db_root = match gsa_install::localdb::pacman_db_root_for(conf) {
+fn installed_names(ctx: &MaintCtx<'_>, conf: &Path) -> (Option<BTreeSet<String>>, String) {
+    let db_root = match gsa_install::localdb::pacman_db_root_for(Some(conf)) {
         Ok(root) => root,
         Err(message) => return (None, format!("installed-db unavailable ({message})")),
     };
+    if ctx.workspace().is_none() && !db_root.join("local").is_dir() {
+        return (
+            None,
+            format!("installed-db unavailable ({}/local)", db_root.display()),
+        );
+    }
     match gsa_install::LocalDb::load(&db_root) {
+        Ok(db) if !db.unreadable.is_empty() => (
+            None,
+            format!("installed-db incomplete ({})", db.unreadable[0]),
+        ),
         Ok(db) => {
             let mut names = BTreeSet::new();
             for pkg in db.packages() {
@@ -180,6 +190,24 @@ fn closure_header(entries: usize, in_use: usize, stale: usize, census: &str) -> 
     )
 }
 
+/// A current ownership record proves an accepted archive shipped this
+/// exact output, even after archive pruning or recipe retirement.
+fn coverage(
+    ctx: &MaintCtx<'_>,
+    conf: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let mut wanted = wanted_names(ctx);
+    let mut shipped = shipped_names(ctx)?;
+    if ctx.workspace().is_none() {
+        let root = gsa_install::pacman_db_root_for(Some(conf))?;
+        for name in gsa_install::managed::current_output_names(ctx.state.path(), &root)? {
+            wanted.insert(name.clone());
+            shipped.insert(name);
+        }
+    }
+    Ok((wanted, shipped))
+}
+
 /// `-Mi` default: report the closure drift. Full rows over the closure and
 /// the wanted universe: `present`/`keep`-class rows for what belongs,
 /// `stale` for prunable entries, `missing` for wanted names not covered, and
@@ -189,9 +217,8 @@ fn closure_header(entries: usize, in_use: usize, stale: usize, census: &str) -> 
 pub fn report(ctx: &MaintCtx<'_>, conf: &Path) -> Result<Vec<Row>, String> {
     let closure = read_ignorepkg(conf)?;
     let declared = ctx.declared_names();
-    let wanted = wanted_names(ctx);
-    let shipped = shipped_names(ctx)?;
-    let (installed, note) = installed_names(Some(conf));
+    let (wanted, shipped) = coverage(ctx, conf)?;
+    let (installed, note) = installed_names(ctx, conf);
     let Some(installed_set) = installed else {
         return Err(note);
     };
@@ -219,8 +246,11 @@ pub fn report(ctx: &MaintCtx<'_>, conf: &Path) -> Result<Vec<Row>, String> {
             if split.present.contains(name) {
                 continue;
             }
-            let id = declared_by(&declared, name).unwrap_or_default();
-            rows.push(Row::new(name, "missing", format!("declared-by {id}")));
+            let reason = declared_by(&declared, name).map_or_else(
+                || "current managed output".to_owned(),
+                |id| format!("declared-by {id}"),
+            );
+            rows.push(Row::new(name, "missing", reason));
         }
         rows.push(Row::new(
             "ignorepkg",
@@ -255,8 +285,7 @@ pub fn report(ctx: &MaintCtx<'_>, conf: &Path) -> Result<Vec<Row>, String> {
 /// the operator never asked to hold (blind review 2026-11-11, F9).
 pub fn backfill(ctx: &MaintCtx<'_>, conf: &Path, apply: bool) -> Result<Vec<Row>, String> {
     let closure = read_ignorepkg(conf)?;
-    let wanted = wanted_names(ctx);
-    let shipped = shipped_names(ctx)?;
+    let (wanted, shipped) = coverage(ctx, conf)?;
     // The SAME partition the report prints counts from (R2-vera-1): an
     // `addable=` in the report and an `add planned` here can never disagree.
     let split = WantedSplit::of(&wanted, &closure.names, &shipped);
@@ -304,7 +333,7 @@ pub fn prune(ctx: &MaintCtx<'_>, conf: &Path, apply: bool) -> Result<Vec<Row>, S
     let closure = read_ignorepkg(conf)?;
     let declared = ctx.declared_names();
     let shipped = shipped_names(ctx)?;
-    let (installed, note) = installed_names(Some(conf));
+    let (installed, note) = installed_names(ctx, conf);
     let Some(installed_set) = installed else {
         return Err(note);
     };

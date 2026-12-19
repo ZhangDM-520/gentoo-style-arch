@@ -14,9 +14,9 @@
 //! is confirmation-gated: without `--noconfirm` it prints its plan and stops
 //! (`confirmation-required`), never prompting (§K.3).
 
+use gsa_model::privilege::build_command;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gsa_recipe::SourceKind;
 
@@ -39,7 +39,7 @@ struct Member {
 /// failure. Read-style `--get` callers still see `None` for "unset", because
 /// git itself exits non-zero there.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    let output = build_command("git")
         .env("GIT_CONFIG_COUNT", "0")
         .arg("-c")
         .arg("safe.bareRepository=all")
@@ -104,11 +104,24 @@ fn relpath(from: &Path, to: &Path) -> PathBuf {
 
 /// Group every `git+` source by effective URL (fragment/query stripped —
 /// one mirror serves several refs), exactly as the fish scan does.
-fn groups(ctx: &MaintCtx<'_>) -> BTreeMap<String, Vec<Member>> {
+fn groups(ctx: &MaintCtx<'_>) -> Result<BTreeMap<String, Vec<Member>>, String> {
+    let srcdest = if ctx.workspace().is_none() {
+        Some(
+            gsa_model::config::resolve_srcdest_checked()?
+                .0
+                .ok_or("no source cache configured")?,
+        )
+    } else {
+        None
+    };
+    let mut owners = BTreeMap::new();
     let mut out: BTreeMap<String, Vec<Member>> = BTreeMap::new();
     for record in ctx.graph.records() {
         let id = record.id.as_str();
-        let dir = ctx.root.join(&record.path);
+        let dir = match &srcdest {
+            Some(cache) => cache.clone(),
+            None => ctx.workspace().ok_or("no workspace")?.join(&record.path),
+        };
         let Some(meta) = ctx.db.get(id) else {
             continue;
         };
@@ -125,25 +138,25 @@ fn groups(ctx: &MaintCtx<'_>) -> BTreeMap<String, Vec<Member>> {
                 .split_once('#')
                 .map(|(before, _)| before)
                 .unwrap_or(location);
-            let effective = location.trim_end_matches('/').to_string();
-            let name = match &source.name {
-                Some(name) => name.clone(),
-                None => {
-                    let mut base = effective
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&effective)
-                        .to_string();
-                    if base.ends_with(".git") {
-                        base.truncate(base.len() - 4);
-                    }
-                    base
-                }
+            let location = if srcdest.is_some() {
+                location.strip_prefix("git+").unwrap_or(location)
+            } else {
+                location
             };
-            if name.is_empty() || name == "." || name == ".." {
+            let effective = location.trim_end_matches('/').to_string();
+            let Some(name) = gsa_recipe::sync::git_mirror_name_of(&source) else {
                 continue;
+            };
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return Err(format!("unsafe mirror name {name:?}"));
             }
             let path = dir.join(&name);
+            if let Some(previous) = owners.insert(path.clone(), effective.clone()) {
+                if previous != effective {
+                    return Err(format!("ambiguous mirror path {}", path.display()));
+                }
+                continue;
+            }
             out.entry(effective).or_default().push(Member {
                 recipe: id.to_owned(),
                 core: record.groups.contains(&gsa_model::Group::Core),
@@ -151,7 +164,26 @@ fn groups(ctx: &MaintCtx<'_>) -> BTreeMap<String, Vec<Member>> {
             });
         }
     }
-    out
+    Ok(out)
+}
+
+/// Resolve the whole roster once per cleanup pass. Ambiguous aliases
+/// cannot establish ownership of a cache directory.
+pub(crate) fn catalog_origins(ctx: &MaintCtx<'_>) -> Result<BTreeMap<PathBuf, String>, String> {
+    let mut origins = BTreeMap::new();
+    for (url, members) in groups(ctx)? {
+        for member in members {
+            origins.insert(member.path, url.clone());
+        }
+    }
+    Ok(origins)
+}
+
+pub(crate) fn verified_catalog_mirror(path: &Path, origin: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && valid_source_mirror(path)
+        && git(path, &["rev-parse", "--is-bare-repository"]).as_deref() == Some("true")
+        && git(path, &["config", "--get", "remote.origin.url"]).as_deref() == Some(origin)
 }
 
 /// The rank key of one member (lower wins): valid real mirror 0, valid
@@ -191,7 +223,7 @@ pub fn run(ctx: &MaintCtx<'_>, apply: bool) -> Result<Vec<Row>, String> {
         );
     }
     let mut rows = Vec::new();
-    let mut groups = groups(ctx);
+    let mut groups = groups(ctx)?;
     groups.retain(|_, members| members.len() >= 2);
     if groups.is_empty() {
         rows.push(Row::new("mirrors", "clean", "no duplicated git sources"));
@@ -202,6 +234,14 @@ pub fn run(ctx: &MaintCtx<'_>, apply: bool) -> Result<Vec<Row>, String> {
             members.iter().map(|m| (rank(&m.path, m.core), m)).collect();
         ranked.sort_by_key(|(key, m)| (*key, m.path.clone()));
         let (_, canonical) = ranked[0];
+        if ctx.workspace().is_none() && !verified_catalog_mirror(&canonical.path, &url) {
+            rows.push(Row::new(
+                canonical.path.display().to_string(),
+                "skip",
+                "no verified canonical cache mirror",
+            ));
+            continue;
+        }
         rows.push(Row::new(
             canonical.path.display().to_string(),
             "canonical",
@@ -209,7 +249,7 @@ pub fn run(ctx: &MaintCtx<'_>, apply: bool) -> Result<Vec<Row>, String> {
         ));
 
         // Repair an existing canonical mirror (origin URL and refspec).
-        if valid_source_mirror(&canonical.path) {
+        if ctx.workspace().is_some() && valid_source_mirror(&canonical.path) {
             let origin = git(&canonical.path, &["config", "--get", "remote.origin.url"]);
             if origin.as_deref() != Some(url.as_str()) {
                 let reason = format!("origin {} -> {url}", origin.as_deref().unwrap_or("(none)"));

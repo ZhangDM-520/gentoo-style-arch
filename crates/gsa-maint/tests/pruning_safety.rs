@@ -475,7 +475,9 @@ fn strength3_cleans_unbuilt_live_staging_without_srcinfo_metadata() {
     // Simulate metadata disappearing after the graph was resolved.
     fx.with_ctx(|ctx| {
         std::fs::remove_file(dir.join(".SRCINFO")).unwrap();
-        let db = gsa_recipe::RecipeDb::load(ctx.root, &ctx.project.topology.records).unwrap();
+        let db =
+            gsa_recipe::RecipeDb::load(ctx.workspace().unwrap(), &ctx.project.topology.records)
+                .unwrap();
         let rows = gsa_maint::prune::strength3(&gsa_maint::MaintCtx { db: &db, ..*ctx }, true);
         assert!(
             rows.iter().any(|r| r.subject.contains("build/nometa")),

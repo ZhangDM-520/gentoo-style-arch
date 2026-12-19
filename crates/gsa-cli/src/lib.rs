@@ -687,7 +687,7 @@ fn execute(
                 {
                     catalog::load_for_build(&url).map_err(cmd_error)
                 } else {
-                    catalog::for_completion(&url)
+                    catalog::for_report(&url, err)
                         .ok_or_else(|| cmd_error(format!("cannot load recipe catalog from {url}")))
                 }
             })
@@ -1141,6 +1141,12 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         ),
         Ok(Parsed::Hidden(Hidden::ReadExternalRecipe(args))) => exit::render(
             external::read(&args, out)
+                .map(|()| RC_OK)
+                .map_err(Exit::Usage),
+            err,
+        ),
+        Ok(Parsed::Hidden(Hidden::ReadCachedCatalog(url))) => exit::render(
+            catalog::read_cached(&url, out)
                 .map(|()| RC_OK)
                 .map_err(Exit::Usage),
             err,

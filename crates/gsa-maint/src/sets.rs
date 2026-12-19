@@ -73,6 +73,35 @@ pub fn kv_members(state: &StateRoot, key: &str) -> Result<Vec<String>, String> {
     Ok(members)
 }
 
+/// A literal stored member remains removable after its recipe retires.
+pub fn persisted_member(state: &StateRoot, key: &str, spec: &str) -> Result<bool, String> {
+    Ok(kv_members(state, key)?.iter().any(|id| id == spec))
+}
+
+fn local_owners(state: &StateRoot) -> Result<Vec<gsa_install::managed::CurrentOwner>, String> {
+    gsa_install::managed::current(state.path(), &gsa_install::pacman_db_root())
+}
+
+fn owned_id<'a>(owners: &'a [gsa_install::managed::CurrentOwner], spec: &str) -> Option<&'a str> {
+    owners
+        .iter()
+        .find(|o| o.recipe == spec)
+        .or_else(|| owners.iter().find(|o| o.name == spec))
+        .map(|o| o.recipe.as_str())
+}
+
+/// Fallback for owned recipes outside the current catalog.
+pub fn resolve_local(state: &StateRoot, spec: &str) -> Result<Option<String>, String> {
+    let owners = local_owners(state)?;
+    owned_id(&owners, spec)
+        .map(|id| {
+            gsa_model::RecipeId::new(id)
+                .map(|id| id.as_str().to_string())
+                .map_err(|e| format!("invalid owned recipe id {:?}", e.0))
+        })
+        .transpose()
+}
+
 fn write_members(
     state: &StateRoot,
     key: &str,
@@ -103,7 +132,10 @@ pub fn resolve_exact(ctx: &MaintCtx<'_>, ref_: &str) -> Option<String> {
         }
     }
     for record in ctx.graph.records() {
-        if ctx.root.join(&record.path) == std::path::Path::new(ref_) {
+        if ctx
+            .workspace()
+            .is_some_and(|root| root.join(&record.path) == std::path::Path::new(ref_))
+        {
             return Some(record.id.as_str().to_string());
         }
     }
@@ -115,32 +147,51 @@ pub fn resolve_exact(ctx: &MaintCtx<'_>, ref_: &str) -> Option<String> {
     None
 }
 
+fn drift_owners(ctx: &MaintCtx<'_>) -> Result<Vec<gsa_install::managed::CurrentOwner>, String> {
+    if ctx.workspace().is_none() && ctx.metadata_available() {
+        local_owners(ctx.state)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// The `@`-namespace drift rows for one set: members only in the committed
 /// `config/sets/` file, only in the state copy, or resolving to nothing.
 fn drift_rows(
+    owners: &[gsa_install::managed::CurrentOwner],
     ctx: &MaintCtx<'_>,
     name: &str,
     config_members: &[String],
     state_members: &[String],
 ) -> Vec<Row> {
     let mut rows = Vec::new();
+    if !ctx.metadata_available() {
+        return vec![Row::new(
+            name,
+            "scope",
+            "metadata unavailable, drift unchecked",
+        )];
+    }
+    let lookup = |member: &str| {
+        resolve_exact(ctx, member).or_else(|| owned_id(owners, member).map(str::to_owned))
+    };
     let resolve = |members: &[String]| -> Vec<String> {
         members
             .iter()
-            .map(|m| resolve_exact(ctx, m).unwrap_or_else(|| m.clone()))
+            .map(|m| lookup(m).unwrap_or_else(|| m.clone()))
             .collect()
     };
     let config_ids = resolve(config_members);
     let state_ids = resolve(state_members);
     for (raw, id) in config_members.iter().zip(config_ids.iter()) {
-        if resolve_exact(ctx, raw).is_none() {
+        if lookup(raw).is_none() {
             rows.push(Row::new(name, "drift", format!("unknown-ref {raw}")));
         } else if !state_ids.contains(id) {
             rows.push(Row::new(name, "drift", format!("only-in-config {raw}")));
         }
     }
     for (raw, id) in state_members.iter().zip(state_ids.iter()) {
-        if resolve_exact(ctx, raw).is_none() {
+        if lookup(raw).is_none() {
             rows.push(Row::new(name, "drift", format!("unknown-ref {raw}")));
         } else if !config_ids.contains(id) {
             rows.push(Row::new(name, "drift", format!("only-in-state {raw}")));
@@ -167,7 +218,7 @@ pub fn world_rows(ctx: &MaintCtx<'_>, state: &StateRoot) -> Result<Vec<Row>, Str
     for member in &members {
         rows.push(Row::new("world", "member", member));
     }
-    rows.extend(drift_rows(ctx, "world", &[], &members));
+    rows.extend(drift_rows(&drift_owners(ctx)?, ctx, "world", &[], &members));
     Ok(rows)
 }
 
@@ -266,6 +317,7 @@ pub fn set_rows(
     };
 
     let mut rows = Vec::new();
+    let owners = drift_owners(ctx)?;
     for name in wanted {
         if is_computed(&name) {
             rows.extend(computed_rows(ctx, state, &name)?);
@@ -281,7 +333,7 @@ pub fn set_rows(
         for member in &state_members {
             rows.push(Row::new(&name, "member", member));
         }
-        rows.extend(drift_rows(ctx, &name, &config, &state_members));
+        rows.extend(drift_rows(&owners, ctx, &name, &config, &state_members));
     }
     Ok(rows)
 }
@@ -301,6 +353,13 @@ pub fn edit_set(
 
 /// One computed set's listing rows (§B.7: listed, never editable).
 fn computed_rows(ctx: &MaintCtx<'_>, _state: &StateRoot, name: &str) -> Result<Vec<Row>, String> {
+    if !ctx.metadata_available() && name != "preserved-rebuild" {
+        return Ok(vec![Row::new(
+            name,
+            "computed",
+            "unavailable without recipe metadata",
+        )]);
+    }
     match name {
         "live-rebuild" => {
             let members: Vec<String> = ctx

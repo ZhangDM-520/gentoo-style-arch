@@ -72,6 +72,19 @@ def read(error=None):
 read()
 assert first in Path('requests').read_text(), 'manifest URL must pin the remote commit'
 Path("manifest.json").write_text("wrong")
+cache=root/'cache/gsa/catalogs'/(hashlib.sha256(url.encode()).hexdigest()+'.json')
+def check_cached(flag):
+    before=Path("requests").read_bytes()
+    cached=subprocess.run([sys.argv[1],'--read-recipe-catalog',url,'--cached'],capture_output=True)
+    assert cached.returncode==0 and cached.stdout==flag+cache.read_bytes(),cached
+    assert Path("requests").read_bytes()==before
+check_cached(b'\x01')
+os.utime(cache,(1,1))
+check_cached(b'\x00')
+completion=subprocess.run([sys.argv[1],'--complete','-S','de'],capture_output=True,text=True)
+assert completion.returncode==0 and 'demo' in completion.stdout and not completion.stderr,completion
+result=subprocess.run([sys.argv[1],'-Qt'],capture_output=True,text=True)
+assert result.returncode==0 and 'demo|' in result.stdout and 'stale recipe catalog' in result.stderr,result
 read("does not match Git commit")
 Path("requests").write_text("")
 for flags in (["-B","--dry-run","demo"],["-Qu"]):

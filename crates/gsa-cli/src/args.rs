@@ -578,6 +578,7 @@ pub enum Hidden {
     /// Validate a staged recipe catalog with the production topology resolver.
     CheckRecipeCatalog(String),
     ReadRecipeCatalog(String),
+    ReadCachedCatalog(String),
     ReadExternalRecipe(Vec<String>),
     ApproveExternalRecipe(Vec<String>),
     DiffExternalRecipe(Vec<String>),
@@ -844,6 +845,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 "--read-external-recipe" => Hidden::ReadExternalRecipe(rest),
                 "--read-recipe-catalog" => match rest.as_slice() {
                     [url] => Hidden::ReadRecipeCatalog(url.clone()),
+                    [url, flag] if flag == "--cached" => Hidden::ReadCachedCatalog(url.clone()),
                     _ => return Err("--read-recipe-catalog takes one URL".into()),
                 },
                 "--stage-recipe-catalog" => {
