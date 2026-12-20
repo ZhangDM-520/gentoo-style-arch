@@ -402,46 +402,65 @@ pub enum SyncClass {
     Refuse(RefusalClass),
 }
 
-/// The toolchain-drift clean of one recipe (trees + archives + VCS
-/// baselines). Returns loud error lines instead of failing the caller — a
-/// clean that cannot remove something is named, never masked.
-pub fn drift_clean(recipe_dir: &Path, log: &mut Vec<String>) {
-    let targets = match toolchain::clean_targets(recipe_dir) {
-        Ok(targets) => targets,
-        Err(error) => {
-            log.push(format!(
-                "cannot compute the drift-clean targets of {}: {error}",
-                recipe_dir.display()
-            ));
-            return;
+enum DriftCleanError {
+    Busy { tree: PathBuf, pid: u32 },
+    Failed(String),
+}
+
+fn ensure_tree_idle(tree: &Path) -> Result<(), DriftCleanError> {
+    // A shared cache can be in use by another state root with its own lock.
+    if let Some(pid) = gsa_model::proc::tree_in_use(tree) {
+        return Err(DriftCleanError::Busy {
+            tree: tree.to_path_buf(),
+            pid,
+        });
+    }
+    Ok(())
+}
+
+/// Check all trees for active users before removing any cache evidence.
+fn drift_clean(recipe_dir: &Path) -> Result<(), DriftCleanError> {
+    use std::{fs, io};
+
+    let targets = toolchain::clean_targets(recipe_dir).map_err(|error| {
+        DriftCleanError::Failed(format!(
+            "cannot compute cleanup targets for {}: {error}",
+            recipe_dir.display()
+        ))
+    })?;
+    let mut trees = Vec::new();
+    for tree in targets.trees {
+        match fs::symlink_metadata(&tree) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DriftCleanError::Failed(format!(
+                    "cannot inspect {}: {error}",
+                    tree.display()
+                )));
+            }
         }
+        ensure_tree_idle(&tree)?;
+        trees.push(tree);
+    }
+    let removed = |path: &Path, result: io::Result<()>| match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DriftCleanError::Failed(format!(
+            "cannot remove {}: {error}",
+            path.display()
+        ))),
     };
-    for tree in &targets.trees {
-        if !tree.exists() {
-            continue;
-        }
-        // The build cache may be shared by another state root's run, whose
-        // own run lock this process cannot see: a live process inside the
-        // tree is the only ownership proof, and removing it there kills an
-        // in-flight makepkg (blind-review 2026-11-11, data-center-ops). The
-        // identity is per state root, so a fresh root re-triggers this clean
-        // against a cache nobody there built.
-        if let Some(pid) = gsa_model::proc::tree_in_use(tree) {
-            log.push(format!(
-                "not cleaning {} — a live process (pid {pid}) is working inside it",
-                tree.display()
-            ));
-            continue;
-        }
-        if let Err(error) = std::fs::remove_dir_all(tree) {
-            log.push(format!("cannot remove {}: {error}", tree.display()));
-        }
+    for tree in trees {
+        // Removing an earlier large tree can take time. Check again before
+        // removing this one in case another process entered it since preflight.
+        ensure_tree_idle(&tree)?;
+        removed(&tree, fs::remove_dir_all(&tree))?;
     }
-    for file in targets.archives.iter().chain(targets.sidecars.iter()) {
-        if let Err(error) = std::fs::remove_file(file) {
-            log.push(format!("cannot remove {}: {error}", file.display()));
-        }
+    for path in targets.archives.iter().chain(&targets.sidecars) {
+        removed(path, fs::remove_file(path))?;
     }
+    Ok(())
 }
 
 /// Apply the missing build-order prerequisite expansion to a selection and
@@ -524,15 +543,22 @@ pub(crate) fn merge_prerequisites(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipPolicy {
+    Ineligible,
+    Allowed,
+    ToolchainRebuild,
+}
+
 /// The `--skip` / `--skip-built` claim decision for one recipe (the pure
 /// port of fish `freshness_skip_decision`, minus the sync interleaving the
-/// pass owns). `skip_allowed` is the pass's "nothing to do" answer.
+/// pass owns).
 fn skip_decision(
     recipe_dir: &Path,
     id: &str,
     state_dir: &Path,
     cfg: &PassConfig,
-    skip_allowed: bool,
+    policy: SkipPolicy,
     graph: &Graph<'_>,
     idx: usize,
     log: &mut Vec<String>,
@@ -555,7 +581,7 @@ fn skip_decision(
         ));
         return build("abi-repair-pending");
     }
-    if !skip_allowed {
+    if policy == SkipPolicy::Ineligible {
         return build("ok");
     }
     let mut ctx = FreshnessContext::new(id.to_string(), mode);
@@ -643,6 +669,13 @@ fn skip_decision(
     }
 
     match freshness::decide(&ctx) {
+        // An older complete archive can outlive version-scoped cleanup.
+        Verdict::Skip { .. } if policy == SkipPolicy::ToolchainRebuild => {
+            log.push(format!(
+                "{id}: rebuilding because cached archives predate the build identity change"
+            ));
+            build("toolchain-rebuild")
+        }
         Verdict::Skip {
             reason,
             waiver_lines,
@@ -771,7 +804,7 @@ fn prepare_one(
             };
         }
     };
-    let identity = match toolchain::build_identity(toolchain) {
+    let identities = match toolchain::build_identities(toolchain) {
         Ok(identity) => identity,
         Err(error) => {
             return PackagePrep {
@@ -792,7 +825,10 @@ fn prepare_one(
     // the command line is a claim the host must be able to honour (blind
     // review, 2026-11-11).
     if let Some(unavailable) = toolchain::unavailable_sentinel(toolchain) {
-        if identity.starts_with(&format!("{toolchain}|{unavailable}|")) {
+        if identities
+            .current()
+            .starts_with(&format!("{toolchain}|{unavailable}|"))
+        {
             log.push(format!(
                 "{name}: the {toolchain} compiler is not installed ({unavailable}) — install it or pick another --toolchain{}",
                 secure_path_hint("compiler")
@@ -806,7 +842,7 @@ fn prepare_one(
             };
         }
     }
-    let identity_state = toolchain::check_identity(state_dir, name, &identity);
+    let identity_state = identities.check(state_dir, name);
     let drifted = identity_state.forces_clean_rebuild();
     if drifted && cfg.skip_mode.is_some() && !external {
         // The ordering hard rule: resolve the selected refs BEFORE the drift
@@ -818,7 +854,7 @@ fn prepare_one(
             name,
             state_dir,
             cfg,
-            true,
+            SkipPolicy::Allowed,
             graph,
             idx,
             &mut probe_log,
@@ -840,7 +876,32 @@ fn prepare_one(
         // cold recipes read as one global event reported N times
         // (2026-11-11 blind-review finding).
         log.push(format!("{name}: {identity_state}"));
-        drift_clean(recipe_dir, &mut log);
+        if let Err(error) = drift_clean(recipe_dir) {
+            let plan = match error {
+                DriftCleanError::Busy { tree, pid } => {
+                    log.push(format!(
+                        "{name}: cache cleanup deferred because pid {pid} is working inside {}; wait for it to exit, then retry",
+                        tree.display()
+                    ));
+                    NodePlan::Defer {
+                        reason: "toolchain-cache-busy".into(),
+                    }
+                }
+                DriftCleanError::Failed(detail) => {
+                    log.push(format!(
+                        "{name}: toolchain-cleanup: {detail}; fix the cache path or access error, then retry"
+                    ));
+                    NodePlan::Refuse {
+                        reason: "toolchain-cleanup".into(),
+                    }
+                }
+            };
+            return PackagePrep {
+                plan,
+                diagnosis: None,
+                log,
+            };
+        }
     }
 
     // ── 2. version-sync ───────────────────────────────────────────
@@ -898,15 +959,15 @@ fn prepare_one(
     }
 
     // ── 4. the skip claim (§B.8) ───────────────────────────────────────────
+    let policy = if !skip_allowed {
+        SkipPolicy::Ineligible
+    } else if drifted {
+        SkipPolicy::ToolchainRebuild
+    } else {
+        SkipPolicy::Allowed
+    };
     let (plan, diagnosis) = skip_decision(
-        recipe_dir,
-        name,
-        state_dir,
-        cfg,
-        skip_allowed,
-        graph,
-        idx,
-        &mut log,
+        recipe_dir, name, state_dir, cfg, policy, graph, idx, &mut log,
     );
     PackagePrep {
         plan,
@@ -1295,7 +1356,7 @@ mod tests {
             "consumer-app",
             &state,
             &cfg,
-            true,
+            SkipPolicy::Allowed,
             &graph,
             0,
             &mut log,

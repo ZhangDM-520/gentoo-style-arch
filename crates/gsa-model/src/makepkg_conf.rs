@@ -286,6 +286,29 @@ pub fn render_with(
     sources: &[std::path::PathBuf],
     flags: &crate::config::BuildFlags,
 ) -> String {
+    let (mut body, packager_pos) = render_build_config(toolchain, sources, flags);
+    body.insert_str(packager_pos, &format!("PACKAGER='{PACKAGER}'\n"));
+    body
+}
+
+/// The compile configuration and the historical form that GSA used to hash.
+/// Keep the historical stamp fixed even if the archive metadata changes.
+pub fn identity_configs(
+    toolchain: Toolchain,
+    sources: &[std::path::PathBuf],
+    flags: &crate::config::BuildFlags,
+) -> (String, String) {
+    let (build, packager_pos) = render_build_config(toolchain, sources, flags);
+    let mut legacy = build.clone();
+    legacy.insert_str(packager_pos, "PACKAGER='gsa'\n");
+    (build, legacy)
+}
+
+fn render_build_config(
+    toolchain: Toolchain,
+    sources: &[std::path::PathBuf],
+    flags: &crate::config::BuildFlags,
+) -> (String, usize) {
     let mut body = String::new();
     body.push_str("# gsa lane makepkg.conf (generated — do not edit; contract §B.11)\n");
     body.push_str("# Replaces makepkg's own config layering: the engine owns the flags.\n");
@@ -304,7 +327,7 @@ pub fn render_with(
             path = shell_single_quote(&source.display().to_string())
         ));
     }
-    body.push_str(&format!("PACKAGER='{PACKAGER}'\n"));
+    let packager_pos = body.len();
     body.push_str(
         "\
 # engine-owned, re-asserted AFTER any site file:
@@ -370,7 +393,7 @@ fi
     push_flag("CFLAGS", &flags.cflags);
     push_flag("CXXFLAGS", &flags.cflags);
     push_flag("LDFLAGS", &flags.ldflags);
-    body
+    (body, packager_pos)
 }
 
 /// Quote a path for the generated shell. Paths are engine-resolved, but a

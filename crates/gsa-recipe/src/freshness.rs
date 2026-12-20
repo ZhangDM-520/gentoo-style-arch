@@ -1375,15 +1375,8 @@ fn scan_recipe(recipe_dir: &Path) -> Result<crate::PkgbuildScan, FreshnessError>
 /// PKGBUILD scan; a dynamic value is unestablished — never guess). `None`
 /// degrades callers to the unscoped lookup, never to wrong evidence.
 pub(crate) fn recipe_pkgbase_checked(recipe_dir: &Path) -> Result<Option<String>, FreshnessError> {
-    let srcinfo_path = recipe_dir.join(".SRCINFO");
-    if let Some(content) =
-        gsa_model::read::optional(&srcinfo_path).map_err(FreshnessError::Unestablished)?
-    {
-        if let Ok(info) = parse_srcinfo(&content, &srcinfo_path.display().to_string()) {
-            if let Some(base) = info.pkgbase.filter(|b| !b.is_empty()) {
-                return Ok(Some(base));
-            }
-        }
+    if let Some(base) = srcinfo_pkgbase(recipe_dir)? {
+        return Ok(Some(base));
     }
     let Some(content) = gsa_model::read::optional(&recipe_dir.join("PKGBUILD"))
         .map_err(FreshnessError::Unestablished)?
@@ -1396,6 +1389,62 @@ pub(crate) fn recipe_pkgbase_checked(recipe_dir: &Path) -> Result<Option<String>
         Ok(_) => Ok(None),
         Err(_) => Ok(None),
     }
+}
+
+fn srcinfo_pkgbase(recipe_dir: &Path) -> Result<Option<String>, FreshnessError> {
+    let srcinfo_path = recipe_dir.join(".SRCINFO");
+    if let Some(content) =
+        gsa_model::read::optional(&srcinfo_path).map_err(FreshnessError::Unestablished)?
+    {
+        if let Ok(info) = parse_srcinfo(&content, &srcinfo_path.display().to_string()) {
+            if let Some(base) = info.pkgbase.filter(|b| !b.is_empty()) {
+                return Ok(Some(base));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The concrete makepkg cache namespace required for destructive cleanup.
+pub(crate) fn cleanup_pkgbase(recipe_dir: &Path) -> Result<String, FreshnessError> {
+    let scan = scan_recipe(recipe_dir)?;
+    let declared = srcinfo_pkgbase(recipe_dir)?;
+    let base = match scanned_pkgbase(&scan) {
+        Ok(live) => {
+            if let Some(declared) = declared.filter(|base| *base != live) {
+                return Err(FreshnessError::Unestablished(format!(
+                    ".SRCINFO pkgbase {declared:?} differs from PKGBUILD pkgbase {live:?}; reconcile the recipe metadata"
+                )));
+            }
+            live
+        }
+        Err(error) => declared.ok_or(error)?,
+    };
+    if base.starts_with(['.', '-'])
+        || base.is_empty()
+        || !base
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
+    {
+        return Err(FreshnessError::Unestablished(
+            "cannot establish a safe pkgbase for the shared build cache; check .SRCINFO and PKGBUILD".into(),
+        ));
+    }
+    Ok(base)
+}
+
+fn scanned_pkgbase(scan: &crate::PkgbuildScan) -> Result<String, FreshnessError> {
+    if let Some(base) = scan_literal(scan, "pkgbase")?.filter(|base| !base.is_empty()) {
+        return Ok(base);
+    }
+    // makepkg defaults pkgbase to the first pkgname.
+    Ok(match scan_literal(scan, "pkgname")? {
+        Some(name) => name,
+        None => match scan.vars.get("pkgname") {
+            Some(ScanValue::Array(names)) => names.first().cloned().unwrap_or_default(),
+            _ => String::new(),
+        },
+    })
 }
 
 fn scan_literal(scan: &crate::PkgbuildScan, key: &str) -> Result<Option<String>, FreshnessError> {

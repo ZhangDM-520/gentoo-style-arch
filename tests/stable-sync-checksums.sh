@@ -1153,6 +1153,7 @@ make_case_workspace "$dir" '99.0.0-1'
 mkdir -p "$dir/packages/core"
 mv -- "$dir/packages/stable/s1" "$dir/packages/core/gcc-snapshot"
 set_topology_record "$dir" gcc-snapshot core '' version-sync=nvchecker packages/core/gcc-snapshot
+sed -i -E 's/(pkgbase|pkgname) = s1$/\1 = gcc-snapshot/' "$dir/packages/core/gcc-snapshot/.SRCINFO"
 cat >"$dir/packages/core/gcc-snapshot/PKGBUILD" <<'EOF'
 pkgbase=gcc-snapshot
 pkgname=(gcc-snapshot)
@@ -1200,6 +1201,7 @@ make_case_workspace "$dir" '99.0.0-1'
 mkdir -p "$dir/packages/core"
 mv -- "$dir/packages/stable/s1" "$dir/packages/core/gcc-snapshot"
 set_topology_record "$dir" gcc-snapshot core '' version-sync=nvchecker packages/core/gcc-snapshot
+sed -i -E 's/(pkgbase|pkgname) = s1$/\1 = gcc-snapshot/' "$dir/packages/core/gcc-snapshot/.SRCINFO"
 cat >"$dir/packages/core/gcc-snapshot/PKGBUILD" <<'EOF'
 pkgbase=gcc-snapshot
 pkgname=(gcc-snapshot)
@@ -1288,6 +1290,8 @@ mv -- "$dir/packages/stable/s1" "$dir/packages/stable/zen-browser-pgo"
 set_topology_record "$dir" zen-browser-pgo stable '' version-sync=nvchecker packages/stable/zen-browser-pgo
 sed -i 's/^pkgname=s1$/pkgname=zen-browser/' \
     "$dir/packages/stable/zen-browser-pgo/PKGBUILD"
+sed -i -E 's/(pkgbase|pkgname) = (s1|zen-browser-pgo)$/\1 = zen-browser/' \
+    "$dir/packages/stable/zen-browser-pgo/.SRCINFO"
 cat >"$dir/packages/stable/zen-browser-pgo/.nvchecker.toml" <<'EOF'
 [zen-browser-pgo]
 source = "github"
@@ -1446,6 +1450,7 @@ expect_row 'computed-pkgver-unsupported' s1 failed 1 sync-refused
 dir="$fixture/section-by-id"
 make_case_workspace "$dir" '99.0.0-1' "https://example.invalid/s1-static.tar.gz"
 opt_in_nvchecker "$dir" s1 packages/stable/s1 stable
+sed -i -E 's/(pkgbase|pkgname) = s1$/\1 = s1-flavored/' "$dir/packages/stable/s1/.SRCINFO"
 cat >"$(pkgfile "$dir")" <<'EOF'
 pkgbase=s1-flavored
 pkgname=(s1-flavored)
@@ -1562,8 +1567,12 @@ dir="$fixture/rollback"
 make_case_workspace "$dir" "$staged_version-1" \
     "https://example.invalid/s1-$staged_version.tar.gz"
 # A regular file survives staging and forces remove_dir_all to return
-# ENOTDIR even when the engine has root privileges.
+# ENOTDIR even when the engine has root privileges. Seed a current identity
+# so the toolchain guard leaves the fault for the sync rollback under test.
 printf 'unexpected file\n' >"$dir/packages/stable/s1/src"
+export GSA_CONF_DIR="${GSA_CONF_DIR:-$fixture/.rr2-conf}"
+mkdir -p "$dir/state/toolchains"
+PATH="$dir/bin:$base_path" "$gsa_bin" --build-identity gcc >"$dir/state/toolchains/s1"
 printf '%s\n' "$repo_version-1" >"$dir/fake/repo_version"
 cp -- "$(pkgfile "$dir")" "$dir/pre-PKGBUILD"
 run_case "$dir" 'rollback' 3

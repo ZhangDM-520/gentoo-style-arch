@@ -729,7 +729,7 @@ assert_makepkg_count "$branch_dir/ws-mtime" 1 'newer PKGBUILD mtime'
     GSA_FAKE_GCC_VERSION=1.0 run_case "$drift_dir/ws-missing" -B --skip -- p1
     expect_built p1 'drift: missing identity marker forces a rebuild'
     assert_makepkg_count "$drift_dir/ws-missing" 1 'drift: missing identity marker forces a rebuild'
-    grep -Fq 'GCC build identity missing; cleaning cached build artifacts (one-time clean)' \
+    grep -Fq 'build identity missing; cleaning cached build artifacts (one-time clean)' \
         <<<"$FIXTURE_OUTPUT" ||
         fail 'drift: the one-time clean message is missing or reworded:'$'\n'"$FIXTURE_OUTPUT"
 
@@ -743,7 +743,7 @@ assert_makepkg_count "$branch_dir/ws-mtime" 1 'newer PKGBUILD mtime'
     GSA_FAKE_GCC_VERSION=1.0 run_case "$drift_dir/ws-changed" -B --skip -- p1
     expect_built p1 'drift: changed identity marker forces a rebuild'
     assert_makepkg_count "$drift_dir/ws-changed" 1 'drift: changed identity marker forces a rebuild'
-    grep -Fq 'GCC build identity missing or changed; cleaning cached build artifacts (previous: gcc|gcc (fixture) 0.9|' \
+    grep -Fq 'cleaning cached build artifacts (previous: gcc|gcc (fixture) 0.9|' \
         <<<"$FIXTURE_OUTPUT" ||
         fail 'drift: the change message does not name the previous identity:'$'\n'"$FIXTURE_OUTPUT"
     grep -Fq '; current: gcc|gcc (fixture) 1.0|' \

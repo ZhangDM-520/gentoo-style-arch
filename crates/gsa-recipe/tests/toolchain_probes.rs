@@ -368,6 +368,7 @@ fn identity_drift_reports_both_build_lines() {
         IdentityState::Drifted {
             previous: previous.to_string(),
             current: current.to_string(),
+            reason: "saved identity has an older or invalid format",
         }
     );
     assert!(
@@ -387,6 +388,7 @@ fn falsify_drift_message_checker_names_the_missing_line() {
     let mutated = IdentityState::Drifted {
         previous: "gcc (other) 16.0.0".to_string(),
         current: current.to_string(),
+        reason: "saved identity has an older or invalid format",
     };
     let err = drift_message_names(&mutated, previous, current).unwrap_err();
     assert!(
@@ -396,6 +398,7 @@ fn falsify_drift_message_checker_names_the_missing_line() {
     let mutated = IdentityState::Drifted {
         previous: previous.to_string(),
         current: "gcc (other) 16.0.0".to_string(),
+        reason: "saved identity has an older or invalid format",
     };
     let err = drift_message_names(&mutated, previous, current).unwrap_err();
     assert!(
@@ -493,6 +496,48 @@ fn clean_targets_reach_the_w4_cache_homes_with_name_truth() {
             .contains(&layout.pkgdest.join("p1-libs-2.0-1-any.pkg.tar.zst")),
         "a name-prefix neighbour in the shared PKGDEST must never be a clean target"
     );
+}
+
+#[test]
+fn clean_targets_scopes_implicit_pkgbase_and_refuses_unproven_tree_names() {
+    let root = scratch("clean-targets-implicit-base");
+    let recipe = recipe_fixture(&root);
+    let layout = gsa_model::config::BuildLayout {
+        root: root.join("cache"),
+        builddir: root.join("cache/build"),
+        pkgdir: root.join("cache/pkg"),
+        pkgdest: root.join("cache/pkgs"),
+    };
+    let pkgbuild = recipe.join("PKGBUILD");
+    let metadata = "pkgname=(actual-base split-output)\npkgver=1.0.0\npkgrel=1\n";
+    fs::write(&pkgbuild, metadata).unwrap();
+    let targets = clean_targets_in(&recipe, Some(&layout)).unwrap();
+    assert!(targets.trees.contains(&layout.builddir.join("actual-base")));
+    assert!(targets.trees.contains(&layout.pkgdir.join("actual-base")));
+    assert!(!targets
+        .trees
+        .contains(&layout.builddir.join("split-output")));
+
+    let srcinfo = recipe.join(".SRCINFO");
+    fs::write(&srcinfo, "pkgbase = stale-base\n").unwrap();
+    let error = clean_targets_in(&recipe, Some(&layout))
+        .expect_err("conflicting metadata must protect both cache trees");
+    assert!(error.to_string().contains("stale-base"), "{error}");
+    fs::remove_file(&srcinfo).unwrap();
+
+    for base in ["$(uname -m)", "../outside", ".", "/tmp/outside"] {
+        fs::write(&pkgbuild, format!("pkgbase={base}\n{metadata}")).unwrap();
+        let error = clean_targets_in(&recipe, Some(&layout))
+            .expect_err("cleanup must have a proven single-component pkgbase");
+        assert!(error.to_string().contains("pkgbase"), "{error}");
+    }
+
+    fs::write(&pkgbuild, format!("pkgbase=$(uname -m)\n{metadata}")).unwrap();
+    fs::write(recipe.join(".SRCINFO"), "pkgbase = authoritative\n").unwrap();
+    let targets = clean_targets_in(&recipe, Some(&layout)).unwrap();
+    assert!(targets
+        .trees
+        .contains(&layout.builddir.join("authoritative")));
 }
 
 #[test]

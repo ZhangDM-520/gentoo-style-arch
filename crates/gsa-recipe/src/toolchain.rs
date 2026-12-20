@@ -162,6 +162,8 @@ pub enum IdentityState {
         previous: String,
         /// The build line measured now.
         current: String,
+        /// Which component changed across compatible marker formats.
+        reason: &'static str,
     },
     /// No readable marker — the one-time clean. A new state directory causes
     /// one clean per selected recipe BY DESIGN: relocating `GSA_STATE_DIR` is
@@ -180,17 +182,52 @@ impl IdentityState {
 impl fmt::Display for IdentityState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IdentityState::Unchanged => write!(f, "GCC build identity unchanged"),
-            IdentityState::Drifted { previous, current } => write!(
+            IdentityState::Unchanged => write!(f, "build identity unchanged"),
+            IdentityState::Drifted {
+                previous,
+                current,
+                reason,
+            } => write!(
                 f,
-                "GCC build identity missing or changed; cleaning cached build artifacts \
+                "build identity changed ({reason}); cleaning cached build artifacts \
                  (previous: {previous}; current: {current})"
             ),
             IdentityState::Missing => write!(
                 f,
-                "GCC build identity missing; cleaning cached build artifacts (one-time clean)"
+                "build identity missing; cleaning cached build artifacts (one-time clean)"
             ),
         }
+    }
+}
+
+fn identity_change(previous: &str, current: &str, legacy: Option<&str>) -> &'static str {
+    fn parts(value: &str) -> Option<(&str, &str, &str)> {
+        let mut fields = value.split('|');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(family), Some(version), Some(digest), None)
+                if matches!(family, "gcc" | "clang")
+                    && digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                Some((family, version, digest))
+            }
+            _ => None,
+        }
+    }
+
+    let legacy_digest = legacy.and_then(parts).map(|(_, _, digest)| digest);
+    match (parts(previous), parts(current)) {
+        (Some((before, _, _)), Some((after, _, _))) if before != after => "compiler family changed",
+        (Some((_, before, _)), Some((_, after, _))) if before == after => {
+            "build configuration changed"
+        }
+        (Some((_, _, before)), Some((_, _, after)))
+            if before == after || Some(before) == legacy_digest =>
+        {
+            "compiler version changed"
+        }
+        (Some(_), Some(_)) => "compiler version and build configuration changed",
+        _ => "saved identity has an older or invalid format",
     }
 }
 
@@ -198,9 +235,23 @@ impl fmt::Display for IdentityState {
 /// from [`gcc_identity`]). Marker IO failure reads as
 /// [`IdentityState::Missing`] — the safe direction.
 pub fn check_identity(state_dir: &Path, recipe_id: &str, current_identity: &str) -> IdentityState {
+    check_marker(state_dir, recipe_id, current_identity, None)
+}
+
+fn check_marker(
+    state_dir: &Path,
+    recipe_id: &str,
+    current_identity: &str,
+    legacy_identity: Option<&str>,
+) -> IdentityState {
     match read_marker(state_dir, recipe_id) {
-        Ok(Some(previous)) if previous == current_identity => IdentityState::Unchanged,
+        Ok(Some(previous))
+            if previous == current_identity || Some(previous.as_str()) == legacy_identity =>
+        {
+            IdentityState::Unchanged
+        }
         Ok(Some(previous)) => IdentityState::Drifted {
+            reason: identity_change(&previous, current_identity, legacy_identity),
             previous,
             current: current_identity.to_string(),
         },
@@ -238,9 +289,9 @@ pub struct CleanTargets {
 /// NAME-TRUTH filtered (exact output names + this recipe's version key,
 /// never a filename prefix — a `python` clean may not touch
 /// `python-attrs`): an unestablishable output set or version skips that
-/// half entirely rather than deleting someone else's evidence. With no
-/// establishable pkgbase the live trees cannot be named and are skipped —
-/// same fail-safe. The recipe-dir scan stays: old trees and fixture stubs
+/// half entirely rather than deleting someone else's evidence. An unestablished
+/// pkgbase prevents cleaning the shared build trees and is an error.
+/// The recipe-dir scan stays: old trees and fixture stubs
 /// still write there (contract §J.2).
 ///
 /// ORDERING HARD RULE for the wiring (`docs/build-guide.md` "Skip and
@@ -287,22 +338,29 @@ pub fn clean_targets_in(
         recipe_dir.join("build"),
     ];
     // The W4 half: live trees plus name-truth shared-PKGDEST artifacts.
-    let pkgbase = crate::freshness::recipe_pkgbase_checked(recipe_dir)
-        .map_err(|e| io::Error::other(e.to_string()))?;
     if let Some(layout) = layout {
-        if let Some(base) = &pkgbase {
-            trees.push(layout.builddir.join(base));
-            trees.push(layout.pkgdir.join(base));
-        }
+        let base = crate::freshness::cleanup_pkgbase(recipe_dir)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        trees.push(layout.builddir.join(&base));
+        trees.push(layout.pkgdir.join(&base));
         if let (Ok(outputs), Ok((pv, pr))) = (
             crate::freshness::expected_output_names(recipe_dir),
             crate::freshness::current_version_key(recipe_dir),
         ) {
-            if let Ok(entries) = fs::read_dir(&layout.pkgdest) {
-                for entry in entries.flatten() {
-                    let Ok(file_type) = entry.file_type() else {
-                        continue;
-                    };
+            let entries = match fs::read_dir(&layout.pkgdest) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("cannot scan {}: {error}", layout.pkgdest.display()),
+                    ));
+                }
+            };
+            if let Some(entries) = entries {
+                for entry in entries {
+                    let entry = entry?;
+                    let file_type = entry.file_type()?;
                     if !file_type.is_file() {
                         continue;
                     }
@@ -1029,24 +1087,36 @@ pub fn compiler_identity(toolchain: Toolchain) -> io::Result<String> {
 /// (the 2026-10-08 doxygen-git class). The digest covers the site files'
 /// BYTES as well as their paths: the composite only names them.
 pub fn build_identity(toolchain: Toolchain) -> io::Result<String> {
+    Ok(build_identities(toolchain)?.current)
+}
+
+/// Canonical and historical marker values derived from the same input reads.
+pub struct BuildIdentities {
+    current: String,
+    legacy: String,
+}
+
+impl BuildIdentities {
+    pub fn current(&self) -> &str {
+        &self.current
+    }
+
+    pub fn check(&self, state_dir: &Path, recipe_id: &str) -> IdentityState {
+        check_marker(state_dir, recipe_id, &self.current, Some(&self.legacy))
+    }
+}
+
+pub fn build_identities(toolchain: Toolchain) -> io::Result<BuildIdentities> {
     let version = compiler_identity(toolchain)?;
-    let digest = config_digest(toolchain)?;
-    Ok(format!("{toolchain}|{version}|{digest}"))
+    let (_, sources) =
+        gsa_model::config::makepkg_conf_sources(toolchain).map_err(io::Error::other)?;
+    let (current, legacy) = digest_of(toolchain, &sources)?;
+    Ok(BuildIdentities {
+        current: format!("{toolchain}|{version}|{current}"),
+        legacy: format!("{toolchain}|{version}|{legacy}"),
+    })
 }
 
-/// SHA-256 of the exact bytes makepkg will source for this family, site files
-/// included. Paths are part of the bytes, so two sites with identical content
-/// but different layouts hash differently — which is correct: the lane's
-/// config genuinely differs.
-fn config_digest(toolchain: Toolchain) -> io::Result<String> {
-    let (_, sources) = gsa_model::config::makepkg_conf_sources(toolchain)
-        .map_err(|error| io::Error::other(error))?;
-    digest_of(toolchain, &sources)
-}
-
-/// The digest of one resolved lane config: the composite's own bytes plus the
-/// bytes of every site file it sources.
-///
 /// `bash -n` over one site config: the composite is shell, so a file it
 /// cannot source is a named refusal (which the identity callers turn into
 /// `toolchain-identity`/`toolchain-unavailable`), never a degraded build.
@@ -1072,19 +1142,24 @@ fn syntax_check(path: &std::path::Path) -> io::Result<()> {
 /// the documented way to reverse a shipped decision kept every stale marker.
 /// Path, presence and content are hashed in source order; a present-but-
 /// unreadable file is an error, never a silent "absent" (rule 71).
-fn digest_of(toolchain: Toolchain, sources: &[std::path::PathBuf]) -> io::Result<String> {
+fn digest_of(toolchain: Toolchain, sources: &[std::path::PathBuf]) -> io::Result<(String, String)> {
     use sha2::{Digest, Sha256};
     // The gsa.conf appended-flag levers are part of the composite (and of the
     // effective build), so they are part of the identity: editing
     // `extra_cflags` forces the one-time clean exactly like a site-body edit.
     let flags = gsa_model::config::extra_build_flags()
         .map_err(|e| io::Error::other(format!("cannot resolve gsa.conf build flags: {e}")))?;
-    let body = gsa_model::makepkg_conf::render_with(toolchain, sources, &flags);
-    let mut hasher = Sha256::new();
-    hasher.update(body.as_bytes());
+    let (build, legacy) = gsa_model::makepkg_conf::identity_configs(toolchain, sources, &flags);
+    let mut hashers = [
+        Sha256::new_with_prefix(build),
+        Sha256::new_with_prefix(legacy),
+    ];
     for source in sources {
-        hasher.update(source.display().to_string().as_bytes());
-        hasher.update([0]);
+        let path = source.display().to_string();
+        for hasher in &mut hashers {
+            hasher.update(path.as_bytes());
+            hasher.update([0]);
+        }
         match std::fs::read(source) {
             Ok(bytes) => {
                 // Hash the bytes AND prove they parse: the composite sources
@@ -1093,23 +1168,26 @@ fn digest_of(toolchain: Toolchain, sources: &[std::path::PathBuf]) -> io::Result
                 // floor body — a silently different build behind
                 // `outcome: success` (blind review, 2026-11-11).
                 syntax_check(source)?;
-                hasher.update([1]);
-                hasher.update(&bytes);
+                for hasher in &mut hashers {
+                    hasher.update([1]);
+                    hasher.update(&bytes);
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => hasher.update([2]),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for hasher in &mut hashers {
+                    hasher.update([2]);
+                }
+            }
             Err(error) => {
                 return Err(io::Error::other(format!(
                     "cannot read site config {}: {error}",
                     source.display()
-                )))
+                )));
             }
         }
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    let [build, legacy] = hashers.map(|hasher| format!("{:x}", hasher.finalize()));
+    Ok((build, legacy))
 }
 
 #[cfg(test)]
@@ -1129,6 +1207,68 @@ mod identity_tests {
         let digest = gcc.rsplit('|').next().unwrap();
         assert_eq!(digest.len(), 64, "{gcc}");
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn cache_digest_ignores_only_the_engine_packager_stamp() {
+        let toolchain = Toolchain::Gcc;
+        let (_, sources) = gsa_model::config::makepkg_conf_sources(toolchain).unwrap();
+        let flags = gsa_model::config::extra_build_flags().unwrap();
+        let rendered = gsa_model::makepkg_conf::render_with(toolchain, &sources, &flags);
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(rendered);
+        for source in &sources {
+            hasher.update(source.display().to_string());
+            hasher.update([0]);
+            match std::fs::read(source) {
+                Ok(bytes) => {
+                    hasher.update([1]);
+                    hasher.update(bytes);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => hasher.update([2]),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        let legacy = format!("gcc|{}|{:x}", gcc_identity().unwrap(), hasher.finalize());
+        let identities = build_identities(toolchain).unwrap();
+        assert_ne!(identities.current(), legacy);
+        let state =
+            std::env::temp_dir().join(format!("gsa-packager-marker-{}", std::process::id()));
+        write_marker(&state, "fixture", &legacy).unwrap();
+        assert_eq!(
+            identities.check(&state, "fixture"),
+            IdentityState::Unchanged
+        );
+        write_marker(&state, "fixture", identities.current()).unwrap();
+        assert_eq!(
+            identities.check(&state, "fixture"),
+            IdentityState::Unchanged
+        );
+        let unrelated = format!("gcc|other compiler|{}", "0".repeat(64));
+        write_marker(&state, "fixture", &unrelated).unwrap();
+        assert!(identities.check(&state, "fixture").forces_clean_rebuild());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn stamped_marker_with_an_older_compiler_reports_only_version_drift() {
+        let state = std::env::temp_dir().join(format!("gsa-packager-drift-{}", std::process::id()));
+        let canonical_digest = "a".repeat(64);
+        let stamped_digest = "b".repeat(64);
+        let identities = BuildIdentities {
+            current: format!("gcc|GCC 17|{canonical_digest}"),
+            legacy: format!("gcc|GCC 17|{stamped_digest}"),
+        };
+        let previous = format!("gcc|GCC 16|{stamped_digest}");
+        write_marker(&state, "fixture", &previous).unwrap();
+        let verdict = identities.check(&state, "fixture");
+        fs::remove_dir_all(state).unwrap();
+        assert!(verdict.forces_clean_rebuild());
+        assert!(verdict
+            .to_string()
+            .starts_with("build identity changed (compiler version changed)"));
+        assert!(verdict.to_string().contains(&previous));
     }
 
     #[test]

@@ -264,15 +264,23 @@ by the privileged runner, so root-owned state is correct state (contract
 ### Skip and resume
 
 Before any `--skip` decision, the engine compares the recipe's recorded
-GCC identity with the current `gcc --version` build line. A missing or changed
-identity removes that recipe's `src/`, `pkg/`, and `build/` trees, its package
-archives, and their VCS revision records, then rebuilds even if `--skip` was
-requested. The marker is written only after a successful build and VCS
-revision recording, so a failed attempt is cleaned again on retry. Markers are
-under the state root's `toolchains/` (contract §J.1; `--state-dir` beats
-`GSA_STATE_DIR`); changing the state directory
-intentionally causes a one-time clean for each selected recipe. This is
-per-recipe state, not a scan or bulk cleanup of the workspace.
+build identity with the selected compiler family, compiler version line, and
+configuration digest. Run `gsa --build-identity gcc` or
+`gsa --build-identity clang` to print the current identity. The engine-owned
+`PACKAGER` stamp stays in the archive metadata and is excluded from cache
+invalidation. Existing markers that match the current configuration with
+that stamp are accepted.
+
+A missing or changed identity requires removing the recipe's cached build
+trees, matching package archives, and VCS revision records before rebuilding,
+even with `--skip`. If a process is using a tree, the recipe defers with
+`toolchain-cache-busy`. Wait for the reported PID to finish and retry.
+An inspection or removal error refuses the run with `toolchain-cleanup`.
+Resolve the reported path error and retry the continuation command. The engine
+writes the marker only after a successful build and VCS revision recording,
+so an incomplete clean or failed build is retried with the same gate.
+Markers are per recipe under the state root's `toolchains/` (contract §J.1).
+Changing that root intentionally causes one clean per selected recipe.
 When `--skip` has a current-mtime VCS archive, the selected refs are resolved
 before this automatic clean; an unreachable ref still refuses before the
 archive and its baseline are removed.

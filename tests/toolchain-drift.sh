@@ -78,6 +78,8 @@ ws="$fixture/workspace"
 make_workspace "$ws" 1 2 low
 capture_recipe_stage "$ws"
 export GSA_BUILD_DIR="$fixture/build"
+export GSA_CONF_DIR="$fixture/empty-conf"
+mkdir -p "$GSA_CONF_DIR"
 add_package "$ws" p1 "$gsa_meta_any"
 add_package "$ws" p2 \
     "${gsa_meta_any}"$'\nsource=(p2-src::git+file://'"$fixture"'/remote/p2-src.git)'
@@ -323,12 +325,12 @@ run_case one-time-clean "$VERSION_A" p1
 if [ "$FIXTURE_RC" != 0 ]; then
     fail "initial build failed:" "$fixture/out-one-time-clean.txt"
 fi
-assert_msg one-time-clean 'GCC build identity missing; cleaning cached build artifacts (one-time clean)'
+assert_msg one-time-clean 'build identity missing; cleaning cached build artifacts (one-time clean)'
 # The clean is PER RECIPE and the note names it: with several cold recipes
 # the same sentence appears once per recipe, and only the name makes that
 # reading possible (2026-11-11 blind-review finding: two identical lines read
 # as a duplicated global clean).
-assert_msg one-time-clean 'p1: GCC build identity missing'
+assert_msg one-time-clean 'p1: build identity missing'
 assert_record one-time-clean p1
 assert_plan one-time-clean p1 build
 assert_row one-time-clean p1 succeeded 0
@@ -362,6 +364,27 @@ assert_no_clean_message same-skip
     || fail "an unchanged identity must preserve the completed build tree:" "$fixture/out-same-skip.txt"
 assert_marker "$marker_p1" "$IDENT_A"
 
+# The historical digest covered the actual generated makepkg configuration.
+# This fixture's config directory is empty, so there are no site inputs to
+# append. Reconstruct the legacy marker without using an engine digest API.
+lane_conf="$GSA_BUILD_DIR/lane-makepkg-gcc.conf"
+grep -Fxq "PACKAGER='gsa'" "$lane_conf" || fail "lane lost the packager stamp"
+stamped_digest=$(sha256sum <"$lane_conf" | awk '{print $1}')
+canonical_marker=$(cat "$marker_p1")
+legacy_marker="gcc|$IDENT_A|$stamped_digest"
+[ "$legacy_marker" != "$canonical_marker" ] || fail "marker still hashes the generated packager stamp"
+printf '%s\n' "$legacy_marker" | /usr/bin/sudo -n tee "$marker_p1" >/dev/null
+run_case legacy-skip "$VERSION_A" --skip p1
+[ "$FIXTURE_RC" = 0 ] || fail "legacy-marker skip failed" "$fixture/out-legacy-skip.txt"
+assert_record legacy-skip p1
+assert_plan legacy-skip p1 skip
+assert_row legacy-skip p1 succeeded -
+assert_no_clean_message legacy-skip
+[ "$(makepkg_runs)" = 1 ] || fail "legacy marker triggered a rebuild"
+[ "$(cat "$marker_p1")" = "$legacy_marker" ] || fail "skip rewrote the legacy marker"
+[ -e "$ws/packages/p1/src/stale-lto.o" ] || fail "legacy marker triggered cleanup"
+printf '%s\n' "$canonical_marker" | /usr/bin/sudo -n tee "$marker_p1" >/dev/null
+
 # ─── 3. Drift overrides --skip and cleans before makepkg. The build FAILS
 # after partial compilation: the new identity must NOT be committed, so the
 # retry below drifts again and re-cleans (the caller contract) ──────────────
@@ -371,7 +394,7 @@ unset GSA_FAKE_FAIL_PACKAGE
 if [ "$FIXTURE_RC" = 0 ]; then
     fail "compiler drift was ignored by --skip:" "$fixture/out-drift-fail.txt"
 fi
-assert_msg drift-fail 'GCC build identity missing or changed; cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg drift-fail '; current: gcc|gcc (fixture) 17.0.0 20260920|'
+assert_msg drift-fail 'cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg drift-fail '; current: gcc|gcc (fixture) 17.0.0 20260920|'
 assert_record drift-fail p1
 assert_plan drift-fail p1 build
 assert_row drift-fail p1 failed 1
@@ -389,7 +412,7 @@ run_case drift-retry "$VERSION_B" --skip p1
 if [ "$FIXTURE_RC" != 0 ]; then
     fail "retry after the failed drift build did not clean and rebuild:" "$fixture/out-drift-retry.txt"
 fi
-assert_msg drift-retry 'GCC build identity missing or changed; cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg drift-retry '; current: gcc|gcc (fixture) 17.0.0 20260920|'
+assert_msg drift-retry 'cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg drift-retry '; current: gcc|gcc (fixture) 17.0.0 20260920|'
 assert_record drift-retry p1
 assert_plan drift-retry p1 build
 assert_row drift-retry p1 succeeded 0
@@ -421,7 +444,7 @@ unset GSA_FAKE_CHECKOUT_MODE
 if [ "$FIXTURE_RC" != 0 ]; then
     fail "p2's baseline build failed:" "$fixture/out-baseline-ok.txt"
 fi
-assert_msg baseline-ok 'GCC build identity missing; cleaning cached build artifacts (one-time clean)'
+assert_msg baseline-ok 'build identity missing; cleaning cached build artifacts (one-time clean)'
 assert_record baseline-ok p2
 assert_plan baseline-ok p2 build
 assert_row baseline-ok p2 succeeded 0
@@ -443,7 +466,7 @@ if [ "$FIXTURE_RC" != 0 ]; then
     fail "p2's build should succeed even when its baseline cannot record:" \
         "$fixture/out-baseline-fail.txt"
 fi
-assert_msg baseline-fail 'GCC build identity missing or changed; cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg baseline-fail '; current: gcc|gcc (fixture) 17.0.0 20260920|'
+assert_msg baseline-fail 'cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg baseline-fail '; current: gcc|gcc (fixture) 17.0.0 20260920|'
 assert_msg baseline-fail 'msg=vcs_baseline:_p2:'
 assert_record baseline-fail p2
 assert_plan baseline-fail p2 build
@@ -461,7 +484,7 @@ unset GSA_FAKE_CHECKOUT_MODE
 if [ "$FIXTURE_RC" != 0 ]; then
     fail "p2's baseline retry failed:" "$fixture/out-baseline-retry.txt"
 fi
-assert_msg baseline-retry 'GCC build identity missing or changed; cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg baseline-retry '; current: gcc|gcc (fixture) 17.0.0 20260920|'
+assert_msg baseline-retry 'cleaning cached build artifacts (previous: gcc|gcc (fixture) 17.0.0 20260906|'; assert_msg baseline-retry '; current: gcc|gcc (fixture) 17.0.0 20260920|'
 assert_record baseline-retry p2
 assert_plan baseline-retry p2 build
 assert_row baseline-retry p2 succeeded 0
@@ -469,6 +492,80 @@ assert_row baseline-retry p2 succeeded 0
 [ -f "$sidecar_p2" ] \
     || fail "the retry did not re-record its VCS revision baseline:" "$fixture/out-baseline-retry.txt"
 assert_marker "$marker_p2" "$IDENT_B"
+
+# A shared build tree held by another process must park the recipe before
+# makepkg runs or any cleanup targets are removed.
+shared_tree="$GSA_BUILD_DIR/build/p1"
+other_tree="$GSA_BUILD_DIR/pkg/p1"
+mkdir -p "$shared_tree" "$other_tree"
+: >"$shared_tree/stale.o"
+: >"$other_tree/keep-until-idle"
+(
+    cd "$shared_tree"
+    : >"$fixture/tree-held"
+    exec sleep 30
+) &
+holder=$!
+for attempt in {1..100}; do
+    [ ! -e "$fixture/tree-held" ] || break
+    sleep 0.02
+done
+[ -e "$fixture/tree-held" ] || fail "cache holder did not start"
+run_case drift-busy "$VERSION_A" p1
+kill "$holder"
+wait "$holder" || true
+[ "$FIXTURE_RC" = 5 ] || fail "busy cache should defer:" "$fixture/out-drift-busy.txt"
+assert_msg drift-busy "pid $holder"
+assert_msg drift-busy "$shared_tree"
+assert_record drift-busy p1
+assert_row drift-busy p1 deferred 99
+[ "$(rr2_outcome p1 reason <"$fixture/out-drift-busy.txt")" = toolchain-cache-busy ] \
+    || fail "busy cleanup reason missing from the run record" "$fixture/out-drift-busy.txt"
+[ -e "$shared_tree/stale.o" ] || fail "busy cache was removed"
+[ -e "$other_tree/keep-until-idle" ] || fail "busy cleanup removed another tree"
+[ "$(makepkg_runs)" = 6 ] || fail "busy cache launched makepkg"
+assert_marker "$marker_p1" "$IDENT_B"
+
+# A file at a directory target cannot be removed by the tree cleanup.
+rm -rf -- "$shared_tree"
+: >"$shared_tree"
+run_case drift-unclean "$VERSION_A" p1
+[ "$FIXTURE_RC" = 3 ] || fail "unremovable tree should refuse:" "$fixture/out-drift-unclean.txt"
+assert_msg drift-unclean "toolchain-cleanup"
+assert_msg drift-unclean "$shared_tree"
+assert_record drift-unclean p1
+assert_row drift-unclean p1 failed 1
+[ "$(rr2_outcome p1 reason <"$fixture/out-drift-unclean.txt")" = toolchain-cleanup ] \
+    || fail "cleanup refusal reason missing from the run record" "$fixture/out-drift-unclean.txt"
+[ "$(makepkg_runs)" = 6 ] || fail "failed cleanup launched makepkg"
+assert_marker "$marker_p1" "$IDENT_B"
+rm -- "$shared_tree"
+
+mkdir -p "$shared_tree"
+: >"$shared_tree/stale.o"
+run_case drift-clean-retry "$VERSION_A" p1
+[ "$FIXTURE_RC" = 0 ] || fail "cache retry failed:" "$fixture/out-drift-clean-retry.txt"
+assert_row drift-clean-retry p1 succeeded 0
+[ ! -e "$shared_tree/stale.o" ] || fail "retry reused stale shared object"
+[ "$(makepkg_runs)" = 7 ] || fail "retry did not run makepkg"
+assert_marker "$marker_p1" "$IDENT_A"
+
+# Cleanup only deletes version-matched archives in the shared PKGDEST.
+# An older complete set can stay on disk but cannot be claimed after drift.
+mkdir -p "$fixture/older"
+printf 'pkgname = p1\npkgver = 0.9.0-1\narch = any\n' >"$fixture/older/.PKGINFO"
+older_archive="$GSA_BUILD_DIR/pkgs/p1-0.9.0-1-any.pkg.tar.zst"
+tar -C "$fixture/older" -cf - .PKGINFO | zstd -q -o "$older_archive"
+rm -f "$GSA_BUILD_DIR/pkgs/p1-1.0.0-1-any.pkg.tar.zst"
+run_case older-skip "$VERSION_A" --skip-built p1
+[ "$FIXTURE_RC" = 0 ] || fail "older archive is not usable" "$fixture/out-older-skip.txt"
+assert_plan older-skip p1 skip
+run_case older-drift "$VERSION_B" --skip-built p1
+[ "$FIXTURE_RC" = 0 ] || fail "drift did not rebuild" "$fixture/out-older-drift.txt"
+assert_plan older-drift p1 build
+assert_row older-drift p1 succeeded 0
+assert_msg older-drift 'rebuilding because cached archives predate the build identity change'
+assert_marker "$marker_p1" "$IDENT_B"
 
 # ─── 9. A SITE-FILE edit moves the identity ─────────────────────────────────
 # `/etc/gsa/<family>-makepkg.conf` is the documented way to reverse a shipped

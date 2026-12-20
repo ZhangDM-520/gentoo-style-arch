@@ -1103,7 +1103,7 @@ requires each such file to be byte-identical to the engine's own output.
 | `--install-register` | `gsa --install-register <conf> <subject> <names…>` | the IgnorePkg registration write path in isolation, including its bounded `db.lck` wait |
 | `--register-ignorepkg` | `gsa --register-ignorepkg <conf> <names…>` | the one-shot IgnorePkg backfill in isolation (the public verb is `gsa -Mi --backfill`; the seam stays for fixtures and for an engine older than the verb) |
 | `--qa-check` | `gsa --qa-check <name> …` | run exactly one QA check (today `--audit-lint <family>`); the check registry's single-entry point |
-| `--build-identity` | `gsa --build-identity <gcc\|clang>` | prints the exact identity the toolchain drift marker records (§B.11/§J.1) — `<family>\|<compiler version line>\|<sha256 of the effective config>` — so "why did this rebuild?" is answerable, and fixtures stage a CURRENT marker instead of predicting the digest. rc 0 / 2 bad family / 3 unreadable config |
+| `--build-identity` | `gsa --build-identity <gcc\|clang>` | prints the canonical identity the marker records (§B.11/§J.1), with the config digest excluding the generated package ownership stamp. Fixtures can stage this value as a current marker. rc 0 / 2 bad family / 3 unreadable config |
 | `--print-conf` | `gsa --print-conf <gcc\|clang>` | prints the built-in per-compiler makepkg body verbatim, which is what the composite embeds. `gsa-pm` writes it to `/etc/gsa/<family>-makepkg.conf` at package time, so the shipped baseline is the binary's own text (no copied flag list to drift). Reads nothing, mutates nothing. rc 0 / 2 missing or unknown family |
 | `--complete` | `gsa --complete <words…>` | shell completion, advisory and **fail-soft**: the words are argv after the program name and the LAST one is the partial token (it may be empty). Prints `value<TAB>description` per candidate, or the single line `#mode files` when the position is a path the shell should complete itself. **Always rc 0**, and silent on every failure — an unavailable source contributes no candidates and other sources can still answer. That is the one deliberate exception to the unreadable-is-not-an-absent-file rule (rule 71): completion decides nothing, so it may not decide to fail. Reads only the sources for the requested position. Never writes engine state, locks pacman or needs root. Catalog completion may refresh the user cache |
 | `--print-completion` | `gsa --print-completion <fish\|bash\|zsh>` | prints the completion wrapper for one shell, which `gsa-pm` installs (`fish/vendor_completions.d/gsa.fish`, `bash-completion/completions/gsa`, `zsh/site-functions/_gsa`). The wrapper carries **no grammar** — it forwards the command line to `--complete` — so a shipped completion cannot drift from the binary, for the same reason `--print-conf` exists. rc 0 / 2 missing or unknown shell |
@@ -1905,6 +1905,26 @@ A catalog run resolves the manifest and stages only the selected recipes and
 required dependencies. A worker stage uses a private `workers = true` marker
 and a record under `config/workers/<id>` for each lane. These records carry
 no edges and cannot serve as a workspace for a new selection.
+*Amendment (2026-12-20, build identity and drift cleanup, rule 6, §§B.11,
+D.1, G.1, H.3).* The canonical marker and `--build-identity` hash the
+makepkg composite without its engine-generated `PACKAGER` assignment.
+Site configuration bytes and appended flags remain inputs. The engine also
+accepts an existing marker that exactly matches the same current identity
+with the generated assignment included. It writes the canonical marker
+after a successful build and VCS baseline recording.
+
+Before dispatch, a cache tree still in use defers that recipe with
+`toolchain-cache-busy` (rc 5 when the run has only deferrals), naming the
+path and PID. Failure to inspect or remove required cleanup targets refuses
+the run with `toolchain-cleanup` (rc 3), naming the error and path.
+Both leave the drift marker in place for the next attempt. The upstream
+verification before drift cleanup under `--skip` still precedes deletion.
+An older complete archive that survives version-scoped cleanup cannot be
+claimed by `--skip-built` after drift.
+Conflicting static PKGBUILD and published `.SRCINFO` package bases must be
+reconciled before cleanup can select a shared cache tree.
+The run-record grammar and format version are unchanged.
+
 ### J.3 State-dir override (first-class)
 
 `--state-dir PATH` beats `GSA_STATE_DIR` beats the `gsa.conf` layers'

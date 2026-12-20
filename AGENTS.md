@@ -27,7 +27,7 @@ Rule numbers are preserved forever: ~190 code comments and contract §L.3 cite t
 |---|---|---|
 | 1 | Cross-shell `bash -c` | Fish traps: no `export`/`[[ ]]`, 1-indexed arrays, unmatched-glob errors, aliased `ls`/`grep`/`rm` |
 | 2 | Agent git hardening | `GIT_CONFIG_COUNT=0` before bare-repo and makepkg VCS git calls |
-| 6 | Toolchain identity | Build-tree reuse keyed by `<family>\|<compiler line>\|<config sha256>` |
+| 6 | Toolchain identity | Build-tree reuse keyed by `<family>\|<compiler line>\|<config sha256>`; generated packager stamp is excluded, and incomplete drift cleanup blocks dispatch |
 | 9 | Dynamic `IgnorePkg` | Register accepted names before `pacman -U`; never delete a held `db.lck` |
 | 10 | Journal and action exports | One dense line per action, the detail in the entry — in the private warehouse, never a tracked file |
 | 11 | Immediate `-S` install | `pacman -U --noconfirm --ask 4` after each build; emit `SupEvent::Archive` |

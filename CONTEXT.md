@@ -30,8 +30,9 @@ _Avoid_: makepkg.conf (that is the host file the engine stopped reading), shim
 
 **Build identity**:
 The per-recipe marker `<family>|<compiler version line>|<composite digest>`
-that decides whether a cached build tree may be reused. A compiler upgrade or
-a flag edit changes it and forces the one-time clean.
+that decides whether a cached build tree may be reused. The digest excludes
+the generated packager stamp. A compiler upgrade or a flag edit changes the
+identity and requires cleanup before the next build.
 _Avoid_: toolchain marker (informal), version stamp
 
 ### Topology
