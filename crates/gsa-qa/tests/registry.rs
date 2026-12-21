@@ -125,9 +125,9 @@ fn set_mtime(path: &Path, seconds_after_epoch: u64) {
 }
 
 /// A minimal section-less ELF64 image (ET_DYN) carrying exactly one
-/// `DT_SONAME` — the byte layout after `crates/gsa-recipe/src/elf.rs`'s
+/// `DT_SONAME` or `DT_NEEDED` — the byte layout after `crates/gsa-recipe/src/elf.rs`'s
 /// oracle: ehdr | PT_LOAD | PT_DYNAMIC | dynamic entries | dynstr.
-fn elf64_with_soname(name: &str) -> Vec<u8> {
+fn elf64_with_dynamic_tag(tag: u64, name: &str) -> Vec<u8> {
     let mut dynstr = vec![0u8];
     dynstr.extend_from_slice(name.as_bytes());
     dynstr.push(0);
@@ -167,9 +167,9 @@ fn elf64_with_soname(name: &str) -> Vec<u8> {
     out.extend_from_slice(&64u64.to_le_bytes());
     out.extend_from_slice(&64u64.to_le_bytes());
     out.extend_from_slice(&8u64.to_le_bytes());
-    // DT_SONAME=14, DT_STRTAB=5, DT_STRSZ=10, DT_NULL=0
+    // Requested tag, DT_STRTAB=5, DT_STRSZ=10, DT_NULL=0
     for (tag, val) in [
-        (14u64, 1u64),
+        (tag, 1u64),
         (5u64, dynstr_off),
         (10u64, dynstr.len() as u64),
         (0u64, 0u64),
@@ -240,7 +240,7 @@ fn the_five_lints_can_never_produce_a_refuse_row() {
         "kit-git",
         "kit-git",
         "kit-git",
-        Some(("usr/lib/libq.so.1", elf64_with_soname("libq.so.1"))),
+        Some(("usr/lib/libq.so.1", elf64_with_dynamic_tag(14, "libq.so.1"))),
     );
     let workspace = load_workspace(&scratch.root).unwrap();
     let recipes: Vec<QaRecipe> = workspace.recipes.clone();
@@ -508,5 +508,52 @@ fn load_workspace_fails_on_unreadable_srcinfo() {
     assert!(
         res.is_err(),
         "unreadable .SRCINFO must fail loud instead of classifying as absent"
+    );
+}
+
+#[test]
+fn unmanaged_abi_needs_are_explicit_audit_findings() {
+    let scratch = Scratch::new("unmanaged-abi");
+    scratch.recipe(
+        "consumer",
+        "pkgbase = consumer\npkgver = 1.0.0\npkgrel = 1\npkgname = consumer\n",
+    );
+    scratch.archive_with_member(
+        "consumer",
+        "consumer",
+        "consumer",
+        Some((
+            "usr/bin/consumer",
+            elf64_with_dynamic_tag(1, "/usr/lib/liboutside.so"),
+        )),
+    );
+    let workspace = load_workspace(&scratch.root).unwrap();
+    let archives = collect_archives(&workspace.recipes, &[]);
+    let input = QaInput {
+        recipes: &workspace.recipes,
+        targets: &[],
+        archives: &archives,
+        installed: &[],
+        exclusions: &workspace.exclusions,
+    };
+
+    let (code, output, _) = run_seam(&["abi-closure", "consumer"], &scratch.root);
+    assert_eq!(code, 0, "{output}");
+    assert!(
+        output.contains("no workspace provider declares it"),
+        "{output}"
+    );
+
+    let audit_findings = gsa_qa::report::audit_findings(&input);
+    assert!(audit_findings
+        .iter()
+        .any(|finding| finding.check == "abi-closure"));
+
+    let run_findings = gsa_qa::report::report_findings(&input);
+    assert!(
+        !run_findings
+            .iter()
+            .any(|finding| finding.check == "abi-closure"),
+        "{run_findings:?}"
     );
 }

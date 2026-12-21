@@ -10,11 +10,18 @@
 
 use crate::{registry, Finding, QaInput};
 
-/// Every report-severity check's findings over this input (registry order;
+/// Run-facing report findings over this input (registry order;
 /// each check's findings are deduped and sorted). Install-refusing checks
 /// never contribute here — they speak through decision rows at the install
 /// seam ([`crate::gate`]).
 pub fn report_findings(input: &QaInput<'_>) -> Vec<Finding> {
+    let mut findings = audit_findings(input);
+    findings.retain(|finding| !finding.audit_only);
+    findings
+}
+
+/// Explicit audits include workspace coverage findings omitted from normal runs.
+pub fn audit_findings(input: &QaInput<'_>) -> Vec<Finding> {
     registry()
         .report_checks()
         .iter()

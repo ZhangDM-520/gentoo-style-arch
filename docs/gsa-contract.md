@@ -1323,6 +1323,23 @@ insufficient. Audit lints (`gsa -Ma`) stay **report-only by contract**
 (`CONTEXT.md` "Audit lint"): an audit run never refuses anything and exits 0;
 gating happens in fixtures.
 
+*Amendment (2026-12-21, ABI coverage and transaction diagnostics).* The
+normal install-run QA report omits `abi-closure` findings whose only evidence
+is missing workspace provider coverage. Explicit audits (`gsa -Ma` and
+`gsa --qa-check abi-closure`) retain the full recipe lint. The run report
+and its machine finding count use the same finding set.
+
+The pacman pre-transaction ABI hook warns with `need-rebuild <package>
+<soname>` when an incoming provider would strand an installed consumer that
+remains in place. These rows contribute no fatal findings. A missing required
+runtime link in an incoming package still fails the hook, with
+`AbortOnFail` taking effect before pacman changes files. The existing
+local-file (`-U`) stand-down remains. ALPM's package target list supplies
+names only. The hook selects from cached archives by name and modification
+time. It reports missing or unreadable archives as incomplete coverage and
+identifies the selected archive when multiple candidates exist. ALPM supplies
+no authoritative transaction version.
+
 ### E.5 rc contract (decision seam)
 
 - **0** — a plan was produced and contains no `refuse` row (`install`, `skip`,

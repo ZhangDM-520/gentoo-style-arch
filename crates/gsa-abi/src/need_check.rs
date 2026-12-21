@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use gsa_model::abi::ElfClass;
 use gsa_recipe::elf::dynamic_info;
@@ -64,6 +64,7 @@ pub struct PayloadFacts {
     pub deps_known: bool,
     pub files: Vec<ElfFact>,
     pub links: Vec<LinkFact>,
+    symlink_targets: HashMap<String, String>,
     pub pkg_root: Option<PathBuf>,
     /// Regular files and symlinks whose resolved target exists in the payload
     /// (used for in-memory archive `$ORIGIN` resolution in `host_resolves`).
@@ -103,8 +104,6 @@ pub struct NeedCheckReport {
 #[derive(Clone, Debug, Default)]
 pub struct TxSurface {
     pub tx_sonames: HashSet<String>,
-    pub tx_shipped_class: HashSet<(String, ElfClass)>,
-    pub tx_ships_any: HashSet<String>,
     pub tx_provides: Vec<String>,
     pub pkgnames: HashSet<String>,
 }
@@ -294,10 +293,11 @@ fn libc_getppid() -> u32 {
 }
 
 /// Resolve the newest cached archive for an exact package name.
-pub fn resolve_cached_archive(cache_dir: &Path, name: &str) -> Option<PathBuf> {
+fn resolve_cached_archive(cache_dir: &Path, name: &str) -> Option<(PathBuf, bool)> {
     let entries = fs::read_dir(cache_dir).ok()?;
     let prefix = format!("{name}-");
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut candidates = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -338,6 +338,7 @@ pub fn resolve_cached_archive(cache_dir: &Path, name: &str) -> Option<PathBuf> {
         if format!("{name}-{ver}-{rel}-{arch}") != stem {
             continue;
         }
+        candidates += 1;
         let mtime = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -348,7 +349,7 @@ pub fn resolve_cached_archive(cache_dir: &Path, name: &str) -> Option<PathBuf> {
             _ => {}
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, path)| (path, candidates > 1))
 }
 
 fn max_threads() -> usize {
@@ -386,13 +387,22 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
                 continue;
             }
             match resolve_cached_archive(&config.cache_dir, name) {
-                Some(path) => out.push(path),
-                None => {
-                    if !config.quiet {
-                        lines.push(format!(
-                            "abi-need-check: {name}: skipped (no cached archive — local -U install?)"
+                Some((path, ambiguous)) => {
+                    if ambiguous {
+                        let selected = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        stderr_lines.push(format!(
+                            "warning: abi-need-check: {name}: multiple cached archives; checking {selected} (pacman supplied no version)"
                         ));
                     }
+                    out.push(path);
+                }
+                None => {
+                    lines.push(format!(
+                        "warning: abi-need-check: {name}: skipped (no cached archive; transaction coverage incomplete)"
+                    ));
                 }
             }
         }
@@ -463,7 +473,7 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("unknown");
-                stderr_lines.push(format!("abi-need-check: {name}: skipped (not extractable)"));
+                stderr_lines.push(format!("warning: abi-need-check: {name}: skipped (not extractable; transaction coverage incomplete)"));
             }
         }
     }
@@ -483,9 +493,23 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
     let ld_cache = LdCache::default();
     let host_memo: Mutex<HashMap<(String, ElfClass), bool>> = Mutex::new(HashMap::new());
 
+    let (world, evidence_errors) = if config.from_names && !surface.pkgnames.is_empty() {
+        let (world, errors) = TransactionWorld::read(config, &payloads, &ld_cache);
+        (Some(world), errors)
+    } else {
+        (None, Vec::new())
+    };
+
     // Phase 2: resolve DT_NEEDED in parallel per package.
     let phase2_results = parallel_map(&payloads, |facts| {
-        check_payload(facts, config, &surface, &ld_cache, &host_memo)
+        check_payload(
+            facts,
+            config,
+            &surface,
+            &ld_cache,
+            &host_memo,
+            world.as_ref(),
+        )
     });
 
     let mut findings = 0usize;
@@ -502,17 +526,23 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
         }
     }
 
-    // Phase 3: drop-side scan (hook mode sync transactions only).
-    if config.from_names && !config.file_install && !surface.pkgnames.is_empty() {
-        let drop = run_drop_scan(config, &surface, &ld_cache);
-        findings += drop.findings;
-        lines.extend(drop.lines);
-        missing_stems.extend(drop.missing_stems);
+    findings += evidence_errors.len();
+    lines.extend(evidence_errors);
+
+    // Phase 3: warn about retained consumers of links the transaction removes.
+    if let Some(world) = &world {
+        let warnings = run_drop_scan(config, &surface, world);
+        if !warnings.is_empty() {
+            clean_lines.clear();
+            lines.extend(warnings);
+        }
     }
 
     if findings > 0 {
         if let Some(owned) = report_owned_providers(&config.binpkg_index, &missing_stems) {
-            lines.push(format!("abi-need-check: gsa-owned provider behind: {owned}"));
+            lines.push(format!(
+                "abi-need-check: gsa-owned provider behind: {owned}"
+            ));
         }
         NeedCheckReport {
             findings,
@@ -580,30 +610,18 @@ fn build_tx_surface(payloads: &[PayloadFacts]) -> TxSurface {
             if let Some(son) = &file.soname {
                 if !son.is_empty() {
                     surface.tx_sonames.insert(son.clone());
-                    surface
-                        .tx_shipped_class
-                        .insert((son.clone(), file.class));
                 }
             }
             let base = basename(&file.relpath).to_string();
             let abs = format!("/{}", file.relpath);
             surface.tx_sonames.insert(base.clone());
             surface.tx_sonames.insert(abs.clone());
-            surface.tx_shipped_class.insert((base, file.class));
-            surface.tx_shipped_class.insert((abs, file.class));
         }
         for link in &facts.links {
             let base = basename(&link.relpath).to_string();
             let abs = format!("/{}", link.relpath);
             surface.tx_sonames.insert(base.clone());
             surface.tx_sonames.insert(abs.clone());
-            if let Some(cls) = link.class {
-                surface.tx_shipped_class.insert((base, cls));
-                surface.tx_shipped_class.insert((abs, cls));
-            } else {
-                surface.tx_ships_any.insert(base);
-                surface.tx_ships_any.insert(abs);
-            }
         }
     }
     surface
@@ -746,6 +764,7 @@ fn scan_dir_payload(root: &Path) -> PayloadFacts {
         deps_known,
         files,
         links,
+        symlink_targets: HashMap::new(),
         pkg_root: Some(root.to_path_buf()),
         resolved_payload_paths,
         all_payload_paths,
@@ -852,7 +871,9 @@ impl Read for ChildReader {
             self.stdout.take();
             let status = self.child.wait()?;
             if !status.success() {
-                return Err(io::Error::other(format!("decompressor exited with {status}")));
+                return Err(io::Error::other(format!(
+                    "decompressor exited with {status}"
+                )));
             }
         }
         Ok(n)
@@ -871,16 +892,15 @@ impl Drop for ChildReader {
 fn open_archive_reader(path: &Path) -> Result<Box<dyn Read>, ()> {
     if is_zstd_file(path) {
         let f = File::open(path).map_err(|_| ())?;
-        return Ok(Box::new(zstd::stream::read::Decoder::new(f).map_err(|_| ())?));
+        return Ok(Box::new(
+            zstd::stream::read::Decoder::new(f).map_err(|_| ())?,
+        ));
     }
     if is_uncompressed_tar(path) {
         let f = File::open(path).map_err(|_| ())?;
         return Ok(Box::new(f));
     }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut cmd = if fname.ends_with(".pkg.tar.xz") {
         let mut c = Command::new("xz");
         c.arg("-dc").arg(path);
@@ -1155,6 +1175,7 @@ fn scan_archive_payload(path: &Path, factcache_dir: Option<&Path>) -> Result<Pay
             .to_string()
     });
 
+    let symlink_targets = raw_links.into_iter().collect();
     let facts = PayloadFacts {
         pkgname,
         provides,
@@ -1162,6 +1183,7 @@ fn scan_archive_payload(path: &Path, factcache_dir: Option<&Path>) -> Result<Pay
         deps_known,
         files,
         links,
+        symlink_targets,
         pkg_root: None,
         resolved_payload_paths,
         all_payload_paths,
@@ -1193,13 +1215,14 @@ fn read_factcache(path: &Path, sha: &str) -> Option<PayloadFacts> {
     let text = fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
     let header = lines.next()?;
-    if header != format!("# gsa-abi-need-check facts v3 {sha}") {
+    if header != format!("# gsa-abi-need-check facts v4 {sha}") {
         return None;
     }
     let mut pkgname = String::new();
     let mut provides = Vec::new();
     let mut files = Vec::new();
     let mut links = Vec::new();
+    let mut symlink_targets = HashMap::new();
     let mut resolved_payload_paths = HashSet::new();
     let mut all_payload_paths = HashSet::new();
 
@@ -1268,6 +1291,9 @@ fn read_factcache(path: &Path, sha: &str) -> Option<PayloadFacts> {
                     all_payload_paths.insert(relpath);
                 }
             }
+            "target" => {
+                symlink_targets.insert(parts.next()?.to_string(), parts.next()?.to_string());
+            }
             "sym" => {
                 let relpath = parts.next().unwrap_or("").to_string();
                 if !relpath.is_empty() {
@@ -1289,6 +1315,7 @@ fn read_factcache(path: &Path, sha: &str) -> Option<PayloadFacts> {
         deps_known: false,
         files,
         links,
+        symlink_targets,
         pkg_root: None,
         resolved_payload_paths,
         all_payload_paths,
@@ -1297,7 +1324,7 @@ fn read_factcache(path: &Path, sha: &str) -> Option<PayloadFacts> {
 
 fn write_factcache(dir: &Path, sha: &str, facts: &PayloadFacts) -> std::io::Result<()> {
     let mut out = String::new();
-    out.push_str(&format!("# gsa-abi-need-check facts v3 {sha}\n"));
+    out.push_str(&format!("# gsa-abi-need-check facts v4 {sha}\n"));
     out.push_str(&format!("pkg{US}{}\n", facts.pkgname));
     for prov in &facts.provides {
         out.push_str(&format!("prov{US}{prov}\n"));
@@ -1318,6 +1345,9 @@ fn write_factcache(dir: &Path, sha: &str, facts: &PayloadFacts) -> std::io::Resu
         covered.insert(l.relpath.as_str());
         let cls = l.class.map(format_elf_class).unwrap_or("");
         out.push_str(&format!("link{US}{}{US}{cls}\n", l.relpath));
+    }
+    for (rel, target) in &facts.symlink_targets {
+        out.push_str(&format!("target{US}{rel}{US}{target}\n"));
     }
     for rel in &facts.resolved_payload_paths {
         if !covered.contains(rel.as_str()) {
@@ -1533,10 +1563,7 @@ fn family_declared(facts: &PayloadFacts, stem: &str) -> bool {
         return true;
     }
     let stem_lower = stem.to_ascii_lowercase();
-    let want_base = stem_lower
-        .split(".so")
-        .next()
-        .unwrap_or(&stem_lower);
+    let want_base = stem_lower.split(".so").next().unwrap_or(&stem_lower);
     let want = want_base.strip_prefix("lib").unwrap_or(want_base);
     let want_prefix = format!("{want}-");
     for dep in &facts.depends {
@@ -1554,6 +1581,7 @@ fn check_payload(
     surface: &TxSurface,
     ld_cache: &LdCache,
     host_memo: &Mutex<HashMap<(String, ElfClass), bool>>,
+    world: Option<&TransactionWorld<'_>>,
 ) -> PayloadCheckResult {
     if abi_excluded(&config.exclusions, &facts.pkgname) {
         return PayloadCheckResult {
@@ -1597,27 +1625,32 @@ fn check_payload(
             }
             pkg_needed += 1;
 
-            let mut covered = surface.tx_sonames.contains(needed);
-            let mut provide_match = false;
-            if !covered {
-                for name in &surface.tx_provides {
-                    if needed == name || needed.starts_with(&format!("{name}.")) {
-                        provide_match = true;
-                        break;
-                    }
-                }
-                if host_resolves(
-                    needed,
-                    file.runpath.as_deref(),
-                    &elf_dir,
-                    file.class,
-                    ld_cache,
-                    host_memo,
-                    facts,
-                ) {
-                    covered = true;
-                }
-            }
+            let origin = file.relpath.rsplit_once('/').map_or("/", |(dir, _)| dir);
+            let (covered, lost_provider) = if let Some(world) = world {
+                let paths = world.search_paths(needed, file.class, origin, file.runpath.as_deref());
+                let after = paths
+                    .iter()
+                    .any(|p| world.after_class(p) == Some(file.class));
+                let before = !after
+                    && paths
+                        .iter()
+                        .any(|p| world.before_class(p) == Some(file.class));
+                (after, before)
+            } else {
+                (
+                    surface.tx_sonames.contains(needed)
+                        || host_resolves(
+                            needed,
+                            file.runpath.as_deref(),
+                            &elf_dir,
+                            file.class,
+                            ld_cache,
+                            host_memo,
+                            facts,
+                        ),
+                    false,
+                )
+            };
             if !covered && abi_excluded(&config.exclusions, needed) {
                 continue;
             }
@@ -1662,7 +1695,11 @@ fn check_payload(
                 }
                 if config.exempt_absent
                     && !needed.starts_with('/')
-                    && !provide_match
+                    && !lost_provider
+                    && !surface
+                        .tx_provides
+                        .iter()
+                        .any(|name| needed == name || needed.starts_with(&format!("{name}.")))
                     && !own_family
                     && !host_stem_present(stem, file.class, ld_cache)
                     && !family_declared(facts, stem)
@@ -1703,12 +1740,6 @@ fn check_payload(
 
 // ── Phase 3: Drop-side scan ─────────────────────────────────────────────
 
-struct DropScanResult {
-    findings: usize,
-    lines: Vec<String>,
-    missing_stems: BTreeSet<String>,
-}
-
 fn join_abi_root(root: &Path, rel: &str) -> PathBuf {
     let rel_clean = rel.strip_prefix('/').unwrap_or(rel);
     if root.as_os_str().is_empty() {
@@ -1716,34 +1747,6 @@ fn join_abi_root(root: &Path, rel: &str) -> PathBuf {
     } else {
         root.join(rel_clean)
     }
-}
-
-fn resolve_parent_path(path: &Path) -> PathBuf {
-    let norm = PathBuf::from(lexical_normalize_abs(&path.to_string_lossy()));
-    let (Some(parent), Some(name)) = (norm.parent(), norm.file_name()) else {
-        return norm;
-    };
-    match fs::canonicalize(parent) {
-        Ok(canon_parent) => canon_parent.join(name),
-        Err(_) => norm,
-    }
-}
-
-fn is_owned_path(path: &Path, owned_abs: &HashSet<PathBuf>) -> bool {
-    let norm = PathBuf::from(lexical_normalize_abs(&path.to_string_lossy()));
-    if owned_abs.contains(&norm) {
-        return true;
-    }
-    let parent_resolved = resolve_parent_path(&norm);
-    if owned_abs.contains(&parent_resolved) {
-        return true;
-    }
-    if let Ok(canon) = fs::canonicalize(&norm) {
-        if owned_abs.contains(&canon) {
-            return true;
-        }
-    }
-    false
 }
 
 fn db_pkg_dir(localdb: &Path, name: &str) -> Result<Option<PathBuf>, String> {
@@ -1814,67 +1817,239 @@ fn is_elf_home_rel(rel: &str) -> bool {
         || rel.contains(".so")
 }
 
-fn post_resolves(
-    soname: &str,
-    class: ElfClass,
-    owned_abs: &HashSet<PathBuf>,
-    ld_cache: &LdCache,
-    abi_root: &Path,
-) -> bool {
-    for dir in default_dirs_for(class) {
-        let path = join_abi_root(abi_root, &format!("{}/{}", dir.trim_start_matches('/'), soname));
-        if path.exists() && !is_owned_path(&path, owned_abs) {
-            return true;
-        }
-    }
-    let cache = ld_cache.get();
-    if let Some(entries) = cache.by_name.get(soname) {
-        for (tag, raw_path) in entries {
-            let tag_ok = match class {
-                ElfClass::X64 => tag.contains("x86-64"),
-                ElfClass::X32 => !tag.contains("x86-64"),
-            };
-            if !tag_ok {
-                continue;
-            }
-            let path = join_abi_root(abi_root, &raw_path.to_string_lossy());
-            if path.exists() && !is_owned_path(&path, owned_abs) {
-                return true;
-            }
-        }
-    }
-    false
+struct TransactionWorld<'a> {
+    root: &'a Path,
+    ld_cache: &'a LdCache,
+    installed: HashMap<String, String>,
+    incoming: HashMap<String, IncomingPath<'a>>,
+    after_classes: RwLock<HashMap<String, Option<ElfClass>>>,
+    host_links: RwLock<HashMap<String, Option<String>>>,
+    generated_aliases: HashMap<String, ElfClass>,
 }
 
-fn consumer_resolves(
-    file: &Path,
-    runpath: Option<&str>,
-    soname: &str,
-    owned_abs: &HashSet<PathBuf>,
-    abi_root: &Path,
-) -> bool {
-    let Some(rp) = runpath else {
-        return false;
-    };
-    let origin = file
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    for raw_dir in rp.split(':') {
-        let dir = if raw_dir.contains("$ORIGIN") || raw_dir.contains("${ORIGIN}") {
-            expand_origin(raw_dir, &origin)
-        } else if raw_dir.starts_with('/') {
-            join_abi_root(abi_root, raw_dir).to_string_lossy().into_owned()
-        } else {
-            continue;
+enum IncomingPath<'a> {
+    Elf(ElfClass),
+    Symlink(&'a str),
+    Other,
+}
+
+impl<'a> TransactionWorld<'a> {
+    fn read(
+        config: &'a NeedCheckConfig,
+        payloads: &'a [PayloadFacts],
+        ld_cache: &'a LdCache,
+    ) -> (Self, Vec<String>) {
+        let mut world = Self {
+            root: &config.abi_root,
+            ld_cache,
+            installed: HashMap::new(),
+            incoming: HashMap::new(),
+            after_classes: RwLock::default(),
+            host_links: RwLock::default(),
+            generated_aliases: HashMap::new(),
         };
-        let candidate = lexical_normalize_abs(&format!("{}/{}", dir.trim_end_matches('/'), soname));
-        let path = PathBuf::from(candidate);
-        if path.exists() && !is_owned_path(&path, owned_abs) {
-            return true;
+        let mut errors = Vec::new();
+        for payload in payloads {
+            for rel in &payload.all_payload_paths {
+                world.incoming.insert(rel.clone(), IncomingPath::Other);
+            }
         }
+        for payload in payloads {
+            for file in &payload.files {
+                world
+                    .incoming
+                    .insert(file.relpath.clone(), IncomingPath::Elf(file.class));
+            }
+            for (rel, target) in &payload.symlink_targets {
+                world
+                    .incoming
+                    .insert(rel.clone(), IncomingPath::Symlink(target));
+            }
+            let pkg = &payload.pkgname;
+            let entry = match db_pkg_dir(&config.abi_localdb, pkg) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                Err(message) => {
+                    errors.push(format!("abi-need-check: {pkg}: {message}"));
+                    continue;
+                }
+            };
+            match fs::read_to_string(entry.join("files")) {
+                Ok(files) => {
+                    for rel in files
+                        .lines()
+                        .filter(|rel| !rel.is_empty() && *rel != "%FILES%" && !rel.ends_with('/'))
+                    {
+                        world.installed.insert(rel.to_string(), pkg.clone());
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "abi-need-check: {pkg}: installed file list is unreadable ({}): {error}",
+                    entry.join("files").display()
+                )),
+            }
+        }
+        // Arch runs ldconfig after library transactions. Recognize the
+        // conventional versioned files it links under their SONAME in the
+        // default directories, including an existing alias to a retiring file.
+        for file in payloads.iter().flat_map(|payload| &payload.files) {
+            let Some((dir, name)) = file.relpath.rsplit_once('/') else {
+                continue;
+            };
+            let Some(soname) = &file.soname else {
+                continue;
+            };
+            if !soname.starts_with("lib")
+                || !soname.contains(".so.")
+                || soname.contains('/')
+                || !name
+                    .strip_prefix(soname)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+                || !default_dirs_for(file.class).contains(&format!("/{dir}").as_str())
+            {
+                continue;
+            }
+            let alias = format!("{dir}/{soname}");
+            if world.incoming.contains_key(&alias) {
+                continue;
+            }
+            let host_alias = join_abi_root(world.root, &alias);
+            let can_link = world.installed.contains_key(&alias)
+                || match fs::symlink_metadata(host_alias) {
+                    Ok(stat) => stat.is_symlink(),
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
+            if can_link {
+                world.generated_aliases.insert(alias, file.class);
+            }
+        }
+        (world, errors)
     }
-    false
+
+    fn search_paths(
+        &self,
+        needed: &str,
+        class: ElfClass,
+        origin: &str,
+        runpath: Option<&str>,
+    ) -> Vec<String> {
+        if needed.contains('/') {
+            let path = expand_origin(needed, &format!("/{}", origin.trim_start_matches('/')));
+            return if path.starts_with('/') {
+                lexical_normalize_rel(path.trim_start_matches('/'))
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        }
+
+        let origin = format!("/{}", origin.trim_matches('/'));
+        let mut paths: Vec<_> = runpath
+            .unwrap_or("")
+            .split(':')
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| expand_origin(dir, &origin))
+            .filter(|dir| dir.starts_with('/'))
+            .map(|dir| format!("{}/{needed}", dir.trim_end_matches('/')))
+            .collect();
+        paths.extend(
+            default_dirs_for(class)
+                .iter()
+                .map(|dir| format!("{dir}/{needed}")),
+        );
+        if let Some(entries) = self.ld_cache.get().by_name.get(needed) {
+            paths.extend(
+                entries
+                    .iter()
+                    .filter(|(tag, _)| (class == ElfClass::X64) == tag.contains("x86-64"))
+                    .map(|(_, path)| path.to_string_lossy().into_owned()),
+            );
+        }
+        paths
+            .iter()
+            .filter_map(|path| lexical_normalize_rel(path.trim_start_matches('/')))
+            .collect()
+    }
+
+    fn before_class(&self, path: &str) -> Option<ElfClass> {
+        self.follow(path, false).0
+    }
+
+    fn after_class(&self, path: &str) -> Option<ElfClass> {
+        if let Ok(cache) = self.after_classes.read() {
+            if let Some(&class) = cache.get(path) {
+                return class;
+            }
+        }
+        let class = self.follow(path, true).0;
+        if let Ok(mut cache) = self.after_classes.write() {
+            cache.insert(path.to_string(), class);
+        }
+        class
+    }
+
+    fn host_link(&self, path: &str) -> Option<String> {
+        if let Ok(cache) = self.host_links.read() {
+            if let Some(target) = cache.get(path) {
+                return target.clone();
+            }
+        }
+        let target = fs::read_link(join_abi_root(self.root, path))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Ok(mut cache) = self.host_links.write() {
+            cache.insert(path.to_string(), target.clone());
+        }
+        target
+    }
+
+    fn follow(&self, path: &str, after: bool) -> (Option<ElfClass>, Option<&str>) {
+        let mut rel = path.to_owned();
+        let mut owner = None;
+        'resolve: for _ in 0..40 {
+            for end in rel
+                .match_indices('/')
+                .map(|(index, _)| index)
+                .chain([rel.len()])
+            {
+                let prefix = &rel[..end];
+                let is_leaf = end == rel.len();
+                let target = if after {
+                    match self.incoming.get(prefix) {
+                        Some(IncomingPath::Elf(class)) if is_leaf => return (Some(*class), owner),
+                        Some(IncomingPath::Elf(_) | IncomingPath::Other) => return (None, owner),
+                        Some(IncomingPath::Symlink(target)) => Some((*target).to_string()),
+                        None if is_leaf && self.generated_aliases.contains_key(prefix) => {
+                            return (self.generated_aliases.get(prefix).copied(), owner);
+                        }
+                        None if self.installed.contains_key(prefix) => return (None, owner),
+                        None => self.host_link(prefix),
+                    }
+                } else {
+                    if let Some(pkg) = self.installed.get(prefix) {
+                        owner = Some(pkg.as_str());
+                    }
+                    self.host_link(prefix)
+                };
+
+                if let Some(target) = target {
+                    let target = if let Some(absolute) = target.strip_prefix('/') {
+                        lexical_normalize_rel(absolute)
+                    } else {
+                        resolve_archive_symlink(prefix, &target)
+                    };
+                    let Some(target) = target else {
+                        return (None, owner);
+                    };
+                    rel = format!("{target}{}", &rel[end..]);
+                    continue 'resolve;
+                }
+            }
+            return (read_file_elf_class(&join_abi_root(self.root, &rel)), owner);
+        }
+        (None, owner)
+    }
 }
 
 fn build_file_owner_map(localdb: &Path) -> HashMap<String, String> {
@@ -1940,106 +2115,28 @@ fn walk_drop_candidates(dir: &Path, out: &mut Vec<PathBuf>) {
 fn run_drop_scan(
     config: &NeedCheckConfig,
     surface: &TxSurface,
-    ld_cache: &LdCache,
-) -> DropScanResult {
-    let mut owned_abs: HashSet<PathBuf> = HashSet::new();
-    let mut dropped_class: BTreeMap<(String, ElfClass), String> = BTreeMap::new();
-    let mut drop_errors: Vec<String> = Vec::new();
+    world: &TransactionWorld<'_>,
+) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut findings = 0usize;
-    let mut missing_stems = BTreeSet::new();
 
-    let mut pkgnames_sorted: Vec<&String> = surface.pkgnames.iter().collect();
-    pkgnames_sorted.sort();
-
-    // Pass 1: collect owned_abs across ALL upgrading packages before calling
-    // post_resolves so a file handed off between two packages in the same
-    // transaction is never misclassified.
-    let mut probes_by_pkg: Vec<(&String, Vec<PathBuf>)> = Vec::new();
-    for pkg in pkgnames_sorted {
-        let entry = match db_pkg_dir(&config.abi_localdb, pkg) {
-            Ok(Some(e)) => e,
-            Ok(None) => continue,
-            Err(msg) => {
-                drop_errors.push(format!("abi-need-check: {pkg}: {msg}"));
-                continue;
-            }
-        };
-        let files_path = entry.join("files");
-        let Ok(files_text) = fs::read_to_string(&files_path) else {
-            drop_errors.push(format!(
-                "abi-need-check: {pkg}: installed file list is unreadable ({}/local/{pkg}-*/files)",
-                config.abi_localdb.display()
-            ));
-            continue;
-        };
-        let mut to_probe = Vec::new();
-        for rel in files_text.lines() {
-            if rel.is_empty() || rel == "%FILES%" {
-                continue;
-            }
-            let abs = join_abi_root(&config.abi_root, rel);
-            let norm = PathBuf::from(lexical_normalize_abs(&abs.to_string_lossy()));
-            let parent_resolved = resolve_parent_path(&norm);
-            owned_abs.insert(parent_resolved);
-            owned_abs.insert(norm);
-            if rel.ends_with('/') || !is_elf_home_rel(rel) {
-                continue;
-            }
-            if abs.is_file() {
-                to_probe.push(abs);
-            }
+    // Skip the consumer census unless a previously loadable path or alias changes.
+    let paths: Vec<_> = world.installed.keys().collect();
+    let changed = parallel_map(&paths, |path| {
+        if let Some(target) = world.host_link(path) {
+            return !matches!(world.incoming.get(*path),
+                Some(IncomingPath::Symlink(next)) if **next == target);
         }
-        probes_by_pkg.push((pkg, to_probe));
-    }
-
-    // Pass 2: probe installed ELFs against the complete owned_abs set.
-    for (pkg, to_probe) in probes_by_pkg {
-        let probed = parallel_map(&to_probe, |path| {
-            if !file_starts_with_elf_magic(path) {
-                return None;
-            }
-            let bytes = fs::read(path).ok()?;
-            let info = dynamic_info(&bytes)?;
-            let son = info.soname?;
-            if son.is_empty() {
-                None
-            } else {
-                Some((son, info.class))
-            }
-        });
-        for item in probed.into_iter().flatten() {
-            let (son, cls) = item;
-            let key = (son.clone(), cls);
-            if dropped_class.contains_key(&key) {
-                continue;
-            }
-            if surface.tx_shipped_class.contains(&key) || surface.tx_ships_any.contains(&son) {
-                continue;
-            }
-            if post_resolves(&son, cls, &owned_abs, ld_cache, &config.abi_root) {
-                continue;
-            }
-            dropped_class.insert(key, pkg.clone());
-        }
-    }
-
-    for err_line in drop_errors {
-        lines.push(err_line);
-        findings += 1;
-    }
-
-    if dropped_class.is_empty() {
-        return DropScanResult {
-            findings,
-            lines,
-            missing_stems,
-        };
+        is_elf_home_rel(path)
+            && world
+                .before_class(path)
+                .is_some_and(|class| world.after_class(path) != Some(class))
+    });
+    if !changed.into_iter().any(|changed| changed) {
+        return lines;
     }
 
     let mut candidates = Vec::new();
     collect_drop_candidates(&config.abi_root, &mut candidates);
-
     let hits_per_file = parallel_map(&candidates, |path| {
         if !file_starts_with_elf_magic(path) {
             return Vec::new();
@@ -2050,39 +2147,37 @@ fn run_drop_scan(
         let Some(info) = dynamic_info(&bytes) else {
             return Vec::new();
         };
+        let Ok(rel) = path.strip_prefix(join_abi_root(&config.abi_root, "")) else {
+            return Vec::new();
+        };
+        let origin = rel.parent().and_then(Path::to_str).unwrap_or("");
         let mut out = Vec::new();
         for needed in info.needed {
-            let key = (needed.clone(), info.class);
-            if !dropped_class.contains_key(&key) {
+            if abi_excluded(&config.exclusions, &needed) {
                 continue;
             }
-            if consumer_resolves(
-                path,
-                info.runpath.as_deref(),
-                &needed,
-                &owned_abs,
-                &config.abi_root,
-            ) {
+            let paths = world.search_paths(&needed, info.class, origin, info.runpath.as_deref());
+            if paths
+                .iter()
+                .any(|p| world.after_class(p) == Some(info.class))
+            {
                 continue;
             }
-            out.push((key, path.clone()));
+            let provider = paths.iter().find_map(|path| {
+                let (class, owner) = world.follow(path, false);
+                owner.filter(|_| class == Some(info.class))
+            });
+            if let Some(provider) = provider {
+                out.push(((needed, provider.to_string()), path.clone()));
+            }
         }
         out
     });
 
-    let hits: Vec<((String, ElfClass), PathBuf)> = hits_per_file.into_iter().flatten().collect();
-    if hits.is_empty() {
-        return DropScanResult {
-            findings,
-            lines,
-            missing_stems,
-        };
-    }
-
     let mut file_owner: Option<HashMap<String, String>> = None;
-    let mut needing: BTreeMap<(String, ElfClass), BTreeSet<String>> = BTreeMap::new();
+    let mut needing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
 
-    for (key, path) in hits {
+    for (key, path) in hits_per_file.into_iter().flatten() {
         let rel = if !config.abi_root.as_os_str().is_empty() {
             path.strip_prefix(&config.abi_root)
                 .ok()
@@ -2108,7 +2203,8 @@ fn run_drop_scan(
                 }
             })
             .or_else(|| {
-                let map = file_owner.get_or_insert_with(|| build_file_owner_map(&config.abi_localdb));
+                let map =
+                    file_owner.get_or_insert_with(|| build_file_owner_map(&config.abi_localdb));
                 rel.as_deref().and_then(|r| map.get(r).cloned())
             });
 
@@ -2124,34 +2220,20 @@ fn run_drop_scan(
                 o
             }
         };
-        if abi_excluded(&config.exclusions, &key.0) {
-            continue;
-        }
         needing.entry(key).or_default().insert(owner);
     }
 
-    for (key, src) in &dropped_class {
-        let Some(owners) = needing.get(key) else {
-            continue;
-        };
-        let owner_list: Vec<&str> = owners.iter().map(|s| s.as_str()).collect();
+    for ((needed, provider), owners) in needing {
+        let owner_list: Vec<&str> = owners.iter().map(String::as_str).collect();
         lines.push(format!(
-            "abi-need-check: {src}: drops {} (installed consumers: {})",
-            key.0,
+            "warning: abi-need-check: {provider}: drops {needed} (installed consumers: {})",
             owner_list.join(", ")
         ));
-        for owner in &owner_list {
-            lines.push(format!("abi-need-check: need-rebuild {owner} {}", key.0));
-            findings += 1;
-            missing_stems.insert(soname_stem_trim(basename(&key.0)).to_string());
+        for owner in owner_list {
+            lines.push(format!("abi-need-check: need-rebuild {owner} {needed}"));
         }
     }
-
-    DropScanResult {
-        findings,
-        lines,
-        missing_stems,
-    }
+    lines
 }
 
 // ── Abort-path attribution ──────────────────────────────────────────────
@@ -2358,11 +2440,7 @@ mod tests {
         // Fatal missing soname + binpkg attribution.
         let bad_pkg = dir.join("bad-1.0-1-x86_64.pkg.tar.zst");
         let bad_bin = elf64_bytes(None, &["libghost.so.9"], None);
-        write_zst_archive(
-            &bad_pkg,
-            "pkgname = bad\n",
-            &[("usr/bin/bad", &bad_bin)],
-        );
+        write_zst_archive(&bad_pkg, "pkgname = bad\n", &[("usr/bin/bad", &bad_bin)]);
         let idx = dir.join("binpkg.jsonl");
         fs::write(
             &idx,
@@ -2394,11 +2472,7 @@ mod tests {
         let dir = temp_dir("optional");
         let pkg = dir.join("optapp-1.0-1-x86_64.pkg.tar.zst");
         let bin = elf64_bytes(None, &["libnonexistentopt.so.7"], None);
-        write_zst_archive(
-            &pkg,
-            "pkgname = optapp\n",
-            &[("usr/bin/optapp", &bin)],
-        );
+        write_zst_archive(&pkg, "pkgname = optapp\n", &[("usr/bin/optapp", &bin)]);
         let cfg = NeedCheckConfig {
             exempt_absent: true,
             factcache_dir: None,

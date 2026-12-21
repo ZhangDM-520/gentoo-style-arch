@@ -59,7 +59,7 @@ Rule numbers are preserved forever: ~190 code comments and contract §L.3 cite t
 | 75 | Single `gsa-cli::style` seam | Resolve colour/width once; paint after `truncate_{middle,end}` |
 | 76 | Installed world bounds expansion | A consumer joins only when one of its outputs is installed (∪ the seeds/planned set); the wave obeys the same rule |
 | 77 | One transaction carries the stock consumer | `--with` archives join the provider's single `pacman -U` and the gate's ONE membership class (`tx_names` ∪ provenance-labelled `with_names`, never a second coverage predicate); their own links are verified (`with-unresolved`), and a refusal standing on out-of-tree names advertises the exact repair it can actually transact |
-| 78 | A transaction does not silently drop a soname | The pre-transaction hook diffs each incoming package's shipped sonames against the installed package's (class-scoped: a 32-bit co-ship never covers a 64-bit drop), then resolves installed consumers of what disappears — minus those resolving it through their own RUNPATH — into `need-rebuild` rows; standing `first`-reason record rows never carry the repair |
+| 78 | A transaction does not silently drop a soname | The pre-transaction hook checks removed links by ELF class and warns with `need-rebuild` for stranded installed consumers. An incoming package's missing required link still fails the hook. Standing `first`-reason record rows never carry the repair |
 
 ## Pitfalls index
 

@@ -10,8 +10,8 @@ set -euo pipefail
 # tools/provides-audit.sh ↔ tests/provides-audit.sh.
 #
 # What is pinned here:
-#   * fatal-only semantics: missing FILE is fatal, missing version pins are
-#     invisible (the owner's loose-scope call, 2026-10-22);
+#   * missing files for incoming packages are fatal; lost links in retained
+#     consumers warn; version pins are outside this check;
 #   * the runtime oracle is the file system: a dangling symlink does NOT
 #     resolve (tk `libtk.so` lesson) and a file needs no provide — and the
 #     file system includes the loader cache: a soname visible only through
@@ -211,9 +211,9 @@ mkdir -p "$tmp/cache"
 tar --zstd -cf "$tmp/cache/pkg-clean-1.0.0-1-any.pkg.tar.zst" -C "$tmp/a" .
 status=0
 out=$(printf 'pkg-clean\npkg-not-downloaded\n' |
-    GSA_ABI_NEED_CHECK_CACHE="$tmp/cache" "$tool" --from-names 2>/dev/null) || status=$?
+    GSA_ABI_NEED_CHECK_CACHE="$tmp/cache" "$tool" --from-names 2>&1) || status=$?
 [[ $status == 0 ]] || fail "--from-names exited $status: $out"
-[[ $out == *'pkg-not-downloaded: skipped'* ]] || fail "unresolvable name not skipped: $out"
+[[ $out == *'pkg-not-downloaded: skipped (no cached archive; transaction coverage incomplete)'* ]] || fail "unresolvable name not skipped: $out"
 [[ $out == *'pkg-clean: clean'* ]] || fail "cached name not scanned: $out"
 
 # ── 6. usage contract ──────────────────────────────────────────────────
@@ -241,7 +241,7 @@ status=0
 err=$(printf 'pkg-broken\n' |
     GSA_ABI_NEED_CHECK_CACHE="$tmp/cache" "$tool" --from-names 2>&1 >/dev/null) || status=$?
 [[ $status == 0 ]] || fail "unextractable cache file aborted (want fail-open), got $status: $err"
-[[ $err == *'pkg-broken-1.0.0-1-any.pkg.tar.zst: skipped (not extractable)'* ]] ||
+[[ $err == *'pkg-broken-1.0.0-1-any.pkg.tar.zst: skipped (not extractable; transaction coverage incomplete)'* ]] ||
     fail "missing fail-open warning: $err"
 
 # newest-wins stays: a stale BROKEN archive must lose to a newer clean one
@@ -249,9 +249,12 @@ mv "$tmp/cache/pkg-broken-1.0.0-1-any.pkg.tar.zst" "$tmp/cache/pkg-clean-0.0.1-1
 touch -d '2000-01-01' "$tmp/cache/pkg-clean-0.0.1-1-any.pkg.tar.zst"
 status=0
 out=$(printf 'pkg-clean\n' |
-    GSA_ABI_NEED_CHECK_CACHE="$tmp/cache" "$tool" --from-names 2>/dev/null) || status=$?
+    GSA_ABI_NEED_CHECK_CACHE="$tmp/cache" "$tool" --from-names 2>"$tmp/ambiguous.err") || status=$?
 [[ $status == 0 ]] || fail "stale archive won newest-wins (want clean), got $status: $out"
 [[ $out == *'pkg-clean: clean'* ]] || fail "stale archive swallowed the scan: $out"
+
+[[ $(<"$tmp/ambiguous.err") == *'warning: abi-need-check: pkg-clean: multiple cached archives; checking pkg-clean-1.0.0-1-any.pkg.tar.zst (pacman supplied no version)'* ]] ||
+    fail "multiple cached archive warning missing: $(<"$tmp/ambiguous.err")"
 
 # fail-open must NOT soften real findings: a cached FATAL archive aborts
 tar --zstd -cf "$tmp/cache/pkg-fatal-1.0.0-1-any.pkg.tar.zst" -C "$tmp/b" .
@@ -344,7 +347,7 @@ compgen -G "$tmp/factcache/*.facts" >/dev/null || fail "fact cache not written"
 sha=$(sha256sum "$tmp/cache/pkg-clean-1.0.0-1-any.pkg.tar.zst")
 sha=${sha%% *}
 {
-    printf '# gsa-abi-need-check facts v3 %s\n' "$sha"
+    printf '# gsa-abi-need-check facts v4 %s\n' "$sha"
     printf 'pkg\x1fpkg-clean\n'
     printf 'file\x1fusr/bin/consumer\x1fELF64\x1f\x1f\x1flibz.so.999\n'
 } >"$tmp/factcache/$sha.facts"
@@ -906,7 +909,7 @@ run out err -- --quiet "$tmp/txo" || status=$?
 # mpv, celluloid and kodi.bin died on a stock `pacman -Syu`). The hook now
 # diffs the incoming sonames against the INSTALLED package's shipped set
 # (the pacman local DB), resolves installed consumers of what it takes
-# away, and refuses with `need-rebuild` rows.
+# away, and warns with `need-rebuild` rows.
 #
 # The synthetic world is a root prefix plus a three-entry local DB: the
 # installed `sndio 1.11.0-1` owns one DSO, three consumers link it, and the
@@ -917,6 +920,9 @@ drop_cache="$tmp/drop-cache"
 drop_bin="$tmp/drop-bin"
 mkdir -p "$drop_root/usr/lib" "$drop_root/usr/bin" "$drop_cache" \
     "$drop_db/local/sndio-1.11.0-1" "$drop_bin"
+cp -L /usr/lib/libc.so.6 "$drop_root/usr/lib/libc.so.6"
+mkdir -p "$drop_root/usr/lib32"
+cp -L /usr/lib32/libc.so.6 "$drop_root/usr/lib32/libc.so.6"
 make_lib "$drop_root/usr/lib" libsndio.so.7 libsndio.so.7
 make_bin "$drop_root/usr/bin" mpv libsndio.so.7
 make_bin "$drop_root/usr/bin" celluloid libsndio.so.7
@@ -946,6 +952,7 @@ case \${1:-} in
 -Qoq)
     case \${2:-} in
     "$drop_root"/usr/bin/mpv) echo mpv ;;
+    "$drop_root"/usr/bin/absolute-drop) echo absolute-drop ;;
     "$drop_root"/usr/bin/celluloid) echo celluloid ;;
     "$drop_root"/usr/lib/kodi/kodi.bin) echo kodi ;;
     "$drop_root"/opt/stockapp/bin/stockapp) echo stockapp ;;
@@ -980,8 +987,8 @@ drop_env=(PATH="$drop_bin:$PATH" GSA_ABI_NEED_CHECK_ROOT="$drop_root"
 # The exact row set the issue's acceptance pins.
 status=0
 out=$(printf 'sndio\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
-[[ $status == 1 ]] || fail "a dropped soname did not refuse (want 1), got $status: $out"
-[[ $out == *'sndio: drops libsndio.so.7 (installed consumers: celluloid, kodi, mpv, stockapp)'* ]] ||
+[[ $status == 0 ]] || fail "a dropped soname blocked the provider upgrade (want 0), got $status: $out"
+[[ $out == *'warning: abi-need-check: sndio: drops libsndio.so.7 (installed consumers: celluloid, kodi, mpv, stockapp)'* ]] ||
     fail "drop row lost or unordered: $out"
 for consumer in mpv celluloid kodi stockapp; do
     [[ $out == *"need-rebuild $consumer libsndio.so.7"* ]] ||
@@ -1009,8 +1016,8 @@ status=0
 out=$(printf 'sndio\n' |
     env "${drop_env[@]}" GSA_ABI_NEED_CHECK_CACHE="$tmp/drop-cache-prov" \
     "$tool" --from-names 2>&1) || status=$?
-[[ $status == 1 ]] ||
-    fail "a versioned provide swallowed the dropped generation (want 1), got $status: $out"
+[[ $status == 0 ]] ||
+    fail "versioned provide case blocked the provider upgrade (want 0), got $status: $out"
 [[ $out == *'need-rebuild mpv libsndio.so.7'* ]] ||
     fail "the dropped generation was not reported beside the provide: $out"
 
@@ -1018,7 +1025,7 @@ out=$(printf 'sndio\n' |
 # `in_tx`, and its own upgrade is what clears it.
 status=0
 out=$(printf 'sndio\nmpv\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
-[[ $status == 1 ]] || fail "uncovered consumers must still refuse (want 1), got $status: $out"
+[[ $status == 0 ]] || fail "uncovered consumers blocked the provider upgrade (want 0), got $status: $out"
 [[ $out != *'need-rebuild mpv '* ]] || fail "a transaction member was named for rebuild: $out"
 [[ $out == *'need-rebuild celluloid libsndio.so.7'* ]] ||
     fail "covered member swallowed the other consumers: $out"
@@ -1086,8 +1093,8 @@ status=0
 out=$(printf 'sndio\nlib32-sndio\n' |
     env "${drop_env[@]}" GSA_ABI_NEED_CHECK_CACHE="$tmp/drop-cache-class" \
     "$tool" --from-names 2>&1) || status=$?
-[[ $status == 1 ]] ||
-    fail "a 32-bit co-ship covered the 64-bit drop (want 1), got $status: $out"
+[[ $status == 0 ]] ||
+    fail "32-bit co-ship case blocked the provider upgrade (want 0), got $status: $out"
 [[ $out == *'need-rebuild mpv libsndio.so.7'* ]] ||
     fail "the 64-bit consumers were covered by a 32-bit ship: $out"
 
@@ -1121,22 +1128,22 @@ chmod +x "$drop_bin2/pacman"
 status=0
 out=$(printf 'sndio\n' |
     env "${drop_env[@]}" PATH="$drop_bin2:$PATH" "$tool" --from-names 2>&1) || status=$?
-[[ $status == 1 ]] || fail "a bundled private copy still refused (want 1), got $status: $out"
+[[ $status == 0 ]] || fail "bundled copy case blocked the provider upgrade (want 0), got $status: $out"
 [[ $out == *'need-rebuild mpv libsndio.so.7'* ]] ||
     fail "the bundled app swallowed the real consumers: $out"
 [[ $out != *'need-rebuild bundled'* && $out != *'need-rebuild /'"$drop_root"'/opt/bundle/bin/bundled'* ]] ||
     fail "a consumer with its own RUNPATH copy was reported: $out"
 rm -rf "$drop_root/opt/bundle" "$drop_bin2"
 
-# A scan whose candidate set is exactly ONE file still resolves it: readelf
-# prints no `File:` marker for a single input, so the chunker writes one
-# (round-3 review 2026-11-20). The provider's own DSO lives outside the
-# scanned roots here, which leaves the consumer as the only candidate.
+# An installed consumer still warns when it is the only scan candidate and
+# the outgoing library lives outside standard library directories.
 single_root="$tmp/single-root"
 single_db="$tmp/single-db"
 mkdir -p "$single_root/var/lib/sndio" "$single_root/usr/bin" "$single_db/local/sndio-1.11.0-1"
+mkdir -p "$single_root/usr/lib"
+cp -L /usr/lib/libc.so.6 "$single_root/usr/lib/libc.so.6"
 make_lib "$single_root/var/lib/sndio" libsndio.so.7 libsndio.so.7
-make_bin "$single_root/usr/bin" only-consumer libsndio.so.7
+make_bin "$single_root/usr/bin" only-consumer libsndio.so.7 '$ORIGIN/../../var/lib/sndio'
 chmod +x "$single_root/usr/bin/only-consumer"
 cat >"$single_db/local/sndio-1.11.0-1/desc" <<'EOF'
 %NAME%
@@ -1151,9 +1158,6 @@ var/
 var/lib/
 var/lib/sndio/
 var/lib/sndio/libsndio.so.7
-usr/
-usr/bin/
-usr/bin/only-consumer
 EOF
 mkdir -p "$tmp/single-new/usr/lib" "$tmp/single-cache" "$tmp/single-bin"
 make_lib "$tmp/single-new/usr/lib" libsndio.so.9 libsndio.so.9
@@ -1179,9 +1183,109 @@ out=$(printf 'sndio\n' |
     GSA_ABI_NEED_CHECK_CACHE="$tmp/single-cache" \
     GSA_ABI_NEED_CHECK_FACTCACHE="$tmp/single-facts" \
     "$tool" --from-names 2>&1) || status=$?
-[[ $status == 1 ]] || fail "a one-candidate scan resolved nothing (want 1), got $status: $out"
+[[ $status == 0 ]] || fail "single-consumer warning blocked the upgrade (want 0), got $status: $out"
 [[ $out == *'need-rebuild only-consumer libsndio.so.7'* ]] ||
     fail "the single-file chunk lost its consumer: $out"
+
+# An exact-path NEEDED fails when the alias goes away even though its target
+# and SONAME survive. The same alias in a second package closes the gap.
+alias_need=/usr/lib/libabsolute-drop-fixture.so
+alias_target=libabsolute-drop-fixture.so.1
+make_lib "$drop_root/usr/lib" "$alias_target" "$alias_target"
+ln -s "$alias_target" "$drop_root$alias_need"
+printf '%s\n' "${alias_need#/}" "usr/lib/$alias_target" >>"$drop_db/local/sndio-1.11.0-1/files"
+make_stub_with_soname "$tmp/drop-absolute-stub.so" "$alias_need"
+make_bin_path "$drop_root/usr/bin" absolute-drop "$tmp/drop-absolute-stub.so" "$alias_need"
+chmod +x "$drop_root/usr/bin/absolute-drop"
+make_lib "$tmp/drop-new/usr/lib" "$alias_target" "$alias_target"
+tar --zstd -cf "$drop_cache/sndio-1.11.0-2-any.pkg.tar.zst" -C "$tmp/drop-new" .
+
+status=0
+out=$(printf 'sndio\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 ]] || fail "an exact-path warning blocked the upgrade: $out"
+[[ $out == *"need-rebuild absolute-drop $alias_need"* ]] || fail "the exact-path alias drop was missed: $out"
+
+ln -s "$alias_target" "$tmp/drop-compat$alias_need"
+tar --zstd -cf "$drop_cache/libsndio-compat-1.11.0-2-any.pkg.tar.zst" -C "$tmp/drop-compat" .
+status=0
+out=$(printf 'sndio\nlibsndio-compat\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 && $out != *'need-rebuild'* ]] ||
+    fail "an exact alias handed off with its target still available produced a warning: $out"
+
+# An already-absent alias is not a regression from this transaction.
+rm "$drop_root$alias_need"
+status=0
+out=$(printf 'sndio\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 && $out != *"$alias_need"* ]] ||
+    fail "already missing alias was reported as a transaction regression: $out"
+ln -s "$alias_target" "$drop_root$alias_need"
+
+# The same lost alias remains fatal for a newly requested consumer.
+mkdir -p "$tmp/drop-incoming/usr/bin"
+cp "$drop_root/usr/bin/absolute-drop" "$tmp/drop-incoming/usr/bin/absolute-drop"
+printf 'pkgname = incoming-drop\npkgver = 1.0-1\narch = any\n' >"$tmp/drop-incoming/.PKGINFO"
+tar --zstd -cf "$drop_cache/incoming-drop-1.0-1-any.pkg.tar.zst" -C "$tmp/drop-incoming" .
+status=0
+out=$(printf 'sndio\nincoming-drop\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 1 ]] || fail "the incoming consumer accepted an alias removed by the transaction: $out"
+[[ $out == *"'absolute-drop' needs '$alias_need'"* ]] ||
+    fail "the incoming consumer's missing alias was not identified: $out"
+
+# An incoming directory symlink can provide an exact-needed library path.
+dir_need=/usr/lib/gsa-dir-alias/libdir-need-fixture.so.1
+make_lib "$tmp/drop-new/usr/lib/gsa-dir-real" libdir-need-fixture.so.1 libdir-need-fixture.so.1
+ln -s gsa-dir-real "$tmp/drop-new/usr/lib/gsa-dir-alias"
+tar --zstd -cf "$drop_cache/sndio-1.11.0-2-any.pkg.tar.zst" -C "$tmp/drop-new" .
+make_stub_with_soname "$tmp/drop-directory-stub.so" "$dir_need"
+make_bin_path "$tmp/drop-directory/usr/bin" directory-consumer "$tmp/drop-directory-stub.so" "$dir_need"
+printf 'pkgname = directory-consumer\npkgver = 1.0-1\narch = any\n' >"$tmp/drop-directory/.PKGINFO"
+tar --zstd -cf "$drop_cache/directory-consumer-1.0-1-any.pkg.tar.zst" -C "$tmp/drop-directory" .
+status=0
+out=$(printf 'sndio\ndirectory-consumer\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 ]] || fail "an incoming directory symlink could not resolve the needed path: $out"
+unlink "$tmp/drop-new/usr/lib/gsa-dir-alias"
+tar --zstd -cf "$drop_cache/sndio-1.11.0-2-any.pkg.tar.zst" -C "$tmp/drop-new" .
+status=0
+out=$(printf 'sndio\ndirectory-consumer\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 1 && $out == *"'directory-consumer' needs '$dir_need'"* ]] ||
+    fail "a library outside the exact directory path covered the removed alias: $out"
+
+# ldconfig regenerates its unowned SONAME symlink in a default directory
+# when the ELF filename changes but the SONAME remains stable.
+regen_name=libregen-fixture.so.1
+make_lib "$drop_root/usr/lib" "$regen_name.0" "$regen_name"
+ln -s "$regen_name.0" "$drop_root/usr/lib/$regen_name"
+printf 'usr/lib/%s\n' "$regen_name.0" >>"$drop_db/local/sndio-1.11.0-1/files"
+make_bin "$drop_root/usr/bin" regen-existing "$regen_name"
+make_bin "$tmp/drop-regen/usr/bin" regen-incoming "$regen_name"
+printf 'pkgname = regen-incoming\npkgver = 1.0-1\narch = any\n' >"$tmp/drop-regen/.PKGINFO"
+tar --zstd -cf "$drop_cache/regen-incoming-1.0-1-any.pkg.tar.zst" -C "$tmp/drop-regen" .
+make_lib "$tmp/drop-new/usr/lib" "$regen_name.1" "$regen_name"
+tar --zstd -cf "$drop_cache/sndio-1.11.0-2-any.pkg.tar.zst" -C "$tmp/drop-new" .
+status=0
+out=$(printf 'sndio\nregen-incoming\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 && $out != *"$regen_name"* ]] ||
+    fail "a regenerated SONAME alias was reported missing: $out"
+
+# A provider-owned regular file at the SONAME path will be removed before
+# ldconfig creates the replacement alias.
+unlink "$drop_root/usr/lib/$regen_name"
+mv "$drop_root/usr/lib/$regen_name.0" "$drop_root/usr/lib/$regen_name"
+printf 'usr/lib/%s\n' "$regen_name" >>"$drop_db/local/sndio-1.11.0-1/files"
+status=0
+out=$(printf 'sndio\nregen-incoming\n' | env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 && $out != *"$regen_name"* ]] ||
+    fail "a retiring file prevented regeneration of its SONAME alias: $out"
+
+# The same generated SONAME should resolve on a fresh installation of
+# both packages, where neither a local DB entry nor a former symlink exists.
+mkdir -p "$tmp/drop-fresh-root/usr/lib" "$tmp/drop-fresh-db/local"
+cp -L /usr/lib/libc.so.6 "$tmp/drop-fresh-root/usr/lib/libc.so.6"
+status=0
+out=$(printf 'sndio\nregen-incoming\n' | env "${drop_env[@]}" \
+    GSA_ABI_NEED_CHECK_ROOT="$tmp/drop-fresh-root" GSA_ABI_NEED_CHECK_LOCALDB="$tmp/drop-fresh-db" \
+    "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 ]] || fail "a fresh install could not resolve the generated SONAME alias: $out"
 
 # The `-U` stand-down covers phase 3 as well: the engine gates its own
 # installs, and a local file install is not a sync transaction.

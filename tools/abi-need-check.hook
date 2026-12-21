@@ -1,12 +1,13 @@
-# 10-gsa-abi-need-check — refuse fatal runtime dependency breakage before it
-# installs.
+# 10-gsa-abi-need-check — check runtime links before a sync transaction.
 #
 # A stock Arch/CachyOS package built against a SONAME set this host has
 # already moved past (icu .78 -> .79, jsoncpp .27 -> .28, …) installs fine
 # and then fails silently on first use — measured 2026-10-22 across 45
 # installed packages. This PreTransaction hook scans the DOWNLOADED payload
 # of every pending install/upgrade and aborts the transaction when a
-# DT_NEEDED soname has no file behind it.
+# required DT_NEEDED soname has no file behind it. A dropped link for a
+# consumer already installed emits a need-rebuild warning and allows the
+# provider upgrade.
 #
 # Deliberately loose (owner's scope call, 2026-10-22): fatal means no FILE
 # resolves the soname — symbol versions, versioned provides and pin drift

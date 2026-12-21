@@ -346,7 +346,8 @@ pub fn swap_drift(input: &QaInput<'_>) -> CheckResult {
 /// every `DT_SONAME` an output ships needs a bare soname provide in its
 /// recipe's committed `.SRCINFO`; `needed` — every `DT_NEEDED` resolves to
 /// (a) a workspace provide, (b) an expected base-system soname, or (c) an
-/// exclusions entry. Without built outputs the check reports `skipped`.
+/// exclusions entry. Missing workspace coverage is shown only in explicit
+/// audits. Without built outputs the check reports `skipped`.
 pub fn abi_closure(input: &QaInput<'_>) -> CheckResult {
     if input.archives.is_empty() {
         return CheckResult::skipped(
@@ -488,7 +489,7 @@ pub fn abi_closure(input: &QaInput<'_>) -> CheckResult {
                 ),
             );
         } else {
-            result = result.with(
+            result = result.with_audit_only(
                 format!("consumer {id} ({member})"),
                 format!(
                     "needs '{soname}' — no workspace provider declares it, it is not an expected base-system lib, and no config/abi-exclusions.conf entry covers it"

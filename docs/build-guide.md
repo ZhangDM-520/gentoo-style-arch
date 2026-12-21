@@ -660,6 +660,14 @@ History, direct log names and saved set members work offline. Catalog
 explicit manifest for full file lints. Catalog pruning uses the configured
 cache and source paths. Inspect its dry run before confirming deletion.
 
+A stock library can satisfy a workspace-built package even when the workspace
+does not declare a provider. Use `gsa -Ma` to audit that coverage. During a
+pacman sync transaction, the ABI hook warns with `need-rebuild <package>
+<soname>` when an installed package will lose a runtime link. The provider
+upgrade can proceed so the affected package can be rebuilt against it. Use
+`gsa -Qr` to inspect remaining broken links on the installed system. A
+required link missing for an incoming package still blocks the transaction.
+
 The `-M` family is engine-state self-healing only — it never touches `/usr` or
 `/var/lib/pacman` (contract §B.7):
 

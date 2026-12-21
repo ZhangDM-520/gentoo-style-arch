@@ -14,7 +14,7 @@ const USAGE: &str = "\
 Usage: abi-need-check [--quiet] [<archive-or-pkgdir>...]
        abi-need-check [--quiet] --from-names
 
-Exit status: 0 clean, 1 fatal findings, 2 usage or environment error.
+Exit status: 0 clean or warnings only, 1 fatal findings, 2 usage or environment error.
 --quiet suppresses the clean lines; findings are always printed.
 ";
 

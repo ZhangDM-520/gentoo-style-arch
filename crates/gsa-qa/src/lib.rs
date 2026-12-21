@@ -141,6 +141,7 @@ pub struct Finding {
     pub check: &'static str,
     pub subject: String,
     pub detail: String,
+    audit_only: bool,
 }
 
 impl Finding {
@@ -183,6 +184,18 @@ impl CheckResult {
             check: "",
             subject: subject.into(),
             detail: detail.into(),
+            audit_only: false,
+        });
+        self
+    }
+
+    /// Accumulate a finding reserved for explicit audits and check probes.
+    fn with_audit_only(mut self, subject: impl Into<String>, detail: impl Into<String>) -> Self {
+        self.findings.push(Finding {
+            check: "",
+            subject: subject.into(),
+            detail: detail.into(),
+            audit_only: true,
         });
         self
     }

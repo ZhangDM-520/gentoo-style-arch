@@ -279,7 +279,7 @@ fn recipe_contract(root: &std::path::Path) -> Vec<(String, String)> {
                                 installed: &installed,
                                 exclusions: &workspace.exclusions,
                             };
-                            for finding in gsa_qa::report::report_findings(&input) {
+                            for finding in gsa_qa::report::audit_findings(&input) {
                                 rows.push((
                                     format!("{}: {}", finding.check, finding.subject),
                                     finding.detail.clone(),
