@@ -1914,7 +1914,14 @@ pub fn run(
                             "prefetch {}: {} — the lane will retry at build time",
                             warning.pkg, warning.reason
                         );
-                        let _ = writeln!(ctx.err, "warning: {message}");
+                        let _ = writeln!(
+                            ctx.err,
+                            "{}",
+                            gsa_model::diagnostic::line(
+                                gsa_model::diagnostic::Severity::Warning,
+                                &message,
+                            )
+                        );
                         ctx.emit(&SupEvent::PrefetchWarning(message));
                     }
                 }

@@ -6,6 +6,7 @@
 //! (`never-started dry-run` — an additive reason key, allowed without a
 //! format bump), and the continuation restates the run to do for real.
 
+use crate::output::{legacy, Line};
 use gsa_model::{
     Continuation, DecisionRow, OutcomeRow, PlanAction, PlanRow, RecipeId, RowStatus, RunRecord,
 };
@@ -33,14 +34,9 @@ pub fn finish_run_record(
     let mut notes = Vec::new();
     let result = gsa_state::StateRoot::open(state_dir)
         .and_then(|root| gsa_state::RunHistory::append(&root, record, &mut notes));
-    if !notes.is_empty() {
-        let _ = err.write_all(&notes);
-    }
+    crate::output::write_diagnostics(err, &notes);
     if let Err(error) = result {
-        let _ = writeln!(
-            err,
-            "error: run history not persisted: {error} — this run is absent from 'gsa -Mh' and from continuation lookup (check --state-dir)"
-        );
+        let _ = writeln!(err, "{}", legacy(Line::Error, "error: ", format!("run history not persisted: {error} — this run is absent from 'gsa -Mh' and from continuation lookup (check --state-dir)")));
     }
 }
 

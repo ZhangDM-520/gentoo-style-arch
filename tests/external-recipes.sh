@@ -385,7 +385,7 @@ root_run() {
     /usr/bin/sudo -n env "PATH=$PATH" "GSA_FAKE_EXTERNAL_ROOT=$fixture" \
         "XDG_CACHE_HOME=$XDG_CACHE_HOME" "XDG_STATE_HOME=$XDG_STATE_HOME" \
         "GSA_STATE_DIR=$GSA_STATE_DIR" "GSA_BUILD_DIR=$GSA_BUILD_DIR" "GSA_CONF=$GSA_CONF" \
-        GSA_BUILD_HISTORY=off "$engine" "$@"
+        "CI=${GSA_FIXTURE_CI:-}" GSA_BUILD_HISTORY=off "$engine" "$@"
 }
 # -Sy works even when recipe configuration cannot be read.
 printf 'invalid_config_key = yes\n' >"$fixture/unusable-gsa.conf"
@@ -869,6 +869,16 @@ printf '#!/bin/bash\ncat\n' >"$fixture/bin/less"
 (
     export -f root_run
     export fixture engine link_pin
+    rc=0
+    GSA_FIXTURE_CI=1 TERM=xterm SHELL=/bin/bash timeout 30 script -qec \
+        'root_run -Sf --leaf --config "$fixture/pacman.conf" --no-build-dir-prompt --no-prefetch --color=always --aur-pin "external-links=$link_pin" external-links' \
+        /dev/null </dev/null >"$fixture/links-ci" || rc=$?
+    [[ $rc == 3 ]] || fail "$(cat "$fixture/links-ci")"
+    check_inspection "$fixture/links-ci"
+    grep -Fq $'\e[1;33mwarning: suspicious recipe archive' "$fixture/links-ci" ||
+        fail "noninteractive human archive review lacks a bold warning: $(cat "$fixture/links-ci")"
+    assert_absent 'Proceed with this recipe archive' "$fixture/links-ci"
+
     for answer in '' y; do
         rc=0
         printf '%s\n' "$answer" | TERM=xterm SHELL=/bin/bash timeout 30 script -qec \

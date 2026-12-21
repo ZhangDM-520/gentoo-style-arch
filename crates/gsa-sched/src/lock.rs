@@ -21,6 +21,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use gsa_model::diagnostic::{self, Severity};
 use gsa_model::state_gate::{gate_open_with_kind, GateFailure};
 pub use gsa_model::state_gate::{
     open_state_append, open_state_append_nofollow, open_state_file_with_uid, quarantine_foreign,
@@ -577,8 +578,8 @@ pub fn sweep_orphans(state_dir: &Path, current_run: &str, err: &mut dyn Write) {
             }
             let _ = writeln!(
                 err,
-                "note: run {name} died before it recorded itself; its lane markers are kept under runs/{name} (gsa -Mh reports it, gsa -Mh --prune retires it)"
-            );
+                "{}", diagnostic::line(Severity::Note, &format!("run {name} died before it recorded itself; its lane markers are kept under runs/{name} (gsa -Mh reports it, gsa -Mh --prune retires it)"
+            )));
         } else if !own_run {
             let _ = std::fs::remove_dir(entry.path()); // only when empty
         }
@@ -632,7 +633,11 @@ fn reap_dead_run_lanes(state_dir: &Path, err: &mut dyn Write) {
         if ppid == 1 || ppid == 0 {
             let _ = writeln!(
                 err,
-                "note: sweeping orphan lane process {pid} (process group {pgid})"
+                "{}",
+                diagnostic::line(
+                    Severity::Note,
+                    &format!("sweeping orphan lane process {pid} (process group {pgid})")
+                )
             );
             send_signal(-pgid, SIGKILL);
         }
@@ -695,13 +700,18 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (db_path, fallback) = match pacman_db_path() {
         Ok(resolved) => resolved,
         Err(message) => {
-            let _ = writeln!(err, "gsa: cannot resolve pacman's DBPath: {message}");
+            let message = format!("cannot resolve pacman's DBPath: {message}");
+            let _ = writeln!(
+                err,
+                "{}",
+                diagnostic::render(Severity::Error, &message, &format!("gsa: {message}"))
+            );
             let _ = writeln!(out, "db-path: unresolved");
             return 1;
         }
     };
     if let Some(note) = fallback {
-        let _ = writeln!(err, "note: {note}");
+        let _ = writeln!(err, "{}", diagnostic::line(Severity::Note, &note));
         let _ = writeln!(
             out,
             "db-path: {} (fallback: pacman-conf is missing — not established)",
@@ -719,7 +729,12 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 0;
         }
         Err(error) => {
-            let _ = writeln!(err, "gsa: cannot stat {}: {error}", lock_path.display());
+            let message = format!("cannot stat {}: {error}", lock_path.display());
+            let _ = writeln!(
+                err,
+                "{}",
+                diagnostic::render(Severity::Error, &message, &format!("gsa: {message}"))
+            );
             let _ = writeln!(out, "status: unreadable");
             return 1;
         }
@@ -728,7 +743,12 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // and a refused run lock are identified by one piece of evidence.
     let holders = fd_holders(meta.ino(), meta.dev());
     if let Some(error) = &holders.proc_unreadable {
-        let _ = writeln!(err, "gsa: cannot read /proc: {error}");
+        let message = format!("cannot read /proc: {error}");
+        let _ = writeln!(
+            err,
+            "{}",
+            diagnostic::render(Severity::Error, &message, &format!("gsa: {message}"))
+        );
     }
     let skipped_fds = holders.skipped;
     let proc_unreadable = holders.proc_unreadable.is_some();
@@ -747,8 +767,8 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     } else if skipped_fds > 0 {
         let _ = writeln!(
             err,
-            "note: skipped {skipped_fds} unreadable /proc/*/fd entries (not privileged to inspect foreign processes)"
-        );
+            "{}", diagnostic::line(Severity::Note, &format!("skipped {skipped_fds} unreadable /proc/*/fd entries (not privileged to inspect foreign processes)"
+        )));
         let _ = writeln!(
             out,
             "status: present-idle (no visible open holder; {skipped_fds} foreign /proc/*/fd skipped)"
@@ -758,7 +778,11 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(out, "status: present-idle (no open holder)");
         0
     };
-    let _ = writeln!(err, "note: db.lck is never deleted by gsa");
+    let _ = writeln!(
+        err,
+        "{}",
+        diagnostic::line(Severity::Note, "db.lck is never deleted by gsa")
+    );
     rc
 }
 
@@ -771,7 +795,12 @@ fn run_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let state_dir = match gsa_model::config::resolve_state_dir(None) {
         Ok(dir) => dir,
         Err(message) => {
-            let _ = writeln!(err, "gsa: cannot resolve the state root: {message}");
+            let message = format!("cannot resolve the state root: {message}");
+            let _ = writeln!(
+                err,
+                "{}",
+                diagnostic::render(Severity::Error, &message, &format!("gsa: {message}"))
+            );
             let _ = writeln!(out, "run-lock: unresolved");
             return 1;
         }
@@ -789,12 +818,27 @@ fn run_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 let _ = writeln!(out, "run-holder: none recorded");
             }
         }
-        let _ = writeln!(err, "note: {}", diagnosis.describe());
-        let _ = writeln!(err, "note: to clear it: {}", diagnosis.remedy(&path));
+        let _ = writeln!(
+            err,
+            "{}",
+            diagnostic::line(Severity::Note, &diagnosis.describe())
+        );
+        let _ = writeln!(
+            err,
+            "{}",
+            diagnostic::line(
+                Severity::Note,
+                &format!("to clear it: {}", diagnosis.remedy(&path))
+            )
+        );
     }
     let _ = writeln!(
         err,
-        "note: the run lock is never deleted by gsa while it is held"
+        "{}",
+        diagnostic::line(
+            Severity::Note,
+            "the run lock is never deleted by gsa while it is held"
+        )
     );
     0
 }

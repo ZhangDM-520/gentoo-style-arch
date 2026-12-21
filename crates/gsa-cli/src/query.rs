@@ -12,6 +12,7 @@
 //! `.PKGINFO`, and `--local-db-check` prints `<kind> <name> <detail…>`
 //! findings that NAME the offender.
 
+use crate::output::{legacy, Line};
 use std::io::Write;
 use std::path::Path;
 
@@ -273,7 +274,7 @@ fn run_local_db_check_inner(
         "runs" => match gsa_state::RunHistory::read(&root) {
             Ok((records, corrupt)) => {
                 for line in &corrupt {
-                    let _ = writeln!(err, "note: {}", line.render());
+                    let _ = writeln!(err, "{}", legacy(Line::Note, "note: ", line.render()));
                 }
                 for record in &records {
                     let _ = write!(out, "{}", record.render_machine());
@@ -371,7 +372,7 @@ pub fn query_abi(
     let subs = gsa_abi::Subscriptions::load(&gsa_abi::subscriptions_path(root.path()))
         .map_err(|e| e.to_string())?;
     for line in &subs.corrupt {
-        let _ = writeln!(err, "note: {line}");
+        let _ = writeln!(err, "{}", legacy(Line::Note, "note: ", line));
     }
     // Installed truth, for the one honesty claim this report owes: `-Qa`
     // reports the RECIPE's derived token, and a reader could take it for the
@@ -402,7 +403,15 @@ pub fn query_abi(
             Some(archive) => match gsa_abi::token_for_archive(&archive, rev) {
                 Ok(token) => (token, "archive"),
                 Err(error) => {
-                    let _ = writeln!(err, "note: {id}: archive unreadable ({error})");
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(
+                            Line::Note,
+                            "note: ",
+                            format!("{id}: archive unreadable ({error})")
+                        )
+                    );
                     (gsa_abi::token_declared(declared, rev), "declared")
                 }
             },
@@ -559,7 +568,7 @@ pub fn query_revdep(
     let (report, corrupt) =
         gsa_abi::revdep_report_with_state(&view, root.path()).map_err(|e| e.to_string())?;
     for line in corrupt {
-        let _ = writeln!(err, "note: {line}");
+        let _ = writeln!(err, "{}", legacy(Line::Note, "note: ", line));
     }
     if !crate::output::is_human() {
         for row in gsa_abi::render_revdep(&report) {

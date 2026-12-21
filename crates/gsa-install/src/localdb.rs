@@ -173,7 +173,9 @@ impl LocalDb {
                 Ok(text) => text,
                 Err(e) => {
                     let note = format!("{}: {e}", dir.display());
-                    eprintln!("note: skipping unreadable local-DB entry {note}");
+                    gsa_model::diagnostic::note(&format!(
+                        "skipping unreadable local-DB entry {note}"
+                    ));
                     db.unreadable.push(note);
                     continue;
                 }
@@ -183,7 +185,7 @@ impl LocalDb {
                 (first(&sections, "NAME"), first(&sections, "VERSION"))
             else {
                 let note = format!("{}: missing %NAME%/%VERSION%", dir.display());
-                eprintln!("note: skipping malformed local-DB entry ({note})");
+                gsa_model::diagnostic::note(&format!("skipping malformed local-DB entry ({note})"));
                 db.unreadable.push(note);
                 continue;
             };
@@ -204,7 +206,7 @@ impl LocalDb {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     let note = format!("{}/files: {e}", dir.display());
-                    eprintln!("note: unreadable local-DB file list {note}");
+                    gsa_model::diagnostic::note(&format!("unreadable local-DB file list {note}"));
                     db.unreadable.push(note);
                 }
             }

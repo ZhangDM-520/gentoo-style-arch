@@ -1,5 +1,6 @@
 //! Remote catalog decoding and the unprivileged completion cache.
 
+use crate::output::{legacy, Line};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -245,7 +246,15 @@ pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
 pub(crate) fn for_report(url: &str, err: &mut dyn Write) -> Option<Catalog> {
     let (catalog, fresh) = advisory(url)?;
     if !fresh {
-        let _ = writeln!(err, "warning: refresh failed, using stale recipe catalog");
+        let _ = writeln!(
+            err,
+            "{}",
+            legacy(
+                Line::Warning,
+                "warning: ",
+                "refresh failed, using stale recipe catalog"
+            )
+        );
     }
     Some(catalog)
 }
@@ -475,6 +484,8 @@ struct StageRequest {
     #[serde(default)]
     interactive: bool,
     #[serde(default)]
+    human: bool,
+    #[serde(default)]
     color: bool,
     bundles: BTreeMap<String, Entry>,
     publication: Option<Publication>,
@@ -512,10 +523,33 @@ pub(crate) fn load_for_build(url: &str) -> Result<Catalog, String> {
         .output()
         .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        let message = if crate::output::is_human() {
+            message.strip_prefix("gsa: ").unwrap_or(message)
+        } else {
+            message
+        };
+        return Err(message.to_string());
     }
     if !output.stderr.is_empty() {
-        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        for line in String::from_utf8_lossy(&output.stderr).split_inclusive('\n') {
+            if let Some(message) = line.strip_prefix("gsa: replaying pinned catalog ") {
+                let (text, newline) = message
+                    .strip_suffix('\n')
+                    .map_or((message, ""), |text| (text, "\n"));
+                eprint!(
+                    "{}{newline}",
+                    legacy(
+                        Line::Note,
+                        "gsa: ",
+                        format!("replaying pinned catalog {text}")
+                    )
+                );
+            } else {
+                eprint!("{line}");
+            }
+        }
     }
     let mut catalog = decode(&output.stdout).ok_or("invalid recipe catalog")?;
     catalog.origin = Some(url.to_owned());
@@ -617,7 +651,8 @@ pub(crate) fn stage(
     let request = StageRequest {
         dialog: true,
         interactive,
-        color: interactive && crate::style::enabled(),
+        human: crate::output::is_human(),
+        color: crate::style::enabled(),
         bundles,
         publication: catalog.and_then(|catalog| {
             Some(Publication {
@@ -709,6 +744,7 @@ fn read_frame(input: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
 
 pub(super) struct Review<'a> {
     pub interactive: bool,
+    pub human: bool,
     pub color: bool,
     out: &'a mut dyn Write,
 }
@@ -731,7 +767,8 @@ pub(crate) fn stage_from_stdin(out: &mut dyn Write) -> Result<(), String> {
     let dialog = request.dialog;
     let mut review = Review {
         interactive: dialog && request.interactive,
-        color: dialog && request.color,
+        human: dialog && request.human,
+        color: dialog && request.human && request.color,
         out,
     };
     match prepare_stage(request, &mut review) {
@@ -1014,8 +1051,15 @@ impl Catalog {
             let Some(entry) = entries.get(owner.recipe.as_str()) else {
                 let _ = writeln!(
                     err,
-                    "gsa: {}: recipe {} is absent from the catalog",
-                    owner.name, owner.recipe
+                    "{}",
+                    legacy(
+                        Line::Warning,
+                        "gsa: ",
+                        format!(
+                            "{}: recipe {} is absent from the catalog",
+                            owner.name, owner.recipe
+                        )
+                    )
                 );
                 continue;
             };
@@ -1025,8 +1069,15 @@ impl Catalog {
             if !entry.metadata.srcinfo.outputs.contains_key(&owner.name) {
                 let _ = writeln!(
                     err,
-                    "gsa: {}: catalog recipe {} no longer produces this output",
-                    owner.name, owner.recipe
+                    "{}",
+                    legacy(
+                        Line::Warning,
+                        "gsa: ",
+                        format!(
+                            "{}: catalog recipe {} no longer produces this output",
+                            owner.name, owner.recipe
+                        )
+                    )
                 );
                 continue;
             }
@@ -1065,14 +1116,22 @@ impl Catalog {
                 Ok(Some(reason)) => {
                     let _ = writeln!(
                         err,
-                        "gsa: rebuild {} for {}: {reason}",
-                        owner.recipe, owner.name
+                        "{}",
+                        legacy(
+                            Line::Note,
+                            "gsa: ",
+                            format!("rebuild {} for {}: {reason}", owner.recipe, owner.name)
+                        )
                     );
                     targets.insert(owner.recipe);
                 }
                 Ok(None) => {}
                 Err(reason) => {
-                    let _ = writeln!(err, "gsa: {}: {reason}", owner.name);
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(Line::Warning, "gsa: ", format!("{}: {reason}", owner.name))
+                    );
                 }
             }
         }
@@ -1248,14 +1307,22 @@ pub(crate) fn local_rebuild_targets(
             Ok(Some(reason)) => {
                 let _ = writeln!(
                     err,
-                    "gsa: rebuild {} for {}: {reason}",
-                    owner.recipe, owner.name
+                    "{}",
+                    legacy(
+                        Line::Note,
+                        "gsa: ",
+                        format!("rebuild {} for {}: {reason}", owner.recipe, owner.name)
+                    )
                 );
                 targets.insert(owner.recipe);
             }
             Ok(None) => {}
             Err(reason) => {
-                let _ = writeln!(err, "gsa: {}: {reason}", owner.name);
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(Line::Warning, "gsa: ", format!("{}: {reason}", owner.name))
+                );
             }
         }
     }

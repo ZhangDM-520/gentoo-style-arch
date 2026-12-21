@@ -16,6 +16,7 @@
 //!   the fail-closed read discipline (rule 71) deliberately does not apply:
 //!   nothing here decides anything. See `docs/gsa-contract.md` §D.1.
 
+use crate::output::{legacy, Line};
 use std::io::Write;
 
 use crate::args::{flag_spec, parse, Family, ACTIONS, FLAGS};
@@ -523,14 +524,24 @@ pub fn print_wrapper(shell: &str, out: &mut dyn Write, err: &mut dyn Write) -> i
         "" => {
             let _ = writeln!(
                 err,
-                "gsa: --print-completion: missing shell (fish|bash|zsh)"
+                "{}",
+                legacy(
+                    Line::Error,
+                    "gsa: ",
+                    "--print-completion: missing shell (fish|bash|zsh)"
+                )
             );
             return crate::RC_USAGE;
         }
         other => {
             let _ = writeln!(
                 err,
-                "gsa: --print-completion: unknown shell '{other}' (fish|bash|zsh)"
+                "{}",
+                legacy(
+                    Line::Error,
+                    "gsa: ",
+                    format!("--print-completion: unknown shell '{other}' (fish|bash|zsh)")
+                )
             );
             return crate::RC_USAGE;
         }

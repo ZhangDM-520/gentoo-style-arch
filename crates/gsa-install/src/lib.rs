@@ -524,10 +524,9 @@ pub fn consume_repair_marker(state_dir: &Path, marker_key: &str) {
     let marker = state_dir.join("abi-repair").join(marker_key);
     if marker.exists() {
         if let Err(error) = std::fs::remove_file(&marker) {
-            eprintln!(
-                "note: abi-repair marker {} could not be consumed after install: {error} (the read side will mark {marker_key} for rebuild again)",
+            gsa_model::diagnostic::note(&format!("abi-repair marker {} could not be consumed after install: {error} (the read side will mark {marker_key} for rebuild again)",
                 marker.display()
-            );
+            ));
         }
     }
 }
@@ -1580,10 +1579,9 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                     let hint = upgrade.hint;
                     match hint {
                         gates::StockHint::Verified => {
-                            eprintln!(
-                                "note: stock upgrade available: {} {} -> {} (cached; --with {} adds it to this transaction)",
+                            gsa_model::diagnostic::note(&format!("stock upgrade available: {} {} -> {} (cached; --with {} adds it to this transaction)",
                                 upgrade.name, upgrade.installed, upgrade.repo, upgrade.name
-                            );
+                            ));
                             let reason = format!(
                                 "abi-stock-upgrade {} {} {}",
                                 upgrade.name, upgrade.installed, upgrade.repo
@@ -1600,15 +1598,13 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                         // without promising the member. Advising a `--with`
                         // the gate rejects is the one thing the hint may
                         // never do.
-                        gates::StockHint::CachedUnfit => eprintln!(
-                            "note: stock upgrade available: {} {} -> {} (the cached archive does not fit this transaction — --with would refuse it)",
+                        gates::StockHint::CachedUnfit => gsa_model::diagnostic::note(&format!("stock upgrade available: {} {} -> {} (the cached archive does not fit this transaction — --with would refuse it)",
                             upgrade.name, upgrade.installed, upgrade.repo
-                        ),
+                        )),
                         // Nothing cached: `--with` downloads and verifies.
-                        gates::StockHint::Absent => eprintln!(
-                            "note: stock upgrade available: {} {} -> {} (not cached; --with {} downloads and verifies it)",
+                        gates::StockHint::Absent => gsa_model::diagnostic::note(&format!("stock upgrade available: {} {} -> {} (not cached; --with {} downloads and verifies it)",
                             upgrade.name, upgrade.installed, upgrade.repo, upgrade.name
-                        ),
+                        )),
                     }
                     // Only a name `--with` can actually transact is offered:
                     // a cached-but-unfit archive would be refused.
@@ -1619,10 +1615,10 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                     }
                 }
                 if !names.is_empty() {
-                    eprintln!(
-                        "note: transact the stock upgrades with --with {}",
+                    gsa_model::diagnostic::note(&format!(
+                        "transact the stock upgrades with --with {}",
                         names.join(" ")
-                    );
+                    ));
                 }
             }
         }
@@ -1740,10 +1736,9 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
             registered = Some((conf, report.added, install_names, keep_names));
         }
     } else if !accepted.is_empty() {
-        eprintln!(
-            "warning: IgnorePkg registration skipped (--no-register-ignorepkg) — {} archive name(s) were NOT added to the pacman.conf closure",
+        gsa_model::diagnostic::warning(&format!("IgnorePkg registration skipped (--no-register-ignorepkg) — {} archive name(s) were NOT added to the pacman.conf closure",
             accepted.len()
-        );
+        ));
     }
 
     let mut install_archives: Vec<PathBuf> = plan
@@ -1806,17 +1801,15 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                     &rollback,
                     &db_root,
                 ) {
-                    Ok(pruned) => eprintln!(
-                        "note: rolled back IgnorePkg registration of {} name(s) never installed ({})",
+                    Ok(pruned) => gsa_model::diagnostic::note(&format!("rolled back IgnorePkg registration of {} name(s) never installed ({})",
                         pruned.removed.len(),
                         pruned.removed.join(", ")
-                    ),
-                    Err(error) => eprintln!(
-                        "warning: IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
+                    )),
+                    Err(error) => gsa_model::diagnostic::warning(&format!("IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
                         conf.display(),
                         rollback.join(", "),
                         conf.display()
-                    ),
+                    )),
                 }
             }
         }
@@ -1862,9 +1855,8 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                 &group.candidate.archive,
                 &db,
             ) {
-                eprintln!(
-                    "note: subscription record failed for {recipe_id}: {error} (wave planning will fail toward whole-closure)"
-                );
+                gsa_model::diagnostic::note(&format!("subscription record failed for {recipe_id}: {error} (wave planning will fail toward whole-closure)"
+                ));
             }
         }
     }

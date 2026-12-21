@@ -12,7 +12,7 @@ use gsa_model::{Decision, Group, RecipeId, RowStatus, RunRecord};
 use gsa_recipe::{MetaSource, RecipeMeta, SourceKind};
 use gsa_sched::supervisor::SupEvent;
 
-use crate::output::{self, kv_line, squash, Level};
+use crate::output::{self, human_line, kv_line, squash, Level, Line};
 use crate::select::{Ctx, SelectError};
 use crate::style::{self, Role};
 
@@ -128,13 +128,13 @@ fn wrap_at(text: &str, start_column: usize, width: usize, indent: usize) -> Stri
 /// A row's STATE as one role — the streaming event and the run summary ask
 /// the same question, so they cannot disagree (rule 75). The word and glyph
 /// stay in the text: colour is the second cue, never the first.
-fn row_role(status: RowStatus) -> Role {
+fn outcome_line(status: RowStatus, text: &str) -> String {
     match status {
-        RowStatus::Succeeded => Role::Ok,
-        RowStatus::Failed => Role::Fail,
-        RowStatus::Parked | RowStatus::Interrupted => Role::Warn,
-        RowStatus::Deferred => Role::Accent,
-        RowStatus::NeverStarted => Role::Dim,
+        RowStatus::Failed => human_line(Line::Error, text),
+        RowStatus::Deferred | RowStatus::Interrupted | RowStatus::Parked => {
+            human_line(Line::Warning, text)
+        }
+        RowStatus::NeverStarted | RowStatus::Succeeded => text.to_owned(),
     }
 }
 
@@ -628,17 +628,19 @@ pub fn render_plan_prose(
             style::styled(Role::Bold, listed.len().to_string())
         ));
         if leaf {
-            out.push_str(&style::styled(
-                Role::Dim,
-                "· leaf selection: no consumer expansion (--leaf)\n",
+            out.push_str(&human_line(
+                Line::Note,
+                "leaf selection: no consumer expansion (--leaf)",
             ));
+            out.push('\n');
         } else if expansion_added > 0 {
-            out.push_str(&style::styled(
-                Role::Dim,
-                format!(
-                    "· consumer expansion added {expansion_added} of the {closure_size} selected packages (--leaf builds only what you named)\n"
+            out.push_str(&human_line(
+                Line::Note,
+                &format!(
+                    "consumer expansion added {expansion_added} of the {closure_size} selected packages (--leaf builds only what you named)"
                 ),
             ));
+            out.push('\n');
         }
     } else {
         out.push_str(&kv_line(
@@ -686,7 +688,7 @@ pub fn render_plan_prose(
 /// machine mode restates it as leveled kv — same numbers, both worlds).
 pub fn parallelism_line(budget: &gsa_sched::budget::Budget) -> String {
     if output::is_human() {
-        return format!("{}\n", budget.parallelism_line());
+        return format!("{}\n", human_line(Line::Note, &budget.parallelism_line()));
     }
     format!(
         "{}\n",
@@ -743,14 +745,12 @@ fn archive_glyph(decision: Decision) -> &'static str {
 }
 
 fn render_event_human(event: &SupEvent, pkg: &dyn Fn(usize) -> String) -> String {
-    // The words and glyphs are the contract; the role is a SECOND cue, so a
-    // piped, colour-blind or `NO_COLOR` reader loses nothing.
-    let (line, role) = match event {
+    let line = match event {
         SupEvent::Started { index, jobs, core } => {
             let core = if *core { " (core)" } else { "" };
-            (
-                format!("→ started {}{core} -j{jobs}", pkg(*index)),
-                Role::Info,
+            human_line(
+                Line::Step,
+                &format!("Building {}{core} -j{jobs}", pkg(*index)),
             )
         }
         SupEvent::Finished { index, row } => {
@@ -775,40 +775,42 @@ fn render_event_human(event: &SupEvent, pkg: &dyn Fn(usize) -> String) -> String
                     format!("⚠ {}: interrupted (rc {rc}, {dur}, {})", row.pkg, row.reason)
                 }
             };
-            (line, row_role(row.status))
+            outcome_line(row.status, &line)
         }
-        SupEvent::Parked { index, reason } => {
-            (format!("⚠ {}: parked ({reason})", pkg(*index)), Role::Warn)
+        SupEvent::Parked { index, reason } => human_line(
+            Line::Warning,
+            &format!("⚠ {}: parked ({reason})", pkg(*index)),
+        ),
+        SupEvent::Signal(sig) => human_line(
+            Line::Warning,
+            &format!("⚠ signal received ({sig}) — the run is winding down"),
+        ),
+        SupEvent::Teardown(reason) => human_line(Line::Warning, &format!("⚠ teardown: {reason}")),
+        SupEvent::Diagnostic(message) => human_line(Line::Note, message),
+        SupEvent::Archive(announcement) => {
+            let kind = match announcement.decision {
+                Decision::Install => Line::Step,
+                Decision::Skip | Decision::Noop => Line::Note,
+                Decision::Parked => Line::Warning,
+                Decision::Refuse => Line::Error,
+            };
+            human_line(
+                kind,
+                &format!(
+                    "{} {}",
+                    archive_glyph(announcement.decision),
+                    announcement.describe()
+                ),
+            )
         }
-        SupEvent::Signal(sig) => (
-            format!("⚠ signal received ({sig}) — the run is winding down"),
-            Role::Warn,
-        ),
-        SupEvent::Teardown(reason) => (format!("⚠ teardown: {reason}"), Role::Warn),
-        SupEvent::Diagnostic(message) => (format!("· {message}"), Role::Dim),
-        // An install announcement names a real state change (`install`) or a
-        // deliberate stand-down (`skip`) — never a dim aside, because it is
-        // the answer to "did this run touch /usr?".
-        SupEvent::Archive(announcement) => (
-            format!(
-                "{} {}",
-                archive_glyph(announcement.decision),
-                announcement.describe()
-            ),
-            match announcement.decision {
-                Decision::Install => Role::Ok,
-                Decision::Skip => Role::Dim,
-                _ => Role::Warn,
-            },
-        ),
-        SupEvent::PrefetchWarning(message) => (format!("⚠ {message}"), Role::Warn),
+        SupEvent::PrefetchWarning(message) => human_line(Line::Warning, &format!("⚠ {message}")),
         // A view heartbeat, never a message (the TTY dashboard redraws on
         // it) — it renders empty in BOTH vocabularies.
         SupEvent::Tick | SupEvent::Activated { .. } | SupEvent::Reopened { .. } => {
             return String::new()
         }
     };
-    format!("{}\n", style::paint(role, &line))
+    format!("{line}\n")
 }
 
 /// A parked row's `action` (§H.3): the action IS the park's reason, so a
@@ -929,12 +931,17 @@ pub fn render_prefetch_notes(warnings: &[gsa_fetch::verdict::FetchResult]) -> St
     }
     let mut out = String::new();
     if output::is_human() {
-        out.push_str("Prefetch warnings (advisory — lanes retry at build time):\n");
+        out.push_str(&human_line(
+            Line::Note,
+            "Lanes retry prefetch failures at build time.",
+        ));
+        out.push('\n');
         for warning in warnings {
-            out.push_str(&format!(
-                "⚠ {} {} {}\n",
-                warning.pkg, warning.verdict, warning.reason
+            out.push_str(&human_line(
+                Line::Warning,
+                &format!("⚠ {} {} {}", warning.pkg, warning.verdict, warning.reason),
             ));
+            out.push('\n');
         }
         return out;
     }
@@ -985,13 +992,20 @@ pub fn fetch_verdict_line(result: &gsa_fetch::verdict::FetchResult, human: bool)
         // The engine's skip note IS the message (one line per package).
         FetchVerdict::Skipped => return String::new(),
     };
-    if result.reason == REASON_OK {
-        format!("gsa-fetch: {}: {what} ({}s)\n", result.pkg, result.dur)
+    let line = if result.reason == REASON_OK {
+        format!("{}: {what} ({}s)", result.pkg, result.dur)
     } else {
         format!(
-            "gsa-fetch: {}: {what} ({}, {}s)\n",
+            "{}: {what} ({}, {}s)",
             result.pkg, result.reason, result.dur
         )
+    };
+    if result.verdict == FetchVerdict::Failed {
+        format!("{}\n", human_line(Line::Error, &line))
+    } else if result.is_warning() {
+        format!("{}\n", human_line(Line::Warning, &line))
+    } else {
+        format!("{line}\n")
     }
 }
 
@@ -1214,10 +1228,11 @@ fn run_prose(
         // outcome by the package rows below. Separate the summary from
         // the events above with a blank line.
         out.push('\n');
-        out.push_str(&format!(
-            "Build run: {} package(s)\n",
-            style::styled(Role::Bold, record.order.len().to_string())
+        out.push_str(&human_line(
+            Line::Step,
+            &format!("Build run: {} package(s)", record.order.len()),
         ));
+        out.push('\n');
         out.push('\n');
     } else {
         out.push_str(&kv_line(
@@ -1245,13 +1260,14 @@ fn run_prose(
         match row.status {
             RowStatus::Failed => {
                 if human {
-                    out.push_str(&style::styled(
-                        row_role(row.status),
-                        format!(
-                            "✗ failed: {} (rc {rc}, {}) — log: {log}\n",
+                    out.push_str(&outcome_line(
+                        row.status,
+                        &format!(
+                            "✗ failed: {} (rc {rc}, {}) — log: {log}",
                             row.pkg, row.reason
                         ),
                     ));
+                    out.push('\n');
                 } else {
                     out.push_str(&kv_line(
                         Level::Warning,
@@ -1280,10 +1296,11 @@ fn run_prose(
                     by.join(", ")
                 };
                 if human {
-                    out.push_str(&style::styled(
-                        row_role(row.status),
-                        format!("⚠ parked: {} ({}) — parked by {by}\n", row.pkg, row.reason),
+                    out.push_str(&outcome_line(
+                        row.status,
+                        &format!("⚠ parked: {} ({}) — parked by {by}", row.pkg, row.reason),
                     ));
+                    out.push('\n');
                 } else {
                     out.push_str(&kv_line(
                         Level::Warning,
@@ -1301,10 +1318,11 @@ fn run_prose(
             }
             RowStatus::Deferred => {
                 if human {
-                    out.push_str(&style::styled(
-                        row_role(row.status),
-                        format!("⚠ deferred: {} ({})\n", row.pkg, row.reason),
+                    out.push_str(&outcome_line(
+                        row.status,
+                        &format!("⚠ deferred: {} ({})", row.pkg, row.reason),
                     ));
+                    out.push('\n');
                 } else {
                     out.push_str(&kv_line(
                         Level::Warning,
@@ -1321,10 +1339,11 @@ fn run_prose(
             }
             RowStatus::NeverStarted => {
                 if human {
-                    out.push_str(&style::styled(
-                        row_role(row.status),
-                        format!("· never started: {} ({})\n", row.pkg, row.reason),
+                    out.push_str(&outcome_line(
+                        row.status,
+                        &format!("· never started: {} ({})", row.pkg, row.reason),
                     ));
+                    out.push('\n');
                 } else {
                     out.push_str(&kv_line(
                         Level::Warning,
@@ -1341,10 +1360,11 @@ fn run_prose(
             }
             RowStatus::Interrupted => {
                 if human {
-                    out.push_str(&style::styled(
-                        row_role(row.status),
-                        format!("⚠ interrupted: {} (rc {rc}, {})\n", row.pkg, row.reason),
+                    out.push_str(&outcome_line(
+                        row.status,
+                        &format!("⚠ interrupted: {} (rc {rc}, {})", row.pkg, row.reason),
                     ));
+                    out.push('\n');
                 } else {
                     out.push_str(&kv_line(
                         Level::Warning,
@@ -1362,10 +1382,11 @@ fn run_prose(
             }
             RowStatus::Succeeded => {
                 if human {
-                    out.push_str(&style::styled(
-                        row_role(row.status),
-                        format!("✓ succeeded: {} ({})\n", row.pkg, row.reason),
+                    out.push_str(&outcome_line(
+                        row.status,
+                        &format!("✓ succeeded: {} ({})", row.pkg, row.reason),
                     ));
+                    out.push('\n');
                 } else {
                     out.push_str(&kv_line(
                         Level::Info,
@@ -1408,23 +1429,22 @@ fn run_prose(
             // Blank-line separation (H3): the QA span is its own section.
             out.push('\n');
             if findings.is_empty() {
-                // The newline stays OUTSIDE the paint: a copied row must not
-                // carry an unterminated colour into the next line
-                // (blind-review 2026-11-11, keyboard-accessibility).
-                out.push_str(&format!(
-                    "{}\n",
-                    style::styled(Role::Ok, "QA report (report-only): clean")
-                ));
+                out.push_str("QA report (report-only): clean\n");
             } else {
-                out.push_str(&format!(
-                    "{}\n",
-                    style::styled(
-                        Role::Warn,
-                        format!("QA report (report-only): {} finding(s)", findings.len()),
-                    )
+                out.push_str(&human_line(
+                    Line::Warning,
+                    &format!("QA report (report-only): {} finding(s)", findings.len()),
                 ));
+                out.push('\n');
                 for line in findings {
-                    out.push_str(&format!("· {line}\n"));
+                    if let Some(detail) = line.strip_prefix("warning: ") {
+                        out.push_str(&human_line(Line::Warning, detail));
+                    } else if line.starts_with("QA incomplete:") {
+                        out.push_str(&human_line(Line::Warning, line));
+                    } else {
+                        out.push_str(line);
+                    }
+                    out.push('\n');
                 }
             }
         } else {
@@ -1502,8 +1522,8 @@ mod tests {
         // The human vocabulary keeps a word and a glyph per state.
         let human_installed = render_event_human(&SupEvent::Archive(installed_archive()), &pkg);
         let human_skipped = render_event_human(&SupEvent::Archive(stood_down_archive()), &pkg);
-        assert!(human_installed.starts_with('✓'), "{human_installed}");
-        assert!(human_skipped.starts_with('·'), "{human_skipped}");
+        assert!(human_installed.starts_with(":: ✓"), "{human_installed}");
+        assert!(human_skipped.starts_with("--> ·"), "{human_skipped}");
     }
 
     /// The ≤20-column hang: `width == indent` used to re-queue the same word
@@ -1722,7 +1742,7 @@ mod tests {
                     jobs: 2,
                     core: false,
                 },
-                "→ started p0 -j2\n",
+                ":: Building p0 -j2\n",
             ),
             (
                 SupEvent::Started {
@@ -1730,7 +1750,7 @@ mod tests {
                     jobs: 4,
                     core: true,
                 },
-                "→ started p1 (core) -j4\n",
+                ":: Building p1 (core) -j4\n",
             ),
             (
                 SupEvent::Finished {
@@ -1751,21 +1771,21 @@ mod tests {
                     index: 0,
                     row: row("vtk", RowStatus::Failed, Some(1), Some(3), "build-failed"),
                 },
-                "✗ vtk: BUILD FAILED (rc 1, 3s, build-failed) — see the run's failed rows for the log\n",
+                "error: ✗ vtk: BUILD FAILED (rc 1, 3s, build-failed) — see the run's failed rows for the log\n",
             ),
             (
                 SupEvent::Finished {
                     index: 0,
                     row: row("vtk", RowStatus::Parked, None, None, "waits-on-failed"),
                 },
-                "⚠ vtk: parked (waits-on-failed)\n",
+                "warning: ⚠ vtk: parked (waits-on-failed)\n",
             ),
             (
                 SupEvent::Finished {
                     index: 0,
                     row: row("vtk", RowStatus::Deferred, None, None, "source-unfetchable"),
                 },
-                "⚠ vtk: DEFERRED (source-unfetchable)\n",
+                "warning: ⚠ vtk: DEFERRED (source-unfetchable)\n",
             ),
             (
                 SupEvent::Finished {
@@ -1779,38 +1799,38 @@ mod tests {
                     index: 0,
                     row: row("vtk", RowStatus::Interrupted, Some(130), Some(7), "interrupted-mid-build"),
                 },
-                "⚠ vtk: interrupted (rc 130, 7s, interrupted-mid-build)\n",
+                "warning: ⚠ vtk: interrupted (rc 130, 7s, interrupted-mid-build)\n",
             ),
             (
                 SupEvent::Parked {
                     index: 0,
                     reason: "waits-on-failed".to_string(),
                 },
-                "⚠ p0: parked (waits-on-failed)\n",
+                "warning: ⚠ p0: parked (waits-on-failed)\n",
             ),
             (
                 SupEvent::Signal(2),
-                "⚠ signal received (2) — the run is winding down\n",
+                "warning: ⚠ signal received (2) — the run is winding down\n",
             ),
             (
                 SupEvent::Teardown("one SIGTERM per lane, shared grace window"),
-                "⚠ teardown: one SIGTERM per lane, shared grace window\n",
+                "warning: ⚠ teardown: one SIGTERM per lane, shared grace window\n",
             ),
             (
                 SupEvent::Diagnostic("case-variant match: 'OKP' -> 'okp'".to_string()),
-                "· case-variant match: 'OKP' -> 'okp'\n",
+                "--> case-variant match: 'OKP' -> 'okp'\n",
             ),
             (
                 SupEvent::Archive(installed_archive()),
-                "✓ install maya-probe 0:0.1-1 /home/arch/build/pkgs/maya-probe-0.1-1-any.pkg.tar.zst\n",
+                ":: ✓ install maya-probe 0:0.1-1 /home/arch/build/pkgs/maya-probe-0.1-1-any.pkg.tar.zst\n",
             ),
             (
                 SupEvent::Archive(stood_down_archive()),
-                "· skip maya-probe 0:0.1-1 /home/arch/build/pkgs/maya-probe-0.1-1-any.pkg.tar.zst (already-current 0:0.1-1)\n",
+                "--> · skip maya-probe 0:0.1-1 /home/arch/build/pkgs/maya-probe-0.1-1-any.pkg.tar.zst (already-current 0:0.1-1)\n",
             ),
             (
                 SupEvent::PrefetchWarning("prefetch p2: fetch-failed".to_string()),
-                "⚠ prefetch p2: fetch-failed\n",
+                "warning: ⚠ prefetch p2: fetch-failed\n",
             ),
         ];
         for (event, want) in cases {
@@ -1868,15 +1888,15 @@ mod tests {
         let out = run_prose(&prose_record(), log_dir, &[], None, true);
         assert_eq!(
             out,
-            "\nBuild run: 1 package(s)\n\n\
-             ⚠ interrupted: umbriel-git (rc 143, interrupted-mid-build)\n\n"
+            "\n:: Build run: 1 package(s)\n\n\
+             warning: ⚠ interrupted: umbriel-git (rc 143, interrupted-mid-build)\n\n"
         );
         // The QA report surface is its own section (§E.4).
         let out = run_prose(&prose_record(), log_dir, &[], Some(&[]), true);
         assert_eq!(
             out,
-            "\nBuild run: 1 package(s)\n\n\
-             ⚠ interrupted: umbriel-git (rc 143, interrupted-mid-build)\n\n\
+            "\n:: Build run: 1 package(s)\n\n\
+             warning: ⚠ interrupted: umbriel-git (rc 143, interrupted-mid-build)\n\n\
              QA report (report-only): clean\n\n"
         );
     }
@@ -1908,18 +1928,18 @@ mod tests {
         let ok = FetchResult::new("mesa-git", FetchVerdict::Ok, 3, REASON_OK).unwrap();
         assert_eq!(
             fetch_verdict_line(&ok, true),
-            "gsa-fetch: mesa-git: fetched and verified (3s)\n"
+            "mesa-git: fetched and verified (3s)\n"
         );
         assert_eq!(fetch_verdict_line(&ok, false), "mesa-git ok 3 ok\n");
         let retry = FetchResult::new("mesa-git", FetchVerdict::Ok, 5, "retry-ok").unwrap();
         assert_eq!(
             fetch_verdict_line(&retry, true),
-            "gsa-fetch: mesa-git: fetched and verified (retry-ok, 5s)\n"
+            "warning: mesa-git: fetched and verified (retry-ok, 5s)\n"
         );
         let failed = FetchResult::new("mesa-git", FetchVerdict::Failed, 7, "fetch-failed").unwrap();
         assert_eq!(
             fetch_verdict_line(&failed, true),
-            "gsa-fetch: mesa-git: failed (fetch-failed, 7s)\n"
+            "error: mesa-git: failed (fetch-failed, 7s)\n"
         );
         assert_eq!(
             fetch_verdict_line(&failed, false),

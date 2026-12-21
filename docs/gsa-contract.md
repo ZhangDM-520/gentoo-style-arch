@@ -1435,8 +1435,7 @@ same rows. Live human output ends with the prose outcome summary. Machine
 mode (explicit `--machine` or captured stdout, §L.9) prints the record block
 on stdout, including for interrupts and preflight refusals. Explicit
 `--dry-run` plans include the proposed record in either mode. History inspection with `gsa -Mh --show <run-id>` prints the stored
-record in either mode. Human-readable diagnostics use a single severity
-label when present, such as `note:` or `warning:`.
+record in either mode. Human diagnostics use the markers in §L.9.
 
 *Amendment (2026-12-16, database refresh).* A standalone `-Sy` delegates
 to pacman and emits no per-recipe plan, sync event or run record.
@@ -2237,6 +2236,17 @@ See [portability](portability.md) for measurement, precedence and fallback.
    emit events (`-S`/`-B`/`-U`/`-M` runs). For queries with human tables it
    selects the stable flat rows, even with `--color=always`. Row-only
    listings keep their stdout format.
+
+   **Human message markers** (2026-12-21). Engine phase messages use
+   `::`, input prompts use `==>`, and informational notes and recovery
+   hints use `-->`. Explicit warnings use bold yellow `warning:` and
+   errors use bold red `error:`. The markers and severity words are
+   present without color. Routine rows keep their plain layout and
+   status reports retain their meaningful status words and glyphs.
+   `gsa-cli::output` selects the markers and `gsa-cli::style` owns the
+   palette. Child tool streams, machine events, data rows and run records
+   retain their own formats. Prompt rendering leaves consent and
+   interactivity rules (§B.7–8) in effect.
 10. **Smoke tests run the INSTALLED engine** (owner decision 2026-10-23):
    "it works" means the packaged `gsa` binary behaves. Every smoke check and
    the fixture battery (`tests/run-all.sh`) default to `command -v gsa` and

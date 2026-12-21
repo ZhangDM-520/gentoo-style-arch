@@ -44,6 +44,7 @@ use gsa_graph::Graph;
 use gsa_model::RecipeId;
 use gsa_recipe::RecipeDb;
 use gsa_topo::load_project;
+use output::{legacy, line, Line};
 use select::Ctx;
 
 pub(crate) const RC_OK: i32 = 0;
@@ -195,7 +196,15 @@ fn pacman_sync(action: &str, conf: Option<&str>, err: &mut dyn Write) -> i32 {
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
         }
         Err(error) => {
-            let _ = writeln!(err, "gsa: cannot run pacman {action}: {error}");
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(
+                    Line::Error,
+                    "gsa: ",
+                    format!("cannot run pacman {action}: {error}")
+                )
+            );
             RC_REFUSED
         }
     }
@@ -491,10 +500,7 @@ pub(crate) fn privilege_gate(
         Privilege::ReadOnly => None,
         Privilege::BuildUserOnly => {
             if p::effective_uid() == 0 {
-                let _ = writeln!(
-                    err,
-                    "gsa: {spelling} rewrites your source-mirror tree and must run as the build user, never under a root supervisor (gsa-recipe docs/source-sharing.md)"
-                );
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", format!("{spelling} rewrites your source-mirror tree and must run as the build user, never under a root supervisor (gsa-recipe docs/source-sharing.md)")));
                 return Some(refused);
             }
             None
@@ -503,16 +509,26 @@ pub(crate) fn privilege_gate(
             if p::effective_uid() != 0 {
                 let _ = writeln!(
                     err,
-                    "error: you cannot perform this operation unless you are root"
+                    "{}",
+                    legacy(
+                        Line::Error,
+                        "error: ",
+                        "you cannot perform this operation unless you are root"
+                    )
                 );
-                let _ = writeln!(err, "hint: rerun as 'sudo gsa {spelling} …'");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(
+                        Line::Note,
+                        "hint: ",
+                        format!("rerun as 'sudo gsa {spelling} …'")
+                    )
+                );
                 return Some(refused);
             }
             if needs_build_user && p::build_user().is_none() {
-                let _ = writeln!(
-                    err,
-                    "gsa: a build run needs a build user: run 'sudo gsa {spelling} …' from your build user's shell (makepkg cannot run as root, and a root shell has no user to drop to)"
-                );
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", format!("a build run needs a build user: run 'sudo gsa {spelling} …' from your build user's shell (makepkg cannot run as root, and a root shell has no user to drop to)")));
                 return Some(refused);
             }
             None
@@ -527,10 +543,7 @@ pub(crate) fn privilege_gate(
 fn bare_root_refusal(err: &mut dyn Write) -> Option<i32> {
     use gsa_model::privilege as p;
     if p::effective_uid() == 0 && p::build_user().is_none() {
-        let _ = writeln!(
-            err,
-            "gsa: a build-domain entry needs a build user: run 'sudo gsa …' from your build user's shell (a root shell has no user to drop to)"
-        );
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", "a build-domain entry needs a build user: run 'sudo gsa …' from your build user's shell (a root shell has no user to drop to)"));
         return Some(RC_REFUSED);
     }
     None
@@ -541,13 +554,13 @@ fn cmd_error(message: impl Into<String>) -> Exit {
 }
 
 /// One selection note, in the active vocabulary: the human default keeps the
-/// readable `note: …` prose; the machine mode is the leveled kv
+/// readable arrow-prefixed prose; the machine mode is the leveled kv
 /// `note` event (same message, whitespace-squashed — `output::kv_line`'s
 /// one-line grammar).
 fn write_notes(err: &mut dyn Write, notes: &[String]) {
     for note in notes {
         if output::is_human() {
-            let _ = writeln!(err, "note: {note}");
+            let _ = writeln!(err, "{}", line(Line::Note, note));
         } else {
             let _ = writeln!(
                 err,
@@ -815,10 +828,7 @@ fn execute(
                 // never guessed past).
                 let added = match &world_error {
                     Some(message) => {
-                        let _ = writeln!(
-                                err,
-                                "gsa: {message} — a run of this selection refuses; the listing shows it as given"
-                            );
+                        let _ = writeln!(err, "{}", legacy(Line::Warning, "gsa: ", format!("{message} — a run of this selection refuses; the listing shows it as given")));
                         Vec::new()
                     }
                     None => {
@@ -828,10 +838,7 @@ fn execute(
                                 .filter_map(|id| RecipeId::new(id.as_str()).ok())
                                 .collect(),
                             Err(message) => {
-                                let _ = writeln!(
-                                        err,
-                                        "gsa: {message} — a run of this selection refuses; the listing shows it as given"
-                                    );
+                                let _ = writeln!(err, "{}", legacy(Line::Warning, "gsa: ", format!("{message} — a run of this selection refuses; the listing shows it as given")));
                                 Vec::new()
                             }
                         }
@@ -1002,8 +1009,23 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // The colour ladder reads the mode just pinned (`--machine` wins),
         // so it is resolved after `set_mode` and before any rendering.
         style::init(inv.color);
+        output::init_diagnostics();
     } else if matches!(parsed, Ok(Parsed::Help)) {
         style::init(style::ColorChoice::Auto);
+    } else if parsed.is_err() {
+        // Parsing may have stopped before reaching presentation flags.
+        // Respect requests to suppress styling on these usage errors too.
+        let flags = argv.split(|arg| arg == "--").next().unwrap_or_default();
+        if flags.iter().any(|flag| flag == "--machine") {
+            output::set_mode(output::Mode::Machine);
+        }
+        let no_color = flags.iter().any(|flag| flag == "--color=never")
+            || flags.windows(2).any(|pair| pair == ["--color", "never"]);
+        style::init(if no_color {
+            style::ColorChoice::Never
+        } else {
+            style::ColorChoice::Auto
+        });
     }
     match parsed {
         Ok(Parsed::Help) => {
@@ -1051,7 +1073,11 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             // answerable without reading the state root.
             match gsa_model::toolchain::Toolchain::parse(&family) {
                 Err(message) => {
-                    let _ = writeln!(err, "gsa: --build-identity: {message}");
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(Line::Error, "gsa: ", format!("--build-identity: {message}"))
+                    );
                     2
                 }
                 Ok(toolchain) => match gsa_recipe::toolchain::build_identity(toolchain) {
@@ -1066,21 +1092,14 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                             });
                         let _ = writeln!(out, "{identity}");
                         if unavailable {
-                            let _ = writeln!(
-                                err,
-                                "gsa: --build-identity: the {toolchain} compiler is not installed — the identity records its absence{}",
-                                crate::prepare::secure_path_hint("compiler")
-                            );
+                            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", format!("--build-identity: the {toolchain} compiler is not installed — the identity records its absence{}", crate::prepare::secure_path_hint("compiler"))));
                             RC_REFUSED
                         } else {
                             0
                         }
                     }
                     Err(error) => {
-                        let _ = writeln!(
-                            err,
-                            "gsa: --build-identity: cannot determine the {toolchain} build identity ({error})"
-                        );
+                        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", format!("--build-identity: cannot determine the {toolchain} build identity ({error})")));
                         RC_REFUSED
                     }
                 },
@@ -1094,20 +1113,29 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let family = match args.as_slice() {
                 [family] => family,
                 [] => {
-                    let _ = writeln!(err, "gsa: --print-conf: missing family (gcc|clang)");
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(
+                            Line::Error,
+                            "gsa: ",
+                            "--print-conf: missing family (gcc|clang)"
+                        )
+                    );
                     return RC_USAGE;
                 }
                 [_, extra, ..] => {
-                    let _ = writeln!(
-                        err,
-                        "gsa: --print-conf: takes exactly one family (gcc|clang), got extra '{extra}'"
-                    );
+                    let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", format!("--print-conf: takes exactly one family (gcc|clang), got extra '{extra}'")));
                     return RC_USAGE;
                 }
             };
             match gsa_model::toolchain::Toolchain::parse(family) {
                 Err(message) => {
-                    let _ = writeln!(err, "gsa: --print-conf: {message}");
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(Line::Error, "gsa: ", format!("--print-conf: {message}"))
+                    );
                     RC_USAGE
                 }
                 Ok(toolchain) => {
@@ -1204,11 +1232,19 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
         Ok(Parsed::Invoke(mut inv)) => match classify(&inv) {
             Disposition::Deferred(why) => {
-                let _ = writeln!(err, "gsa: deferred to a later phase: {why}");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(
+                        Line::Warning,
+                        "gsa: ",
+                        format!("deferred to a later phase: {why}")
+                    )
+                );
                 RC_USAGE
             }
             Disposition::Bad(message) => {
-                let _ = writeln!(err, "gsa: {message}");
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", message));
                 RC_USAGE
             }
             Disposition::Run(command) => {
@@ -1256,12 +1292,12 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             }
         },
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             if message == "no action given" {
                 // Contract §B.1: a bare invocation prints the roster.
                 let _ = write!(err, "{}", help_text());
             } else {
-                let _ = writeln!(err, "try 'gsa --help'");
+                let _ = writeln!(err, "{}", legacy(Line::Note, "", "try 'gsa --help'"));
             }
             RC_USAGE
         }

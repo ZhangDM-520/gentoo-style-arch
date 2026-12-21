@@ -22,6 +22,7 @@
 //! refs keep working inside the recipe repository. Only tokens NO workspace
 //! answers become standalone. A run cannot mix the two (usage error).
 
+use crate::output::{legacy, Line};
 use std::path::{Path, PathBuf};
 
 use crate::args::Invocation;
@@ -202,8 +203,12 @@ pub(crate) fn apply(
     let ids = stage(&standalone, &root, ws_root.as_deref()).map_err(crate::exit::Exit::Usage)?;
     for ((token, _), id) in standalone.iter().zip(&ids) {
         eprintln!(
-            "gsa: staged standalone target '{}' as '{id}'",
-            one_line(token)
+            "{}",
+            legacy(
+                Line::Note,
+                "gsa: ",
+                format!("staged standalone target '{}' as '{id}'", one_line(token))
+            )
         );
     }
     inv.standalone_tokens = standalone

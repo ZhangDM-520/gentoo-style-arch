@@ -2,6 +2,7 @@
 
 mod checkout;
 
+use crate::output::{legacy, Line};
 pub(crate) use checkout::{approve, read, review_diff, valid_commit, Checkout};
 use checkout::{checked, resolve_for_build, Resolved, Source};
 use serde::Deserialize;
@@ -415,14 +416,29 @@ impl ExternalPlan {
             if let Some(recipe) = self.recipes.get(id.as_str()) {
                 let _ = writeln!(
                     err,
-                    "gsa: recipe {id} {} {} {}",
-                    recipe.checkout.source.name(),
-                    recipe.checkout.base,
-                    recipe.checkout.commit
+                    "{}",
+                    legacy(
+                        Line::Note,
+                        "gsa: ",
+                        format!(
+                            "recipe {id} {} {} {}",
+                            recipe.checkout.source.name(),
+                            recipe.checkout.base,
+                            recipe.checkout.commit
+                        )
+                    )
                 );
                 for (requirement, provider) in self.bindings.get(id.as_str()).into_iter().flatten()
                 {
-                    let _ = writeln!(err, "gsa: recipe dependency {id} {requirement} {provider}");
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(
+                            Line::Note,
+                            "gsa: ",
+                            format!("recipe dependency {id} {requirement} {provider}")
+                        )
+                    );
                 }
             }
         }
@@ -986,9 +1002,8 @@ impl Updates {
                     else {
                         let _ = writeln!(
                             err,
-                            "gsa: {}: official source output is absent from sync metadata for {}",
-                            owner.name, origin.base
-                        );
+                            "{}", legacy(Line::Warning, "gsa: ", format!("{}: official source output is absent from sync metadata for {}",
+                            owner.name, origin.base)));
                         continue;
                     };
                     let order = vercmp(&stock.version, &owner.version).ok_or_else(|| {
@@ -1016,10 +1031,17 @@ impl Updates {
             let Some(fields) = active_output(&sections, &owner.name) else {
                 let _ = writeln!(
                     err,
-                    "gsa: {}: {} no longer produces this output on {}",
-                    owner.name,
-                    origin.base,
-                    std::env::consts::ARCH
+                    "{}",
+                    legacy(
+                        Line::Warning,
+                        "gsa: ",
+                        format!(
+                            "{}: {} no longer produces this output on {}",
+                            owner.name,
+                            origin.base,
+                            std::env::consts::ARCH
+                        )
+                    )
                 );
                 continue;
             };
@@ -1033,12 +1055,24 @@ impl Updates {
                     Ok(Some(reason)) => reason,
                     Ok(None) => continue,
                     Err(reason) => {
-                        let _ = writeln!(err, "gsa: {}: {reason}", owner.name);
+                        let _ = writeln!(
+                            err,
+                            "{}",
+                            legacy(Line::Error, "gsa: ", format!("{}: {reason}", owner.name))
+                        );
                         continue;
                     }
                 }
             };
-            let _ = writeln!(err, "gsa: rebuild {} from {reason}", owner.name);
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(
+                    Line::Step,
+                    "gsa: ",
+                    format!("rebuild {} from {reason}", owner.name)
+                )
+            );
             updates.by_output.insert(owner.name.clone(), recipe.clone());
         }
         Ok(updates)
@@ -1375,7 +1409,12 @@ impl ExternalPlan {
             if !status.success() {
                 return Err(format!("AUR {base}: review failed ({status})"));
             }
-            writeln!(err, "\ngsa: {base} at {commit}").map_err(|error| error.to_string())?;
+            writeln!(
+                err,
+                "\n{}",
+                legacy(Line::Step, "gsa: ", format!("{base} at {commit}"))
+            )
+            .map_err(|error| error.to_string())?;
             if !crate::prompt::confirm(
                 err,
                 &mut std::io::stdin().lock(),

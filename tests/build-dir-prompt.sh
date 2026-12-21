@@ -146,7 +146,7 @@ assert_no_prompt() {
 # assert_prompt OUT — the menu is present and names the current root.
 assert_prompt() {
     grep -q 'build directory (makepkg' "$1" || fail "the run did not prompt" "$1"
-    grep -q 'build dir> ' "$1" || fail "the prompt rendered no input line" "$1"
+    grep -q '==> ' "$1" || fail "the prompt rendered no input line" "$1"
 }
 
 # continuation_command OUT — the record's `command:` line (CR-stripped body).

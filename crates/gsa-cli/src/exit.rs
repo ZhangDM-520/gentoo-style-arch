@@ -153,7 +153,11 @@ impl Exit {
     pub(crate) fn render(self, err: &mut dyn Write) -> i32 {
         match self {
             Exit::Usage(message) => {
-                let _ = writeln!(err, "gsa: {message}");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    crate::output::legacy(crate::output::Line::Error, "gsa: ", &message)
+                );
                 RC_USAGE
             }
             Exit::Refuse(Refusal {
@@ -162,7 +166,7 @@ impl Exit {
             }) => RC_REFUSED,
             Exit::Refuse(refusal) => {
                 for line in &refusal.note {
-                    let _ = writeln!(err, "{line}");
+                    let _ = writeln!(err, "{}", crate::output::refusal_note(line));
                 }
                 RC_REFUSED
             }

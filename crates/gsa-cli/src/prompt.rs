@@ -1,8 +1,8 @@
 //! TTY multi-select prompt for app-group members (contract §C.4).
 //!
 //! Port of the fish-era `prompt_app_selection`
-//! (tests/assets/build-all.fish §app group multi-select prompt), same
-//! semantics and strings — tests/app-group.sh §5-12 pin them byte-for-byte:
+//! (tests/assets/build-all.fish §app group multi-select prompt).
+//! tests/app-group.sh §5-12 pin the menu structure and selection semantics:
 //!
 //! - default state is all-unchecked: confirming with nothing checked builds
 //!   EVERY member behind every row; confirming with rows checked builds only
@@ -18,6 +18,8 @@
 //!   data channel.
 
 use std::io::{BufRead, IsTerminal, Write};
+
+use crate::output::{human_line, Line};
 
 /// Is a prompt allowed to run? ONE decision for every prompt (the build
 /// root, the `@app` filter): the question must be askable AND readable —
@@ -92,8 +94,9 @@ pub fn prompt_app_selection(
     let mut drawn = 0usize;
     loop {
         let mut frame: Vec<String> = Vec::new();
-        frame.push(format!(
-            "app group — choose what to build ({total} packages):"
+        frame.push(human_line(
+            Line::Step,
+            &format!("App group — choose what to build ({total} packages):"),
         ));
         frame.push("  default: nothing checked = build EVERY app package".to_string());
         for (i, row) in rows.iter().enumerate() {
@@ -102,7 +105,11 @@ pub fn prompt_app_selection(
             } else {
                 "[ ]"
             };
-            frame.push(format!("  {mark} {:>2}. {}", i + 1, row.label));
+            frame.push(format!(
+                "  {mark} {:>2}. {}",
+                i + 1,
+                crate::style::sanitize_data(&row.label)
+            ));
         }
         if !checked.is_empty() {
             frame.push(format!(
@@ -114,7 +121,7 @@ pub fn prompt_app_selection(
             "numbers toggle (e.g. '1 3'), 'a' all, 'c' clear, Enter build, 'q' abort".to_string(),
         );
         if let Some(line) = notice.take() {
-            frame.push(line.to_string());
+            frame.push(human_line(Line::Warning, line));
         }
         // The menu redraws IN PLACE (owner decision 2026-11-11): every
         // keystroke used to reprint the whole list, so a 60-row app group
@@ -122,8 +129,13 @@ pub fn prompt_app_selection(
         // (`ESC[nA` up, `ESC[2K` clear) replaces the previous frame when the
         // terminal can take it; `TERM=dumb` keeps the old append behaviour.
         write_frame(out, &frame, &mut drawn, !crate::style::term_is_dumb())?;
+        write!(out, "{}", human_line(Line::Prompt, ""))?;
+        out.flush()?;
+        // Enter echoes a newline after the prompt before the next redraw.
+        drawn += 1;
         let mut line = String::new();
         if input.read_line(&mut line)? == 0 {
+            writeln!(out)?;
             return Ok(PromptOutcome::Abort("app selection aborted (input closed)"));
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -152,7 +164,7 @@ pub fn prompt_app_selection(
             }
         }
         if invalid {
-            notice = Some(" unrecognized token — use numbers, 'a', 'c' or 'q'");
+            notice = Some("unrecognized token — use numbers, 'a', 'c' or 'q'");
         }
     }
     if checked.is_empty() {
@@ -189,8 +201,7 @@ fn write_frame(
     drawn: &mut usize,
     ansi_ok: bool,
 ) -> std::io::Result<()> {
-    // The FIRST frame stays plain bytes: fixtures and captures read it as
-    // data, and only a REDRAW needs control sequences.
+    // Only a redraw needs cursor-control sequences.
     let control = *drawn > 0 && ansi_ok;
     if control {
         write!(out, "\x1b[{}A", *drawn)?;
@@ -247,17 +258,24 @@ pub fn prompt_build_dir(
 ) -> std::io::Result<BuildDirOutcome> {
     loop {
         for line in [
-            "build directory (makepkg BUILDDIR/PKGDIR/PKGDEST live under it):".to_string(),
-            format!("  current: {}  [{source}]", default.display()),
+            human_line(
+                Line::Step,
+                "build directory (makepkg BUILDDIR/PKGDIR/PKGDEST live under it):",
+            ),
+            format!(
+                "  current: {}  [{source}]",
+                crate::style::sanitize_data(&default.display().to_string())
+            ),
             "Enter keeps it, an absolute path (or ~/…) uses that root for this run, 'q' aborts"
                 .to_string(),
         ] {
             emit(out, &line)?;
         }
-        write!(out, "build dir> ")?;
+        write!(out, "{}", human_line(Line::Prompt, ""))?;
         out.flush()?;
         let mut line = String::new();
         if input.read_line(&mut line)? == 0 {
+            writeln!(out)?;
             return Ok(BuildDirOutcome::Abort(
                 "build-dir selection aborted (input closed)",
             ));
@@ -273,14 +291,30 @@ pub fn prompt_build_dir(
         if !path.is_absolute() {
             writeln!(
                 out,
-                " not an absolute path: {} — give /path or ~/path",
-                answer
+                "{}",
+                human_line(
+                    Line::Warning,
+                    &format!(
+                        "not an absolute path: {} — give /path or ~/path",
+                        crate::style::sanitize_data(answer)
+                    )
+                )
             )?;
             writeln!(out)?;
             continue;
         }
         if path.exists() && !path.is_dir() {
-            writeln!(out, " not a directory: {}", path.display())?;
+            writeln!(
+                out,
+                "{}",
+                human_line(
+                    Line::Warning,
+                    &format!(
+                        "not a directory: {}",
+                        crate::style::sanitize_data(&path.display().to_string())
+                    )
+                )
+            )?;
             writeln!(out)?;
             continue;
         }
@@ -297,10 +331,15 @@ pub fn confirm(
     input: &mut dyn BufRead,
     question: &str,
 ) -> std::io::Result<bool> {
-    write!(out, "{question} [y/N] ")?;
+    write!(
+        out,
+        "{}",
+        human_line(Line::Prompt, &format!("{question} [y/N] "))
+    )?;
     out.flush()?;
     let mut line = String::new();
     if input.read_line(&mut line)? == 0 {
+        writeln!(out)?;
         return Ok(false);
     }
     Ok(matches!(
@@ -412,11 +451,12 @@ mod tests {
 
     #[test]
     fn closed_input_aborts_with_reason() {
-        let (outcome, _menu) = run(&rows(), "");
+        let (outcome, menu) = run(&rows(), "");
         assert!(matches!(
             outcome,
             PromptOutcome::Abort("app selection aborted (input closed)")
         ));
+        assert!(menu.ends_with("==> \n"), "{menu:?}");
     }
 
     fn run_dir(feed: &str) -> (BuildDirOutcome, String) {
@@ -437,6 +477,7 @@ mod tests {
     fn empty_answer_keeps_the_resolved_root_and_shows_its_provenance() {
         let (outcome, menu) = run_dir("\n");
         assert_eq!(outcome, BuildDirOutcome::Default);
+        assert!(menu.ends_with("==> "), "{menu}");
         assert!(
             menu.contains("/var/cache/gsa  [gsa.conf build_dir]"),
             "{menu}"
@@ -491,7 +532,7 @@ mod tests {
             assert!(!ask(feed).0, "{feed:?} must not consent");
         }
         let (_, question) = ask("y\n");
-        assert!(question.starts_with("delete them?"), "{question}");
+        assert!(question.starts_with("==> delete them?"), "{question}");
         assert!(question.trim_end().ends_with("[y/N]"), "{question}");
     }
 }

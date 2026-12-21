@@ -446,6 +446,9 @@ if want e; then
         run_engine "$ws" -Sw p-plain p-mixed p-vcs
         [ "$FIXTURE_RC" = 0 ] || fail_out "e: the fetch run must succeed (rc $FIXTURE_RC):"
 
+        [[ "$FIXTURE_OUTPUT" != *':: Fetching sources'* ]] ||
+            fail_out "e: captured fetch must use the machine vocabulary:"
+
         # Verdict rows: own vocabulary on stdout (§D.1).
         assert_verdict_row p-vcs skipped vcs-only e
         assert_verdict_row p-mixed ok ok e
@@ -477,6 +480,14 @@ if want e; then
         *"gsa -Sw --dry-run"*) ;;
         *) fail "e: the continuation must mirror --dry-run" ;;
         esac
+        (
+            cd "$ws"
+            rr2_engine_argv sudo "$ws" argv -Sw p-plain
+            printf -v command '%q ' "${argv[@]}"
+            TERM=dumb script -qec "$command" /dev/null </dev/null
+        ) >"$ws/fetch-tty.log" 2>&1 || fail "e: terminal fetch failed" "$ws/fetch-tty.log"
+        grep -aFq ':: Fetching sources...' "$ws/fetch-tty.log" ||
+            fail "e: terminal fetch must announce the phase" "$ws/fetch-tty.log"
         assert_no_transactions e
     )
 fi

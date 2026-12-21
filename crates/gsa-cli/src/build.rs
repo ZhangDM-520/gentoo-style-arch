@@ -13,6 +13,7 @@
 //! and the `format: 2` machine block. Exit codes are §G.1's, computed from
 //! the same rows (`gsa_model::RunOutcome`).
 
+use crate::output::{legacy, line as output_line, Line};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -289,7 +290,7 @@ fn run_build_with(
         gsa_model::config::resolve_state_dir(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
 
     if let Some(message) = world_error {
-        let _ = writeln!(err, "gsa: {message}");
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
         return Err(refuse_startup(
             inv,
             &selection,
@@ -310,7 +311,7 @@ fn run_build_with(
     let with_archives = match crate::stock::resolve(inv.config.as_deref(), &inv.with) {
         Ok(archives) => archives,
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_startup(
                 inv,
                 &selection,
@@ -332,10 +333,16 @@ fn run_build_with(
             .unwrap_or(&archive.pkginfo.version);
         let _ = writeln!(
             err,
-            "note: with {} {} {} — joins the transaction only where the ABI gate needs it",
-            archive.pkginfo.pkgname,
-            version,
-            archive.archive.display()
+            "{}",
+            output_line(
+                Line::Note,
+                format!(
+                    "with {} {} {} — joins the transaction only where the ABI gate needs it",
+                    archive.pkginfo.pkgname,
+                    version,
+                    archive.archive.display()
+                )
+            )
         );
     }
 
@@ -350,7 +357,7 @@ fn run_build_with(
             // The additions decide what the run builds, so an unreadable
             // installed DB is a refusal, never "nothing is missing" (which
             // would rebuild, or plan a prerequisite-less run).
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_startup(
                 inv,
                 &selection,
@@ -390,7 +397,7 @@ fn run_build_with(
             // it reads unreadable state as a refusal, never as an empty wave,
             // and the refusal owes the full record (§H.1) like every other
             // startup gate.
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_startup(
                 inv,
                 &selection,
@@ -428,7 +435,7 @@ fn run_build_with(
     }
     external.describe(&selection, err);
     if let Err(message) = external.authorize(&selection, inv, err) {
-        let _ = writeln!(err, "gsa: {message}");
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
         return Err(refuse_before_dispatch(
             inv,
             &selection,
@@ -443,7 +450,7 @@ fn run_build_with(
     // cannot succeed non-interactively refuses BEFORE any build (§G.1 rc 3).
     if install.is_some() {
         if let Err(message) = preflight_installs(inv.config.as_deref().map(std::path::Path::new)) {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_before_dispatch(
                 inv,
                 &selection,
@@ -456,7 +463,7 @@ fn run_build_with(
         }
     }
     if let Err(message) = lock::ensure_state_dirs(&state_dir, err) {
-        let _ = writeln!(err, "gsa: {message}");
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
         return Err(refuse_before_dispatch(
             inv,
             &selection,
@@ -476,7 +483,7 @@ fn run_build_with(
     if let Err(message) =
         gsa_build::shim::ensure_pacman_shim(&state_dir, inv.config.as_deref().map(Path::new))
     {
-        let _ = writeln!(err, "gsa: {message}");
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
         return Err(refuse_before_dispatch(
             inv,
             &selection,
@@ -491,7 +498,7 @@ fn run_build_with(
     let _run_lock = match lock::acquire_run_lock(&state_dir) {
         Ok(lock) => lock,
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_before_dispatch(
                 inv,
                 &selection,
@@ -570,7 +577,7 @@ fn run_build_with(
     let staged = match staged {
         Ok(staged) => staged,
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_before_dispatch(
                 inv,
                 &selection,
@@ -596,7 +603,7 @@ fn run_build_with(
         let layout = match gsa_model::config::build_layout_for_run() {
             Ok(layout) => layout,
             Err(message) => {
-                let _ = writeln!(err, "gsa: {message}");
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
                 return Err(refuse_before_dispatch(
                     inv,
                     &selection,
@@ -639,10 +646,14 @@ fn run_build_with(
             );
         }
         for removed in &report.removed {
-            let _ = writeln!(err, "note: pruned {removed}");
+            let _ = writeln!(
+                err,
+                "{}",
+                output_line(Line::Note, format!("pruned {removed}"))
+            );
         }
         for error in &report.errors {
-            let _ = writeln!(err, "gsa: {error}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", error));
         }
     }
 
@@ -656,10 +667,14 @@ fn run_build_with(
         match toolchain::rustc_sanity_probe(&probe_scratch()) {
             toolchain::ProbeStatus::Ok => {}
             toolchain::ProbeStatus::Skipped { reason } => {
-                let _ = writeln!(err, "note: rustc sanity probe skipped ({reason})");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    output_line(Line::Note, format!("rustc sanity probe skipped ({reason})"))
+                );
             }
             toolchain::ProbeStatus::Failed { detail } => {
-                let _ = writeln!(err, "gsa: {detail}");
+                let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &detail));
                 let _ = writeln!(err, "{}", toolchain::remediation_refusal_text());
                 return Err(refuse_before_dispatch(
                     inv,
@@ -675,12 +690,19 @@ fn run_build_with(
     }
     // 2. the version-sync + freshness pass (one pass, canonical order).
     for line in &cfg.notes {
-        let _ = writeln!(err, "note: {line}");
+        let _ = writeln!(err, "{}", output_line(Line::Note, line));
+    }
+    if crate::output::is_human() {
+        let _ = writeln!(
+            err,
+            "{}",
+            output_line(Line::Step, "Checking recipe inputs...")
+        );
     }
     let prepared = prepare::prepare_all(&root, &state_dir, &graph, &selection, &cfg);
     for prep in &prepared.packages {
         for line in &prep.log {
-            let _ = writeln!(err, "note: {line}");
+            let _ = writeln!(err, "{}", output_line(Line::Note, line));
         }
     }
     // 3. a fail-closed refusal (integrity stop / named sync refusal) aborts
@@ -689,7 +711,11 @@ fn run_build_with(
     //    the planned action.
     if let Some(at) = prepared.first_refusal() {
         if let Some(diagnosis) = &prepared.packages[at].diagnosis {
-            let _ = writeln!(err, "gsa: {}", render::render_diagnosis(diagnosis));
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(Line::Error, "gsa: ", render::render_diagnosis(diagnosis))
+            );
         }
         return Err(refuse_prepared(
             inv, &selection, &budget, &state_dir, &prepared, at, out, err,
@@ -734,7 +760,11 @@ fn run_build_with(
             ) {
                 Ok(family) => family,
                 Err(error) => {
-                    let _ = writeln!(err, "gsa: {}: {error}", node.id);
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        legacy(Line::Error, "gsa: ", format!("{}: {error}", node.id))
+                    );
                     return Err(refuse_before_dispatch(
                         inv,
                         &selection,
@@ -753,12 +783,11 @@ fn run_build_with(
         if let Some(tool) = gsa_build::prereq::missing(&families) {
             let _ = writeln!(
                 err,
-                "gsa: this host cannot start a build: `{}` is not on PATH — {} — install it (pacman -S {}){}",
+                "{}", legacy(Line::Error, "gsa: ", format!("this host cannot start a build: `{}` is not on PATH — {} — install it (pacman -S {}){}",
                 tool.program,
                 tool.why,
                 tool.package,
-                prepare::secure_path_hint(&format!("`{}`", tool.program))
-            );
+                prepare::secure_path_hint(&format!("`{}`", tool.program)))));
             return Err(refuse_before_dispatch(
                 inv,
                 &selection,
@@ -786,7 +815,12 @@ fn run_build_with(
         Err(error) => {
             let _ = writeln!(
                 err,
-                "gsa: cannot locate the engine binary for lane children: {error}"
+                "{}",
+                legacy(
+                    Line::Error,
+                    "gsa: ",
+                    format!("cannot locate the engine binary for lane children: {error}")
+                )
             );
             return Err(refuse_before_dispatch(
                 inv,
@@ -1040,8 +1074,14 @@ fn run_build_with(
             // take the run with it — but it must never vanish silently.
             let _ = writeln!(
                 err,
-                "warning: cannot truncate prefetch log {}: {error}",
-                prefetch_log.display()
+                "{}",
+                output_line(
+                    Line::Warning,
+                    format!(
+                        "cannot truncate prefetch log {}: {error}",
+                        prefetch_log.display()
+                    )
+                )
             );
         });
         PrefetchSetup {
@@ -1149,7 +1189,7 @@ fn run_build_with(
     let outcome = match run_result {
         Ok(outcome) => outcome,
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Err(refuse_before_dispatch(
                 inv,
                 &selection,
@@ -1274,7 +1314,11 @@ fn run_build_with(
     for (prep, row) in prepared.packages.iter().zip(&record.outcomes) {
         if row.status == RowStatus::Deferred {
             if let Some(diagnosis) = &prep.diagnosis {
-                let _ = writeln!(err, "gsa: {}", render::render_diagnosis(diagnosis));
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(Line::Warning, "gsa: ", render::render_diagnosis(diagnosis))
+                );
             }
         }
     }
@@ -1424,11 +1468,11 @@ pub(crate) fn plan_only(
     match crate::stock::describe(inv.config.as_deref(), &inv.with) {
         Ok(lines) => {
             for line in lines {
-                let _ = writeln!(err, "note: with {line}");
+                let _ = writeln!(err, "{}", output_line(Line::Note, format!("with {line}")));
             }
         }
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             with_refused = true;
         }
     }
@@ -1439,14 +1483,14 @@ pub(crate) fn plan_only(
     let mut prereq_refused = false;
     match &world_error {
         Some(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", message));
             prereq_refused = true;
         }
         None => {
             match prepare::apply_missing_prerequisites(&mut selection, ctx, &installed, inv, err) {
                 Ok(()) => {}
                 Err(message) => {
-                    let _ = writeln!(err, "gsa: {message}");
+                    let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
                     prereq_refused = true;
                 }
             }
@@ -1474,7 +1518,7 @@ pub(crate) fn plan_only(
     ) {
         Ok(wave) => wave,
         Err(WaveStateError(message)) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             wave_refused = true;
             WaveCheck::default()
         }
@@ -1965,7 +2009,11 @@ fn history_key(
     match prepare::resolve_toolchain(id, record, &root.join(&record.path)) {
         Ok(family) => family.map(|family| gsa_sched::resources::Key::new(id, family.as_str())),
         Err(error) => {
-            let _ = writeln!(err, "gsa: build history: {error}");
+            let _ = writeln!(
+                err,
+                "{}",
+                legacy(Line::Error, "gsa: ", format!("build history: {error}"))
+            );
             None
         }
     }
@@ -2222,8 +2270,14 @@ pub(crate) fn wave_check(
     for corrupt in &index.corrupt {
         let _ = writeln!(
             err,
-            "note: binpkg index: {}:{}: {} {}",
-            corrupt.store, corrupt.line, corrupt.name, corrupt.detail
+            "{}",
+            output_line(
+                Line::Note,
+                format!(
+                    "binpkg index: {}:{}: {} {}",
+                    corrupt.store, corrupt.line, corrupt.name, corrupt.detail
+                )
+            )
         );
     }
     let subs = match Subscriptions::load(&gsa_abi::subscriptions_path(state_dir)) {
@@ -2235,7 +2289,7 @@ pub(crate) fn wave_check(
         }
     };
     for corrupt in &subs.corrupt {
-        let _ = writeln!(err, "note: {corrupt}");
+        let _ = writeln!(err, "{}", output_line(Line::Note, corrupt));
     }
 
     // A token move: a SELECTED recipe whose newest registered token differs
@@ -2321,8 +2375,7 @@ pub(crate) fn wave_check(
                 Err(error) => {
                     let _ = writeln!(
                         err,
-                        "note: ABI wave check: installed view unavailable ({error}) — content-truth term disabled"
-                    );
+                        "{}", legacy(Line::Warning, "note: ", format!("ABI wave check: installed view unavailable ({error}) — content-truth term disabled")));
                     (None, false)
                 }
             }
@@ -2471,8 +2524,7 @@ fn soname_advisory(
         Err(_) => {
             let _ = writeln!(
                 err,
-                "note: soname advisory skipped — the installed database cannot be read, so the host's sonames are unknown"
-            );
+                "{}", legacy(Line::Warning, "note: ", "soname advisory skipped — the installed database cannot be read, so the host's sonames are unknown"));
             return;
         }
     };
@@ -2497,12 +2549,11 @@ fn soname_advisory(
         }
         let _ = writeln!(
             err,
-            "note: {}: installed {} ships {}; this plan builds {} — whether those sonames move is decided at install (abi-soname refuses a solo install of a moved provide, and the consumer wave rebuilds its pinned consumers), never by the version number alone",
+            "{}", output_line(Line::Note, format!("{}: installed {} ships {}; this plan builds {} — whether those sonames move is decided at install (abi-soname refuses a solo install of a moved provide, and the consumer wave rebuilds its pinned consumers), never by the version number alone",
             row.id.as_str(),
             row.installed.as_deref().unwrap_or("-"),
             sonames.into_iter().collect::<Vec<_>>().join(", "),
-            row.tracked,
-        );
+            row.tracked)));
     }
 }
 

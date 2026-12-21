@@ -585,6 +585,8 @@ run_pty_gsa '\n' "$fixture/o5" -B --state-dir "$fixture/state-5" --dry-run @app 
     || fail "PTY -B --dry-run @app with plain Enter failed" "$fixture/o5"
 grep -q 'choose what to build' "$fixture/o5" \
     || fail "prompt menu did not render on a PTY" "$fixture/o5"
+grep -q "==> " "$fixture/o5" \
+    || fail "app selection did not render an input marker" "$fixture/o5"
 grep -qF '[ ]' "$fixture/o5" \
     || fail "prompt menu rendered without unchecked entries" "$fixture/o5"
 sed 's/\r$//' "$fixture/o5" >"$fixture/o5.clean"

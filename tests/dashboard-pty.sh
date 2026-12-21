@@ -172,7 +172,7 @@ grep -Fq '  · idle' "$fixture/tty.txt" \
 grep -Fq ' Event: ' "$fixture/tty.txt" \
     || fail "the event footer never rendered:" "$out"
 
-grep -Fq 'Build run: 2 package(s)' "$fixture/tty.txt" \
+grep -Fq ':: Build run: 2 package(s)' "$fixture/tty.txt" \
     || fail "the human outcome summary is missing:" "$out"
 if grep -Eq '^--- run record begin ---$|privileged run: engine and pacman|gsa: (note|warning|error|hint):' "$fixture/tty.txt"; then
     fail "the human output includes run metadata, an ownership banner, or a double prefix:" "$out"
@@ -204,9 +204,9 @@ echo "B: dumb-TTY human event lines + STATUS hint; --human is a usage error"
 out=$fixture/pipe-human.out
 GSA_FIXTURE_TERM=dumb run_pty 6 "$fixture/state-human" "$out" \
     || fail "the dumb-TTY human run failed (rc=$RC)" "$out"
-grep -Fq '→ started p1 -j1' "$out" \
+grep -Fq ':: Building p1 -j1' "$out" \
     || fail "the human event lines are gone:" "$out"
-grep -Eq '  STATUS: lane 1: p1 \([0-9]+s\) \| lane 2: p2 \([0-9]+s\)' "$out" \
+grep -Eq -- '--> STATUS: lane 1: p1 \([0-9]+s\) \| lane 2: p2 \([0-9]+s\)' "$out" \
     || fail "the 10 s STATUS hint never fired on the human stream:" "$out"
 if grep -qF $'\033[' "$out"; then
     fail "the non-interactive human stream gained cursor sequences:" "$out"

@@ -328,3 +328,36 @@ EOF
     [ "$paths" = '/usr/bin/foo with spaces/usr/bin/bar' ] ||
         fail "h: narrow -Ql must display the complete paths: $plain"
 )
+
+# Human startup errors have one Arch severity label, with the same readable
+# text in a color-free terminal. Machine diagnostics keep the old spelling.
+(
+    export TERM=xterm
+    set +e
+    colored=$(env -u NO_COLOR script -qec "$(printf '%q ' "$engine" --gsa-fixture-unknown)" /dev/null)
+    colored_rc=$?
+    plain=$(NO_COLOR=1 script -qec "$(printf '%q ' "$engine" --gsa-fixture-unknown)" /dev/null)
+    plain_rc=$?
+    machine=$("$engine" --gsa-fixture-unknown 2>&1)
+    machine_rc=$?
+    forced=$(env -u NO_COLOR script -qec "$(printf '%q ' "$engine" -S --machine --color=always --gsa-fixture-unknown)" /dev/null)
+    forced_rc=$?
+    invalid=$(SHELL=/bin/bash script -qec "$(printf '%q ' "$engine" -S --machine $'\xff')" /dev/null)
+    invalid_rc=$?
+    set -e
+    [[ $colored_rc == 2 && $plain_rc == 2 && $machine_rc == 2 && $forced_rc == 2 &&
+        $invalid_rc == 2 ]] ||
+        fail 'startup diagnostic returned the wrong status'
+    [[ $colored == *$'\e[1;31merror: '* ]] ||
+        fail "human startup error lacks bold red severity: $colored"
+    [[ $plain == 'error: '* && $plain != *$'\e'* ]] ||
+        fail "NO_COLOR startup error lacks plain severity: $plain"
+    [[ $(sed -E $'s/\e\\[[0-9;]*m//g' <<<"$colored") == "$plain" ]] ||
+        fail 'NO_COLOR changed the startup diagnostic text'
+    [[ $machine == 'gsa: '* && $machine != *$'\e'* ]] ||
+        fail "machine startup error changed: $machine"
+    [[ $forced == 'gsa: '* && $forced != *$'\e'* ]] ||
+        fail "--machine must override a PTY and --color=always on startup errors: $forced"
+    [[ $invalid == 'gsa: '* && $invalid != *$'\e'* ]] ||
+        fail "argument decoding must retain machine-compatible diagnostics: $invalid"
+)

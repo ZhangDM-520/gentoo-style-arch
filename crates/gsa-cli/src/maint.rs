@@ -2,8 +2,8 @@
 //! spells, the per-verb flag acceptance (§B.8 + §B.7 sub-flags), and the
 //! two gates every mutating verb passes — the run lock (`run-in-flight`
 //! refusal while another engine run holds the state root, §K.3) and the
-//! confirmation gate (`confirmation-required` for `-Mm`/`-Mccc` without
-//! `--noconfirm`; the engine never prompts, §K.3). The verbs themselves and
+//! confirmation gate (TTY consent or `--noconfirm` for destructive plans,
+//! §B.7 and §K.3). The verbs themselves and
 //! their rows live in `gsa-maint`; this module resolves selections and
 //! references through the ordinary §C.1 layer and maps rows to §G.1 rc.
 
@@ -18,6 +18,7 @@ use gsa_topo::load_project;
 use crate::args::Invocation;
 use crate::exit::{self, Exit, Refusal, RefusalClass};
 use crate::install::DEFAULT_CONF;
+use crate::output::{self, Line};
 use crate::select::{self, Ctx};
 use crate::style;
 use crate::{cmd_error, write_notes};
@@ -259,7 +260,13 @@ fn maintenance_catalog(
                 Err(message) => {
                     let _ = writeln!(
                         err,
-                        "warning: recipe repairs skipped, catalog verification failed: {message}"
+                        "{}",
+                        output::line(
+                            Line::Warning,
+                            format!(
+                                "recipe repairs skipped, catalog verification failed: {message}"
+                            )
+                        )
                     );
                     Ok(None)
                 }
@@ -268,7 +275,11 @@ fn maintenance_catalog(
         if !fresh {
             let _ = writeln!(
                 err,
-                "warning: using stale cached recipe metadata for diagnostics"
+                "{}",
+                output::line(
+                    Line::Warning,
+                    "using stale cached recipe metadata for diagnostics"
+                )
             );
         }
         return Ok(Some(cached));
@@ -806,7 +817,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
                 match gsa_maint::history::list_rows_with_corrupt(&state) {
                     Ok((listed, corrupt)) => {
                         for line in &corrupt {
-                            let _ = writeln!(err, "note: {}", line.render());
+                            let _ = writeln!(err, "{}", output::line(Line::Note, line.render()));
                         }
                         rows.extend(listed)
                     }
@@ -924,7 +935,11 @@ fn consent_to_destroy(
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
-                let _ = writeln!(err, "gsa: {error}");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    output::legacy(Line::Error, "gsa: ", error.to_string())
+                );
             }
         }
     }

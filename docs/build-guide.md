@@ -1012,6 +1012,11 @@ colour, ever; `--color=never` → the terminal's own choice, plain; `always`
 else. `--color` is presentation only: it never appears in a continuation's
 `command:` (it is named in `not-mirrored:`) and it changes no decision.
 
+GSA uses `::` for steps, `==>` when it needs input, and `-->` for
+informational notes and recovery hints. Warnings are bold yellow and errors
+are bold red, with readable severity labels when color is disabled.
+Package rows and command examples are plain.
+
 Colour is never the only signal. A failed lane still says `✗ FAILED`, a
 parked row still says `parked`, a deferred one still says `DEFERRED`; a
 stale `-Q` version is yellow AND differs from its `built=` column. Two

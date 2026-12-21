@@ -327,20 +327,20 @@ pub fn wait_for_db_lock_for(
             match on_stale {
                 StalePolicy::Refuse => return Err(stale_db_lock_message(&stale)),
                 StalePolicy::Proceed => {
-                    eprintln!(
-                        "note: stale db.lck at {} (no live holder) — proceeding without touching it",
+                    gsa_model::diagnostic::note(&format!(
+                        "stale db.lck at {} (no live holder) — proceeding without touching it",
                         stale.display()
-                    );
+                    ));
                     return Ok(());
                 }
             }
         }
         if !waiting {
             waiting = true;
-            eprintln!(
-                "note: waiting for the pacman database lock to clear ({}) — never deleting it",
+            gsa_model::diagnostic::note(&format!(
+                "waiting for the pacman database lock to clear ({}) — never deleting it",
                 lock.display()
-            );
+            ));
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -487,16 +487,18 @@ pub fn register_ignorepkg(
     })?;
     let walk = walk_conf(&text);
     for (line_no, section) in &walk.repo_drops {
-        eprintln!(
-            "register-ignorepkg: warning: {} line {line_no}: IgnorePkg inside repo section [{section}] is dropped by pacman — move it into [options]",
+        let message = format!(
+            "{} line {line_no}: IgnorePkg inside repo section [{section}] is dropped by pacman — move it into [options]",
             conf.display()
         );
+        registration_warning(&message);
     }
     for line_no in &walk.options_includes {
-        eprintln!(
-            "register-ignorepkg: warning: {} line {line_no}: [options] Include is not followed — inline its IgnorePkg entries into the file",
+        let message = format!(
+            "{} line {line_no}: [options] Include is not followed — inline its IgnorePkg entries into the file",
             conf.display()
         );
+        registration_warning(&message);
     }
     let insert = match walk.insert {
         Some(insert) => insert,
@@ -575,6 +577,14 @@ pub fn register_ignorepkg(
         backup,
         skipped: false,
     })
+}
+
+fn registration_warning(message: &str) {
+    gsa_model::diagnostic::emit(
+        gsa_model::diagnostic::Severity::Warning,
+        &format!("register-ignorepkg: {message}"),
+        &format!("register-ignorepkg: warning: {message}"),
+    );
 }
 
 /// The conf write shared by the registration and its maint prune (one

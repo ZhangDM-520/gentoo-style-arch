@@ -62,6 +62,8 @@ pub enum Role {
     Fail,
     /// Attention without failure: a pending rebuild, a finding count, parked.
     Warn,
+    /// An explicit warning diagnostic, distinct from a highlighted table cell.
+    DiagnosticWarning,
     /// A distinct-but-neutral class: deferred, a moved token.
     Accent,
     /// Secondary detail the eye should be able to skip.
@@ -79,6 +81,7 @@ impl Role {
             Role::Ok => "\x1b[32m",
             Role::Fail => "\x1b[1;31m",
             Role::Warn => "\x1b[33m",
+            Role::DiagnosticWarning => "\x1b[1;33m",
             Role::Accent => "\x1b[35m",
             Role::Dim => "\x1b[2m",
             Role::Bold => "\x1b[1m",

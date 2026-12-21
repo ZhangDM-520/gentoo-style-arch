@@ -23,6 +23,7 @@ use gsa_model::RecipeId;
 use gsa_sched::progress::Progress;
 use gsa_sched::supervisor::SupEvent;
 
+use crate::output::{human_line, Line};
 use crate::render::fmt_dur;
 use crate::style::{self, Role};
 
@@ -236,7 +237,7 @@ impl View {
         let path = self
             .state_dir
             .join("runs")
-            .join(&self.current_run())
+            .join(self.current_run())
             .join(format!("{pkg}.started"));
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let mut epoch = now_epoch();
@@ -285,7 +286,11 @@ impl View {
         if parts.is_empty() {
             return;
         }
-        let _ = writeln!(out, "  STATUS: {}", parts.join(" | "));
+        let _ = writeln!(
+            out,
+            "{}",
+            human_line(Line::Note, &format!("STATUS: {}", parts.join(" | ")))
+        );
         self.last_status = now;
     }
 

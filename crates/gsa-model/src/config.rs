@@ -666,12 +666,12 @@ fn legacy_layer(home: &Path) -> Result<Option<GsaConfig>, String> {
     let migrated = Path::new(SYSTEM_CONF_DIR).join(GSA_CONF_NAME).is_file();
     if migrated {
         warn_once(&format!(
-            "gsa: {LEGACY_SYSTEM_CONFIG} is retired and IGNORED ({SYSTEM_CONF_DIR}/{GSA_CONF_NAME} exists) — delete the old file"
+            "{LEGACY_SYSTEM_CONFIG} is retired and IGNORED ({SYSTEM_CONF_DIR}/{GSA_CONF_NAME} exists) — delete the old file"
         ));
         return Ok(None);
     }
     warn_once(&format!(
-        "gsa: {LEGACY_SYSTEM_CONFIG} is retired — move it to {SYSTEM_CONF_DIR}/{GSA_CONF_NAME}"
+        "{LEGACY_SYSTEM_CONFIG} is retired — move it to {SYSTEM_CONF_DIR}/{GSA_CONF_NAME}"
     ));
     read_layer(legacy, home).map(Some)
 }
@@ -682,7 +682,13 @@ fn legacy_layer(home: &Path) -> Result<Option<GsaConfig>, String> {
 fn warn_once(message: &str) {
     use std::sync::Once;
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| eprintln!("{message}"));
+    ONCE.call_once(|| {
+        crate::diagnostic::emit(
+            crate::diagnostic::Severity::Warning,
+            message,
+            &format!("gsa: {message}"),
+        );
+    });
 }
 
 fn read_layer(path: &Path, home: &Path) -> Result<GsaConfig, String> {

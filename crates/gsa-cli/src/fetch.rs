@@ -8,6 +8,7 @@
 //! (`record::build_fetch_record`). A fetch verdict is advisory for builds —
 //! the run's own rc still follows §G.1 from its rows.
 
+use crate::output::{line as output_line, Line};
 use std::io::Write;
 
 use gsa_fetch::candidacy::FetchCandidacy;
@@ -285,6 +286,9 @@ fn run_fetch_only_inner(
     }
 
     // ── the fetches, one verdict row per package in plan order ───────────
+    if crate::output::is_human() {
+        let _ = writeln!(out, "{}", output_line(Line::Step, "Fetching sources..."));
+    }
     let mut results: Vec<FetchResult> = Vec::new();
     for (_, id) in &selection.listed {
         let result = gsa_fetch::engine::fetch_recipe(id.as_str(), root, err);
@@ -305,8 +309,14 @@ fn run_fetch_only_inner(
             // as fact instead.
             let _ = writeln!(
                 err,
-                "warning: fetch {}: {} {} — a later build retries the fetch",
-                result.pkg, result.verdict, result.reason
+                "{}",
+                output_line(
+                    Line::Warning,
+                    format!(
+                        "fetch {}: {} {} — a later build retries the fetch",
+                        result.pkg, result.verdict, result.reason
+                    )
+                )
             );
         }
         results.push(result);

@@ -229,7 +229,7 @@ fn tree(items: &[Item], color: bool) -> String {
             }
             Review(reason) => {
                 write!(line, " [review: {reason}]").unwrap();
-                Role::Warn
+                Role::DiagnosticWarning
             }
             Safe if item.kind.is_dir() => Role::Directory,
             Safe => Role::Dim,
@@ -294,8 +294,20 @@ pub(super) fn stage(
         let dir = dump(bytes, &items, label, &plain)
             .map_err(|e| format!("cannot save archive for inspection: {e}"))?;
         let copies = extract(&dir.join("files"), bytes, &items, true);
+        let title = format!("suspicious recipe archive — {label}");
+        let heading = if review.human {
+            use crate::output::{human_line_with_color, Line};
+            let kind = if blocked > 0 {
+                Line::Error
+            } else {
+                Line::Warning
+            };
+            human_line_with_color(kind, &title, review.color)
+        } else {
+            format!("gsa: {title}")
+        };
         let page = format!(
-            "\ngsa: suspicious recipe archive — {label}\n\nArchive tree\n{}",
+            "\n{heading}\n\nArchive tree\n{}",
             if review.color {
                 tree(&items, true)
             } else {

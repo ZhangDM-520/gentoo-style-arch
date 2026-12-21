@@ -2,7 +2,6 @@
 //! `--qa-check` seam, the install gate, the report surface), so every check
 //! is a pure function and the registry stays host-I/O-free.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gsa_recipe::pkginfo::{read_pkginfo, version_rank, Pkginfo, PkginfoError};
@@ -276,7 +275,7 @@ pub fn collect_archives(recipes: &[QaRecipe], targets: &[String]) -> Vec<QaArchi
     match collect_archives_checked(recipes, targets, &mut stderr) {
         Ok(archives) => archives,
         Err(error) => {
-            let _ = writeln!(stderr, "warning: {error}");
+            gsa_model::diagnostic::warning(&error.to_string());
             Vec::new()
         }
     }

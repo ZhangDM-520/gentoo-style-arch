@@ -16,6 +16,7 @@
 //! bounded grace window (`signals::stop_grace_seconds`), then SIGKILL —
 //! exit 130 after reporting and saving the outcome (§I.3).
 
+use crate::output::{legacy, line as output_line, Line};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1016,22 +1017,29 @@ fn run_upgrade_inner(
             Ok(found) => {
                 if let Some(rows) = discovery_problem(id, &found) {
                     for row in rows {
-                        let _ = writeln!(err, "note: {}: {}", row.subject, row.reason);
+                        let _ = writeln!(
+                            err,
+                            "{}",
+                            output_line(Line::Note, format!("{}: {}", row.subject, row.reason))
+                        );
                     }
                     items.push(uncovered());
                 } else if found.candidates.is_empty() {
                     let _ = writeln!(
                         err,
-                        "note: {id}: no built archives in {}; build the complete consumer archive set before retrying",
-                        found.recipe_dir.display()
-                    );
+                        "{}", output_line(Line::Note, format!("{id}: no built archives in {}; build the complete consumer archive set before retrying",
+                        found.recipe_dir.display())));
                     items.push(uncovered());
                 } else {
                     items.push(Item::Recipe(found.candidates));
                 }
             }
             Err(message) => {
-                let _ = writeln!(err, "note: {id}: discover-failed {message}");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    output_line(Line::Note, format!("{id}: discover-failed {message}"))
+                );
                 items.push(uncovered());
             }
         }
@@ -1130,8 +1138,14 @@ fn run_upgrade_inner(
     if cursor < decided.len() {
         let _ = writeln!(
             err,
-            "note: {} decision row(s) beyond the candidates — kept in plan order",
-            decided.len() - cursor
+            "{}",
+            output_line(
+                Line::Note,
+                format!(
+                    "{} decision row(s) beyond the candidates — kept in plan order",
+                    decided.len() - cursor
+                )
+            )
         );
         for row in &decided[cursor..] {
             paired.push((row.clone(), None));
@@ -1183,7 +1197,7 @@ fn run_upgrade_inner(
 
     // ── preflight, run lock (§K.3) ──────────────────────────────────────
     if let Err(message) = preflight_installs(conf_override) {
-        let _ = writeln!(err, "gsa: {message}");
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
         let outcomes = rows
             .iter()
             .map(|row| OutcomeRow {
@@ -1208,7 +1222,7 @@ fn run_upgrade_inner(
         ));
     }
     if let Err(message) = gsa_sched::lock::ensure_state_dirs(&state_dir, err) {
-        let _ = writeln!(err, "gsa: {message}");
+        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
         return Ok(finish_refused(
             &project,
             inv,
@@ -1224,7 +1238,7 @@ fn run_upgrade_inner(
     let _run_lock = match gsa_sched::lock::acquire_run_lock(&state_dir) {
         Ok(lock) => lock,
         Err(message) => {
-            let _ = writeln!(err, "gsa: {message}");
+            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
             return Ok(finish_refused(
                 &project,
                 inv,
@@ -1280,8 +1294,15 @@ fn run_upgrade_inner(
                 Err(message) => {
                     let _ = writeln!(
                         err,
-                        "gsa: install-refused names-unestablished {}: {message}",
-                        row.subject
+                        "{}",
+                        legacy(
+                            Line::Error,
+                            "gsa: ",
+                            format!(
+                                "install-refused names-unestablished {}: {message}",
+                                row.subject
+                            )
+                        )
                     );
                     let overrides = vec![(
                         row.subject.clone(),
@@ -1311,8 +1332,11 @@ fn run_upgrade_inner(
             Ok(report) => {
                 let _ = writeln!(
                     err,
-                    "note: {}",
-                    register_report_line(&subject_label, &conf, &report)
+                    "{}",
+                    output_line(
+                        Line::Note,
+                        register_report_line(&subject_label, &conf, &report)
+                    )
                 );
                 // The exact write set (`added`) — the only names the
                 // rollback below may ever un-register.
@@ -1324,7 +1348,15 @@ fn run_upgrade_inner(
                 });
             }
             Err(message) => {
-                let _ = writeln!(err, "gsa: install-refused register-failed: {message}");
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    legacy(
+                        Line::Error,
+                        "gsa: ",
+                        format!("install-refused register-failed: {message}")
+                    )
+                );
                 let overrides: Vec<(String, String)> = accepted
                     .iter()
                     .map(|subject| (subject.clone(), format!("register-failed {message}")))
@@ -1413,6 +1445,16 @@ fn run_upgrade_inner(
                 repairs: repairs.clone(),
                 ownership: Some((run_id.clone(), ownership)),
             };
+            if crate::output::is_human() {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    output_line(
+                        Line::Step,
+                        format!("Installing {} package archive(s)...", archives.len())
+                    ),
+                );
+            }
             let (txn, was_interrupted, sig) =
                 execute_supervised(&request, &state_dir, &run_id, out, err);
             if was_interrupted {
@@ -1468,8 +1510,7 @@ fn run_upgrade_inner(
         ) {
             let _ = writeln!(
                 err,
-                "note: subscription record failed for {id}: {error} (wave planning will fail toward whole-closure)"
-            );
+                "{}", legacy(Line::Warning, "note: ", format!("subscription record failed for {id}: {error} (wave planning will fail toward whole-closure)")));
         }
     }
 
@@ -1679,9 +1720,15 @@ fn note_subject_substitutions(rows: &[DecisionRow], err: &mut dyn Write) {
         if RecipeId::new(&row.subject).is_err() {
             let _ = writeln!(
                 err,
-                "note: decision row subject '{}' is not a recipe id — recorded as '{}'",
-                row.subject,
-                record::subject_id(&row.subject)
+                "{}",
+                output_line(
+                    Line::Note,
+                    format!(
+                        "decision row subject '{}' is not a recipe id — recorded as '{}'",
+                        row.subject,
+                        record::subject_id(&row.subject)
+                    )
+                )
             );
         }
     }
@@ -1769,7 +1816,7 @@ pub(crate) fn record_state_dir(inv: &Invocation, err: &mut dyn std::io::Write) -
     match state_dir_of(inv) {
         Ok(dir) => dir,
         Err(message) => {
-            let _ = writeln!(err, "note: {message}");
+            let _ = writeln!(err, "{}", output_line(Line::Note, &message));
             PathBuf::from(gsa_model::config::DEFAULT_STATE_DIR)
         }
     }
@@ -1870,7 +1917,14 @@ fn execute_supervised(
         Err(error) => {
             let _ = writeln!(
                 err,
-                "note: cannot install signal handlers ({error}) — transaction runs unsupervised"
+                "{}",
+                legacy(
+                    Line::Warning,
+                    "note: ",
+                    format!(
+                        "cannot install signal handlers ({error}) — transaction runs unsupervised"
+                    )
+                )
             );
             return (execute_txn(request), false, 0);
         }
@@ -1940,12 +1994,21 @@ fn execute_supervised(
                 break;
             }
             Ok(TxnEvent::Signal(sig)) => {
-                let _ = writeln!(out, "signal {sig}");
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    legacy(Line::Warning, "", format!("signal {sig}"))
+                );
                 if interrupted.is_none() {
                     interrupted = Some(sig);
                     let _ = writeln!(
                         out,
-                        "teardown one SIGTERM to the transaction group, shared grace window"
+                        "{}",
+                        legacy(
+                            Line::Warning,
+                            "",
+                            "teardown one SIGTERM to the transaction group, shared grace window",
+                        )
                     );
                     signals::signal_group(pid, signals::SIGTERM);
                     if !grace_started {
@@ -1958,13 +2021,21 @@ fn execute_supervised(
                         });
                     }
                 } else {
-                    let _ = writeln!(out, "teardown second signal — SIGKILL sweep");
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        legacy(Line::Warning, "", "teardown second signal — SIGKILL sweep")
+                    );
                     signals::signal_group(pid, signals::SIGKILL);
                 }
             }
             Ok(TxnEvent::GraceExpired) => {
                 if interrupted.is_some() && exit.is_none() {
-                    let _ = writeln!(out, "teardown grace expired — SIGKILL sweep");
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        legacy(Line::Warning, "", "teardown grace expired — SIGKILL sweep")
+                    );
                     signals::signal_group(pid, signals::SIGKILL);
                 }
             }
@@ -2074,19 +2145,24 @@ fn rollback_uninstalled(
         Ok(pruned) => {
             let _ = writeln!(
                 err,
-                "note: rolled back IgnorePkg registration of {} name(s) never installed ({})",
-                pruned.removed.len(),
-                pruned.removed.join(", ")
+                "{}",
+                output_line(
+                    Line::Note,
+                    format!(
+                        "rolled back IgnorePkg registration of {} name(s) never installed ({})",
+                        pruned.removed.len(),
+                        pruned.removed.join(", ")
+                    )
+                )
             );
         }
         Err(error) => {
             let _ = writeln!(
                 err,
-                "warning: IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
+                "{}", output_line(Line::Warning, format!("IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
                 conf.display(),
                 rollback.join(", "),
-                conf.display()
-            );
+                conf.display())));
         }
     }
 }

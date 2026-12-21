@@ -27,6 +27,7 @@
 //! `sleep` so fixtures can cap it (`tests/lib/fixture-lib.bash` `stub_sleep`,
 //! the fish-era convention this port keeps).
 
+use crate::output::{line as output_line, Line};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -480,7 +481,11 @@ pub fn apply_missing_prerequisites(
     for id in &additions {
         let _ = writeln!(
             err,
-            "note: added build-order prerequisite {id} (not installed)"
+            "{}",
+            output_line(
+                Line::Note,
+                format!("added build-order prerequisite {id} (not installed)")
+            )
         );
     }
     merge_prerequisites(selection, &additions, ctx.graph);

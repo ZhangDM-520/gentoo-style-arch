@@ -35,6 +35,7 @@ pub const INTENSITY_LEVELS: [&str; INTENSITY_PROFILES.len()] = {
 pub mod abi;
 pub mod bounded;
 pub mod config;
+pub mod diagnostic;
 pub mod guard;
 pub mod makepkg_conf;
 pub mod mirror;
