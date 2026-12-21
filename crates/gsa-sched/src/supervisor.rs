@@ -554,7 +554,7 @@ impl Prefetcher {
         if let Err(error) = written {
             let _ = writeln!(
                 err,
-                "gsa: warning: cannot write prefetch log {}: {error}",
+                "warning: cannot write prefetch log {}: {error}",
                 self.log_path.display()
             );
         }
@@ -669,7 +669,7 @@ fn rotate_lane_log(setup: &RunSetup, index: usize, err: &mut dyn Write) {
     if let Err(error) = std::fs::rename(&log, &rotated) {
         let _ = writeln!(
             err,
-            "gsa: warning: cannot rotate build log {}: {error}",
+            "warning: cannot rotate build log {}: {error}",
             log.display()
         );
     }
@@ -1914,7 +1914,7 @@ pub fn run(
                             "prefetch {}: {} — the lane will retry at build time",
                             warning.pkg, warning.reason
                         );
-                        let _ = writeln!(ctx.err, "gsa: warning: {message}");
+                        let _ = writeln!(ctx.err, "warning: {message}");
                         ctx.emit(&SupEvent::PrefetchWarning(message));
                     }
                 }
@@ -2458,10 +2458,7 @@ mod tests {
         }
 
         let (outcome, events, err) = run_capturing(setup);
-        assert!(
-            err.is_empty() || !err.contains("gsa:"),
-            "the run must settle cleanly: {err}"
-        );
+        assert!(err.is_empty(), "the run must settle cleanly: {err}");
         let mut progress = crate::progress::Progress::new(ids.clone(), Vec::new());
         for event in &events {
             progress.observe(event);

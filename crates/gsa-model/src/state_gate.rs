@@ -75,7 +75,7 @@ pub fn quarantine_foreign_kind(
     })?;
     let _ = writeln!(
         err,
-        "gsa: note: quarantined foreign-owned state file {} -> {}",
+        "note: quarantined foreign-owned state file {} -> {}",
         path.display(),
         stale.display()
     );

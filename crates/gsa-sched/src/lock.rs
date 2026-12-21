@@ -577,7 +577,7 @@ pub fn sweep_orphans(state_dir: &Path, current_run: &str, err: &mut dyn Write) {
             }
             let _ = writeln!(
                 err,
-                "gsa: note: run {name} died before it recorded itself; its lane markers are kept under runs/{name} (gsa -Mh reports it, gsa -Mh --prune retires it)"
+                "note: run {name} died before it recorded itself; its lane markers are kept under runs/{name} (gsa -Mh reports it, gsa -Mh --prune retires it)"
             );
         } else if !own_run {
             let _ = std::fs::remove_dir(entry.path()); // only when empty
@@ -632,7 +632,7 @@ fn reap_dead_run_lanes(state_dir: &Path, err: &mut dyn Write) {
         if ppid == 1 || ppid == 0 {
             let _ = writeln!(
                 err,
-                "gsa: note: sweeping orphan lane process {pid} (process group {pgid})"
+                "note: sweeping orphan lane process {pid} (process group {pgid})"
             );
             send_signal(-pgid, SIGKILL);
         }
@@ -701,7 +701,7 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     };
     if let Some(note) = fallback {
-        let _ = writeln!(err, "gsa: note: {note}");
+        let _ = writeln!(err, "note: {note}");
         let _ = writeln!(
             out,
             "db-path: {} (fallback: pacman-conf is missing — not established)",
@@ -747,7 +747,7 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     } else if skipped_fds > 0 {
         let _ = writeln!(
             err,
-            "gsa: note: skipped {skipped_fds} unreadable /proc/*/fd entries (not privileged to inspect foreign processes)"
+            "note: skipped {skipped_fds} unreadable /proc/*/fd entries (not privileged to inspect foreign processes)"
         );
         let _ = writeln!(
             out,
@@ -758,7 +758,7 @@ fn db_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(out, "status: present-idle (no open holder)");
         0
     };
-    let _ = writeln!(err, "gsa: note: db.lck is never deleted by gsa");
+    let _ = writeln!(err, "note: db.lck is never deleted by gsa");
     rc
 }
 
@@ -789,12 +789,12 @@ fn run_lock_probe(out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 let _ = writeln!(out, "run-holder: none recorded");
             }
         }
-        let _ = writeln!(err, "gsa: note: {}", diagnosis.describe());
-        let _ = writeln!(err, "gsa: note: to clear it: {}", diagnosis.remedy(&path));
+        let _ = writeln!(err, "note: {}", diagnosis.describe());
+        let _ = writeln!(err, "note: to clear it: {}", diagnosis.remedy(&path));
     }
     let _ = writeln!(
         err,
-        "gsa: note: the run lock is never deleted by gsa while it is held"
+        "note: the run lock is never deleted by gsa while it is held"
     );
     0
 }

@@ -88,7 +88,6 @@ fn run_fetch_only_inner(
     if let Some(exit) = crate::privilege_gate(
         &inv.spelling(),
         crate::invocation_privilege(inv, &crate::Command::Fetch),
-        true,
         err,
     ) {
         return Err(exit);
@@ -281,7 +280,7 @@ fn run_fetch_only_inner(
         // A dry-run record mutates nothing: emit renders it, never stores it.
         record::pin_recipe_replay(&mut record, inv, catalog.as_ref(), &external);
         let rec_state = crate::install::record_state_dir(inv, err);
-        record::emit_machine_record(out, &record, &rec_state, err);
+        record::finish_run_record(out, &record, &rec_state, err);
         return Ok(outcome.rc);
     }
 
@@ -306,7 +305,7 @@ fn run_fetch_only_inner(
             // as fact instead.
             let _ = writeln!(
                 err,
-                "gsa: warning: fetch {}: {} {} — a later build retries the fetch",
+                "warning: fetch {}: {} {} — a later build retries the fetch",
                 result.pkg, result.verdict, result.reason
             );
         }
@@ -348,7 +347,7 @@ fn run_fetch_only_inner(
         )
     );
     let rec_state = crate::install::record_state_dir(inv, err);
-    record::emit_machine_record(out, &record, &rec_state, err);
+    record::finish_run_record(out, &record, &rec_state, err);
     Ok(outcome.rc)
 }
 

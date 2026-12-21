@@ -178,7 +178,6 @@ fn run_build_with(
     if let Some(exit) = crate::privilege_gate(
         &inv.spelling(),
         crate::invocation_privilege(inv, &crate::Command::Build),
-        true,
         err,
     ) {
         return Err(exit);
@@ -333,7 +332,7 @@ fn run_build_with(
             .unwrap_or(&archive.pkginfo.version);
         let _ = writeln!(
             err,
-            "gsa: note: with {} {} {} — joins the transaction only where the ABI gate needs it",
+            "note: with {} {} {} — joins the transaction only where the ABI gate needs it",
             archive.pkginfo.pkgname,
             version,
             archive.archive.display()
@@ -640,7 +639,7 @@ fn run_build_with(
             );
         }
         for removed in &report.removed {
-            let _ = writeln!(err, "gsa: note: pruned {removed}");
+            let _ = writeln!(err, "note: pruned {removed}");
         }
         for error in &report.errors {
             let _ = writeln!(err, "gsa: {error}");
@@ -657,7 +656,7 @@ fn run_build_with(
         match toolchain::rustc_sanity_probe(&probe_scratch()) {
             toolchain::ProbeStatus::Ok => {}
             toolchain::ProbeStatus::Skipped { reason } => {
-                let _ = writeln!(err, "gsa: note: rustc sanity probe skipped ({reason})");
+                let _ = writeln!(err, "note: rustc sanity probe skipped ({reason})");
             }
             toolchain::ProbeStatus::Failed { detail } => {
                 let _ = writeln!(err, "gsa: {detail}");
@@ -676,12 +675,12 @@ fn run_build_with(
     }
     // 2. the version-sync + freshness pass (one pass, canonical order).
     for line in &cfg.notes {
-        let _ = writeln!(err, "gsa: note: {line}");
+        let _ = writeln!(err, "note: {line}");
     }
     let prepared = prepare::prepare_all(&root, &state_dir, &graph, &selection, &cfg);
     for prep in &prepared.packages {
         for line in &prep.log {
-            let _ = writeln!(err, "gsa: note: {line}");
+            let _ = writeln!(err, "note: {line}");
         }
     }
     // 3. a fail-closed refusal (integrity stop / named sync refusal) aborts
@@ -951,7 +950,7 @@ fn run_build_with(
                 )
             });
             for line in String::from_utf8_lossy(&gate).lines() {
-                notes.push(line.strip_prefix("gsa: note: ").unwrap_or(line).to_string());
+                notes.push(line.strip_prefix("note: ").unwrap_or(line).to_string());
             }
             match outcome {
                 Ok(done) => notes.extend(done.notes),
@@ -1041,7 +1040,7 @@ fn run_build_with(
             // take the run with it — but it must never vanish silently.
             let _ = writeln!(
                 err,
-                "gsa: warning: cannot truncate prefetch log {}: {error}",
+                "warning: cannot truncate prefetch log {}: {error}",
                 prefetch_log.display()
             );
         });
@@ -1281,7 +1280,7 @@ fn run_build_with(
     }
     // The machine block AND the side-car run history: the §H.1 amendment
     // stores the same structure, never a fourth derivation.
-    record::emit_machine_record(out, &record, &state_dir, err);
+    record::finish_run_record(out, &record, &state_dir, err);
     Ok(run_outcome.rc)
 }
 
@@ -1425,7 +1424,7 @@ pub(crate) fn plan_only(
     match crate::stock::describe(inv.config.as_deref(), &inv.with) {
         Ok(lines) => {
             for line in lines {
-                let _ = writeln!(err, "gsa: note: with {line}");
+                let _ = writeln!(err, "note: with {line}");
             }
         }
         Err(message) => {
@@ -1532,7 +1531,7 @@ pub(crate) fn plan_only(
         started: Some(record::run_started()),
         ended: Some(gsa_model::epoch_now()),
     };
-    let _ = write!(out, "{}", rec.render_machine());
+    record::render_live_record(out, &rec);
     Ok(rc)
 }
 
@@ -1593,7 +1592,6 @@ fn run_update_inner(
     if let Some(exit) = crate::privilege_gate(
         &inv.spelling(),
         crate::invocation_privilege(inv, &crate::Command::Update),
-        true,
         err,
     ) {
         return Err(exit);
@@ -1857,7 +1855,7 @@ fn resolve_budget(
     if let Override::Value(requested) = lanes {
         if budget.lanes < requested {
             warnings.push(format!(
-                "gsa: warning: {} {} exceeds the selection ({} package(s)); using {} (one lane per package, docs/portability.md)",
+                "warning: {} {} exceeds the selection ({} package(s)); using {} (one lane per package, docs/portability.md)",
                 lanes_source,
                 requested,
                 package_count.max(1),
@@ -1868,7 +1866,7 @@ fn resolve_budget(
     if let Override::Value(requested) = jobs {
         if budget.normal_jobs < requested {
             warnings.push(format!(
-                "gsa: warning: {} {} exceeds the host budget; using {} (jobs are capped by CPU threads and memory, docs/portability.md)",
+                "warning: {} {} exceeds the host budget; using {} (jobs are capped by CPU threads and memory, docs/portability.md)",
                 jobs_source,
                 requested,
                 budget.normal_jobs
@@ -2224,7 +2222,7 @@ pub(crate) fn wave_check(
     for corrupt in &index.corrupt {
         let _ = writeln!(
             err,
-            "gsa: note: binpkg index: {}:{}: {} {}",
+            "note: binpkg index: {}:{}: {} {}",
             corrupt.store, corrupt.line, corrupt.name, corrupt.detail
         );
     }
@@ -2237,7 +2235,7 @@ pub(crate) fn wave_check(
         }
     };
     for corrupt in &subs.corrupt {
-        let _ = writeln!(err, "gsa: note: {corrupt}");
+        let _ = writeln!(err, "note: {corrupt}");
     }
 
     // A token move: a SELECTED recipe whose newest registered token differs
@@ -2323,7 +2321,7 @@ pub(crate) fn wave_check(
                 Err(error) => {
                     let _ = writeln!(
                         err,
-                        "gsa: note: ABI wave check: installed view unavailable ({error}) — content-truth term disabled"
+                        "note: ABI wave check: installed view unavailable ({error}) — content-truth term disabled"
                     );
                     (None, false)
                 }
@@ -2473,7 +2471,7 @@ fn soname_advisory(
         Err(_) => {
             let _ = writeln!(
                 err,
-                "gsa: note: soname advisory skipped — the installed database cannot be read, so the host's sonames are unknown"
+                "note: soname advisory skipped — the installed database cannot be read, so the host's sonames are unknown"
             );
             return;
         }
@@ -2499,7 +2497,7 @@ fn soname_advisory(
         }
         let _ = writeln!(
             err,
-            "gsa: note: {}: installed {} ships {}; this plan builds {} — whether those sonames move is decided at install (abi-soname refuses a solo install of a moved provide, and the consumer wave rebuilds its pinned consumers), never by the version number alone",
+            "note: {}: installed {} ships {}; this plan builds {} — whether those sonames move is decided at install (abi-soname refuses a solo install of a moved provide, and the consumer wave rebuilds its pinned consumers), never by the version number alone",
             row.id.as_str(),
             row.installed.as_deref().unwrap_or("-"),
             sonames.into_iter().collect::<Vec<_>>().join(", "),
@@ -2651,7 +2649,7 @@ fn emit_refusal_record(
     );
     // A refused run is still a completed run record (§H.1) — persisted
     // like every other emission through the one store path.
-    record::emit_machine_record(out, &record, state_dir, err);
+    record::finish_run_record(out, &record, state_dir, err);
 }
 
 #[cfg(test)]

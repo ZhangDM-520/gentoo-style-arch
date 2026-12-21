@@ -245,10 +245,7 @@ pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
 pub(crate) fn for_report(url: &str, err: &mut dyn Write) -> Option<Catalog> {
     let (catalog, fresh) = advisory(url)?;
     if !fresh {
-        let _ = writeln!(
-            err,
-            "gsa: warning: refresh failed, using stale recipe catalog"
-        );
+        let _ = writeln!(err, "warning: refresh failed, using stale recipe catalog");
     }
     Some(catalog)
 }

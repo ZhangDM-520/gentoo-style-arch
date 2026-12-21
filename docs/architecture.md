@@ -148,8 +148,8 @@ These are part of the maintainer contract, not implementation details:
   reported order.
 - A run stopped by a signal classifies what it started as `interrupted`
   (reason `interrupted-mid-build`) and what never launched as `never-started`
-  (`interrupted-before-start`), prints the same summary, run record and
-  continuation suggestion any completed run prints, then exits **130**
+  (`interrupted-before-start`), reports the outcome, saves the record and
+  continuation, then exits **130**
   (`gsa-sched`'s handler: one `SIGTERM` per child process group, a shared
   grace window, then `SIGKILL` for survivors).
 - Resource budgets are host-derived (intensity profiles); never predict a
@@ -172,8 +172,8 @@ view of it — the drift class the house style exists to prevent.
 - **One run record, three renderings.** `gsa-model`'s `RunRecord`
   (`format: 2`) — plan rows, one outcome row per package, and the
   continuation — is computed once and rendered three ways: the interactive
-  dashboard (live), the prose summary a pipe sees, and a machine-readable
-  block on stdout between `--- run record begin ---` and
+  dashboard (live), the prose summary, and a machine-readable block on
+  stdout in machine mode between `--- run record begin ---` and
   `--- run record end ---`. One seam with three renderings means no drift
   between what a human sees and what a script parses. The record is also
   persisted to the side-car run history (`gsa-state`; `gsa -Mh`) — storage

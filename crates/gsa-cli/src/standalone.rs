@@ -173,7 +173,7 @@ pub(crate) fn apply(
     // usage preflights — this probe only picks the staging area).
     let privilege = crate::invocation_privilege(inv, command);
     let would_refuse =
-        crate::privilege_gate(&inv.spelling(), privilege, false, &mut std::io::sink()).is_some();
+        crate::privilege_gate(&inv.spelling(), privilege, &mut std::io::sink()).is_some();
     let ephemeral = inv.dry_run || would_refuse;
     let root = if ephemeral {
         std::env::temp_dir().join(format!(

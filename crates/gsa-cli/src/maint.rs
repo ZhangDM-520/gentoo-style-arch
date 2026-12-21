@@ -257,7 +257,10 @@ fn maintenance_catalog(
             return match load_for_build(url) {
                 Ok(catalog) => Ok(Some(catalog)),
                 Err(message) => {
-                    let _=writeln!(err,"gsa: warning: recipe repairs skipped, catalog verification failed: {message}");
+                    let _ = writeln!(
+                        err,
+                        "warning: recipe repairs skipped, catalog verification failed: {message}"
+                    );
                     Ok(None)
                 }
             };
@@ -265,7 +268,7 @@ fn maintenance_catalog(
         if !fresh {
             let _ = writeln!(
                 err,
-                "gsa: warning: using stale cached recipe metadata for diagnostics"
+                "warning: using stale cached recipe metadata for diagnostics"
             );
         }
         return Ok(Some(cached));
@@ -347,7 +350,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
                 "--fix and --refresh-ownership are alternatives".into(),
             ));
         }
-        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
+        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), err) {
             return Err(exit);
         }
         let state = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
@@ -400,7 +403,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
     // Keep developer selection errors ahead of the privilege gate. Never
     // request a remote catalog on behalf of an unauthorized write.
     if workspace.is_none() {
-        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
+        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), err) {
             return Err(exit);
         }
     }
@@ -458,7 +461,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
         if !read_only {
             preflight_selection(verb, inv, &sel_ctx, err)?;
         }
-        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), true, err) {
+        if let Some(exit) = crate::privilege_gate(&inv.spelling(), privilege(inv), err) {
             return Err(exit);
         }
     }
@@ -803,7 +806,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
                 match gsa_maint::history::list_rows_with_corrupt(&state) {
                     Ok((listed, corrupt)) => {
                         for line in &corrupt {
-                            let _ = writeln!(err, "gsa: note: {}", line.render());
+                            let _ = writeln!(err, "note: {}", line.render());
                         }
                         rows.extend(listed)
                     }

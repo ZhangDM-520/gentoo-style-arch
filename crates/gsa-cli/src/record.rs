@@ -13,21 +13,20 @@ use gsa_model::{
 use crate::args::{Family, Invocation};
 use crate::select::Selection;
 
-/// Emit the `format: 2` machine block AND persist the same record into the
+/// Render the record in machine mode and persist real runs into the
 /// side-car run history (contract §H.1's amendment): persistence is storage
 /// of the one structure, never a fourth derivation. A dry-run record
-/// mutates nothing (§B.8) — it renders but is never stored. A persistence
-/// failure never changes the record or its rc (the record already reached
-/// stdout), but it is loud and names the consequence: the run is missing
-/// from `gsa -Mh` and from continuation lookup. Remedy: `--state-dir`
+/// mutates nothing (§B.8). A persistence failure leaves the record and rc
+/// intact and explains that the run is missing from `gsa -Mh` and from
+/// continuation lookup. Remedy: `--state-dir`
 /// (§J.3).
-pub fn emit_machine_record(
+pub fn finish_run_record(
     out: &mut dyn std::io::Write,
     record: &RunRecord,
     state_dir: &std::path::Path,
     err: &mut dyn std::io::Write,
 ) {
-    let _ = write!(out, "{}", record.render_machine());
+    render_live_record(out, record);
     if record.dry_run {
         return;
     }
@@ -40,8 +39,15 @@ pub fn emit_machine_record(
     if let Err(error) = result {
         let _ = writeln!(
             err,
-            "gsa: error: run history not persisted: {error} — this run is absent from 'gsa -Mh' and from continuation lookup (check --state-dir)"
+            "error: run history not persisted: {error} — this run is absent from 'gsa -Mh' and from continuation lookup (check --state-dir)"
         );
+    }
+}
+
+/// Print the record for an explicit plan preview or machine output.
+pub(crate) fn render_live_record(out: &mut dyn std::io::Write, record: &RunRecord) {
+    if record.dry_run || !crate::output::is_human() {
+        let _ = write!(out, "{}", record.render_machine());
     }
 }
 
@@ -1550,7 +1556,7 @@ mod tests {
         );
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
-        emit_machine_record(&mut out, &record, &blocked, &mut err);
+        finish_run_record(&mut out, &record, &blocked, &mut err);
         let note = String::from_utf8(err).expect("utf-8 note");
         assert!(note.contains("run history not persisted"), "{note}");
         assert!(

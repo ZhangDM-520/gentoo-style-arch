@@ -172,6 +172,15 @@ grep -Fq '  · idle' "$fixture/tty.txt" \
 grep -Fq ' Event: ' "$fixture/tty.txt" \
     || fail "the event footer never rendered:" "$out"
 
+grep -Fq 'Build run: 2 package(s)' "$fixture/tty.txt" \
+    || fail "the human outcome summary is missing:" "$out"
+if grep -Eq '^--- run record begin ---$|privileged run: engine and pacman|gsa: (note|warning|error|hint):' "$fixture/tty.txt"; then
+    fail "the human output includes run metadata, an ownership banner, or a double prefix:" "$out"
+fi
+if ! grep -q '"format":2' "$fixture/state-tty/runs/history.jsonl"; then
+    fail "the human run did not persist its record:" "$out"
+fi
+
 # The spinner advances only on the view tick: ≥2 distinct frames prove the
 # ~1s heartbeat crossed a quiet build (frames: - \ | /). `|| true` keeps a
 # zero-match grep from aborting the fixture silently under pipefail.
@@ -180,7 +189,7 @@ frames=$( (grep -oE '^[\\|/-] Event: ' "$fixture/tty.txt" || true) | sort -u | w
     || fail "the spinner never advanced ($frames distinct frame(s)) — no view tick?: " "$out"
 
 # Cursor balance: hidden exactly once on first draw, shown exactly once in
-# finish() before the run record. Any imbalance leaves a dead terminal.
+# finish() before the final summary. Any imbalance leaves a dead terminal.
 hides=$(grep -cF $'\033[?25l' "$fixture/tty.raw" || true)
 shows=$(grep -cF $'\033[?25h' "$fixture/tty.raw" || true)
 [ "$hides" = 1 ] && [ "$shows" = 1 ] \
@@ -222,6 +231,14 @@ fi
 if grep -qF $'\033[' "$out"; then
     fail "the machine stream gained cursor sequences:" "$out"
 fi
+
+grep -Fq -- '--- run record begin ---' "$out" \
+    || fail "captured stdout lost the record:" "$out"
+out=$fixture/tty-machine.out
+run_pty 1 "$fixture/state-tty-machine" "$out" --machine \
+    || fail "the forced machine PTY run failed (rc=$RC):" "$out"
+grep -Fq -- '--- run record begin ---' "$out" \
+    || fail "--machine lost the record on a PTY:" "$out"
 
 # ─── D. the box counts the run's own packages (latent accounting) ──────────
 echo "D: a --leaf install run shows its own count, never the latent pool"

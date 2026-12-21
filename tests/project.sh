@@ -1154,7 +1154,7 @@ EOF
         fail "a: the added prerequisite has no build row: $(rr2_plan lib <<<"$FIXTURE_OUTPUT" 2>&1)"
     [ "$(rr2_plan app plan <<<"$FIXTURE_OUTPUT")" = build ] ||
         fail "a: the selected recipe is not planned as a build: $(rr2_plan app <<<"$FIXTURE_OUTPUT" 2>&1)"
-    grep -F 'gsa: note: added build-order prerequisite lib (not installed)' <<<"$FIXTURE_OUTPUT" >/dev/null ||
+    grep -F 'note: added build-order prerequisite lib (not installed)' <<<"$FIXTURE_OUTPUT" >/dev/null ||
         fail "a: the addition is not announced by name and reason: $FIXTURE_OUTPUT"
     if grep < <(find "$ws/packages" -name '*.pkg.tar.zst' -print -quit) -q .; then
         fail "a: --dry-run built an archive (it must never build)"
@@ -1194,7 +1194,7 @@ EOF
         [ "$(rr2_outcome "$pkg" status <<<"$FIXTURE_OUTPUT")" = succeeded ] ||
             fail "d: $pkg did not succeed: $(rr2_outcome "$pkg" <<<"$FIXTURE_OUTPUT")"
     done
-    grep -F 'gsa: note: added build-order prerequisite lib (not installed)' <<<"$FIXTURE_OUTPUT" >/dev/null ||
+    grep -F 'note: added build-order prerequisite lib (not installed)' <<<"$FIXTURE_OUTPUT" >/dev/null ||
         fail "d: the run did not announce the addition: $FIXTURE_OUTPUT"
     # e. the FETCH run reads the same selection rule: `-Sw` is the verb that
     # runs before a disconnect, so a prerequisite whose sources are never
@@ -1204,7 +1204,7 @@ EOF
     [ "$FIXTURE_RC" = 0 ] || fail "e: the fetch plan failed: $FIXTURE_OUTPUT"
     [ "$(rr2_scalar order <<<"$FIXTURE_OUTPUT")" = 'lib app' ] ||
         fail "e: the fetch plan order is [$(rr2_scalar order <<<"$FIXTURE_OUTPUT")], want [lib app]"
-    grep -F 'gsa: note: added build-order prerequisite lib (not installed)' <<<"$FIXTURE_OUTPUT" >/dev/null ||
+    grep -F 'note: added build-order prerequisite lib (not installed)' <<<"$FIXTURE_OUTPUT" >/dev/null ||
         fail "e: the fetch plan did not announce the addition: $FIXTURE_OUTPUT"
     run_engine "$ws" -Sw --dry-run --leaf app
     [ "$(rr2_scalar order <<<"$FIXTURE_OUTPUT")" = app ] ||

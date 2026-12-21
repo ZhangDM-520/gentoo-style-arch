@@ -205,7 +205,7 @@ pub fn collect_archives_checked(
                         if ours && matches!(error, PkginfoError::Io(_)) {
                             let _ = writeln!(
                                 warn,
-                                "gsa: warning: unreadable archive {}: {error}",
+                                "warning: unreadable archive {}: {error}",
                                 path.display()
                             );
                             damaged.push(path);
@@ -276,7 +276,7 @@ pub fn collect_archives(recipes: &[QaRecipe], targets: &[String]) -> Vec<QaArchi
     match collect_archives_checked(recipes, targets, &mut stderr) {
         Ok(archives) => archives,
         Err(error) => {
-            let _ = writeln!(stderr, "gsa: warning: {error}");
+            let _ = writeln!(stderr, "warning: {error}");
             Vec::new()
         }
     }

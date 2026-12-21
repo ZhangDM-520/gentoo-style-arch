@@ -26,7 +26,7 @@ set -euo pipefail
 #     upstream-unverified` and its consumer cone as `parked - -
 #     waits-on-deferred`, rc 5 (§G.1 deferral-only); the fallback (consumers
 #     cannot wait, waiter cap 3) is a normal build;
-#   * policy/prose output is the run's merged STDERR (`gsa: note: …`) — it
+#   * policy/prose output is the run's merged STDERR (`note: …`) — it
 #     never lands in per-package logs, so every prose pin greps
 #     FIXTURE_OUTPUT. Fish-era decision DIAGNOSTIC greps ('is incomplete',
 #     'cannot be read as a package archive', 'a different build of', …) have

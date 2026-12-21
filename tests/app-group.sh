@@ -695,7 +695,7 @@ GSA_FAKE_SPAWN_LOG="$fixture/o9.spawn" PATH="$fixture/bin:$PATH" \
     || fail "PTY build @app with toggle input failed" "$fixture/o9"
 grep -q 'choose what to build' "$fixture/o9" \
     || fail "real build did not prompt" "$fixture/o9"
-sed 's/\r$//' "$fixture/o9" >"$fixture/o9.clean"
+"$gsa_bin" -Mh --show 1 --state-dir "$fixture/state-9" >"$fixture/o9.clean"
 # Checked app2 expands to app2 + its consumer app3 (app3's edge names app2).
 [ "$(sorted_ids "$(rr2_scalar order <"$fixture/o9.clean")")" = "$(cat "$fixture/o6.expected")" ] \
     || fail "recorded selection is not the checked subset plus consumers: $(rr2_scalar order <"$fixture/o9.clean")" "$fixture/o9"
@@ -753,7 +753,7 @@ grep -q '2 checked' "$fixture/o10" \
     && fail "the N-checked notice counted members, not rows" "$fixture/o10"
 # But the RUN carries every member (build order: app2 before its dependent
 # app3) and never the plain member.
-sed 's/\r$//' "$fixture/o10" >"$fixture/o10.clean"
+"$gsa_bin" -Mh --show 1 --state-dir "$fixture/state-10" >"$fixture/o10.clean"
 [ "$(sorted_ids "$(rr2_scalar order <"$fixture/o10.clean")")" = "$(cat "$fixture/o10.expected")" ] \
     || fail "cluster row did not select exactly its members: got [$(rr2_scalar order <"$fixture/o10.clean")], want [$(tr '\n' ' ' <"$fixture/o10.expected")]" "$fixture/o10"
 assert_topological "$qt" "$(rr2_scalar order <"$fixture/o10.clean")"
@@ -780,7 +780,7 @@ expanded_set "$qt" "$fixture/o11.seeds" >"$fixture/o11.expected"
 GSA_FAKE_SPAWN_LOG="$fixture/o11.spawn" PATH="$fixture/bin:$PATH" \
     run_pty_gsa '1\n\n' "$fixture/o11" -B --state-dir "$fixture/state-11" @app \
     || fail "PTY plain-member toggle run failed" "$fixture/o11"
-sed 's/\r$//' "$fixture/o11" >"$fixture/o11.clean"
+"$gsa_bin" -Mh --show 1 --state-dir "$fixture/state-11" >"$fixture/o11.clean"
 [ "$(sorted_ids "$(rr2_scalar order <"$fixture/o11.clean")")" = "$(cat "$fixture/o11.expected")" ] \
     || fail "plain row did not select exactly its own member: got [$(rr2_scalar order <"$fixture/o11.clean")], want [$(tr '\n' ' ' <"$fixture/o11.expected")]" "$fixture/o11"
 assert_topological "$qt" "$(rr2_scalar order <"$fixture/o11.clean")"
@@ -799,7 +799,7 @@ done <"$fixture/o11.unbuilt"
 GSA_FAKE_SPAWN_LOG="$fixture/o12.spawn" PATH="$fixture/bin:$PATH" \
     run_pty_gsa '\n' "$fixture/o12" -B --state-dir "$fixture/state-12" @app \
     || fail "PTY whole-group cluster run failed" "$fixture/o12"
-sed 's/\r$//' "$fixture/o12" >"$fixture/o12.clean"
+"$gsa_bin" -Mh --show 1 --state-dir "$fixture/state-12" >"$fixture/o12.clean"
 [ "$(sorted_ids "$(rr2_scalar order <"$fixture/o12.clean")")" = "$(cat "$fixture/app.expected")" ] \
     || fail "Enter did not build the whole group: got [$(rr2_scalar order <"$fixture/o12.clean")], want [$(tr '\n' ' ' <"$fixture/app.expected")]" "$fixture/o12"
 assert_topological "$qt" "$(rr2_scalar order <"$fixture/o12.clean")"

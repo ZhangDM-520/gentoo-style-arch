@@ -328,7 +328,7 @@ pub fn wait_for_db_lock_for(
                 StalePolicy::Refuse => return Err(stale_db_lock_message(&stale)),
                 StalePolicy::Proceed => {
                     eprintln!(
-                        "gsa: note: stale db.lck at {} (no live holder) — proceeding without touching it",
+                        "note: stale db.lck at {} (no live holder) — proceeding without touching it",
                         stale.display()
                     );
                     return Ok(());
@@ -338,7 +338,7 @@ pub fn wait_for_db_lock_for(
         if !waiting {
             waiting = true;
             eprintln!(
-                "gsa: note: waiting for the pacman database lock to clear ({}) — never deleting it",
+                "note: waiting for the pacman database lock to clear ({}) — never deleting it",
                 lock.display()
             );
         }

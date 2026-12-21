@@ -260,7 +260,7 @@ $FIXTURE_OUTPUT"
 # The step's refusal ROWS collapse to the first reason in the record, so the
 # repair is carried by notes (and by the typed `abi-stock-upgrade` row the
 # step returns): both name the exact member and its repo version.
-[[ $FIXTURE_OUTPUT == *"gsa: note: stock upgrade available: stock-pin 1.0-1 -> 2.0-1"* ]] ||
+[[ $FIXTURE_OUTPUT == *"note: stock upgrade available: stock-pin 1.0-1 -> 2.0-1"* ]] ||
     fail "the verified repair hint is missing or drifted: $FIXTURE_OUTPUT"
 [[ $FIXTURE_OUTPUT == *"transact the stock upgrades with --with stock-pin"* ]] ||
     fail "the repair note is missing: $FIXTURE_OUTPUT"
@@ -275,7 +275,7 @@ run -S --leaf --no-sync --config "$ws/pacman.conf" abipkg --with stock-pin
 [[ $FIXTURE_RC -eq 0 ]] ||
     fail "--with did not heal the move (got $FIXTURE_RC):
 $FIXTURE_OUTPUT"
-[[ $FIXTURE_OUTPUT == *"gsa: note: with stock-pin 2.0-1"* ]] ||
+[[ $FIXTURE_OUTPUT == *"note: with stock-pin 2.0-1"* ]] ||
     fail "the resolved member is not announced: $FIXTURE_OUTPUT"
 [[ $FIXTURE_OUTPUT == *"joins the transaction only where the ABI gate needs it"* ]] ||
     fail "the membership rule is not stated: $FIXTURE_OUTPUT"
@@ -380,7 +380,7 @@ $FIXTURE_OUTPUT"
 [[ $(cat "$GSA_FAKE_PACMAN_LOG") == *"-Si stock-pin stock-pin2"* ]] ||
     fail "the hint did not read both stranded names in one -Si:
 $(cat "$GSA_FAKE_PACMAN_LOG")"
-[[ $FIXTURE_OUTPUT == *"gsa: note: stock upgrade available: stock-pin 1.0-1 -> 2.0-1"* ]] ||
+[[ $FIXTURE_OUTPUT == *"note: stock upgrade available: stock-pin 1.0-1 -> 2.0-1"* ]] ||
     fail "an unknown sibling silenced the known repair hint:
 $FIXTURE_OUTPUT"
 [[ $FIXTURE_OUTPUT != *"stock upgrade available: stock-pin2"* ]] ||

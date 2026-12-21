@@ -364,16 +364,17 @@ GSA_FAKE_MARKER_DIR='$fixture/state-tty-cold/built' GSA_FAKE_BUILD_SECONDS=1.2 \
         fail "cold-credential TTY run built $(built_count tty-cold) package(s) before refusing"
     fi
     # The record carries the refusal as data: nothing started, everything
-    # remains (PTY capture — the parser strips the slave's \r).
-    if ! rr2_body <<<"$pty_output" >/dev/null; then
-        fail "cold-credential TTY run emitted no complete format: 2 record:" "$pty_output"
+    # remains. Read the record from history after the terminal run.
+    pty_record=$("$GSA_TEST_GSA_BIN" -Mh --show 1 --state-dir "$fixture/state-tty-cold")
+    if ! rr2_body <<<"$pty_record" >/dev/null; then
+        fail "cold-credential TTY run saved no complete format: 2 record:" "$pty_record"
     fi
-    if [[ $(rr2_remaining <<<"$pty_output" | tr '\n' ' ') != "${ids[*]} " ]]; then
-        fail "cold-credential TTY run's resume set is not every package:" "$(rr2_outcome_rows <<<"$pty_output")"
+    if [[ $(rr2_remaining <<<"$pty_record" | tr '\n' ' ') != "${ids[*]} " ]]; then
+        fail "cold-credential TTY run's resume set is not every package:" "$(rr2_outcome_rows <<<"$pty_record")"
     fi
     for id in "${ids[@]}"; do
-        [[ $(rr2_outcome "$id" <<<"$pty_output") == "$id never-started - - preflight-refused" ]] \
-            || fail "cold-credential TTY run's $id row is wrong: $(rr2_outcome "$id" <<<"$pty_output")"
+        [[ $(rr2_outcome "$id" <<<"$pty_record") == "$id never-started - - preflight-refused" ]] \
+            || fail "cold-credential TTY run's $id row is wrong: $(rr2_outcome "$id" <<<"$pty_record")"
     done
 fi
 

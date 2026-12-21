@@ -712,9 +712,9 @@ Under root (`sudo gsa …`):
 - a bare root shell (no `SUDO_UID`) is refused for build-touching verbs with
   guidance to `sudo` from the build user — the engine never improvises a user;
 - engine-side writes into build-user paths (recipe-tree publishes) are chowned
-  back to the build user — the workspace is never left root-owned;
-- one banner line on `err` names the split (`engine and pacman as root; makepkg
-  and build-cache writes as <user> (uid N)`). Hidden seams stay quiet.
+  back to the build user — the workspace is never left root-owned.
+
+The privilege gate is quiet on success. Refusals explain how to retry.
 
 The gate runs **after each entry's usage preflights** and before the first
 state write: §G.1's precedence (usage 2 > refusal 3) means a typo is always
@@ -942,7 +942,7 @@ each consumer separately. An unrelated installed split output does not
 satisfy a missing sibling. Legacy ordering edges without requirements
 retain the any-installed-output rule. Explicit selections remain selected,
 and `--leaf` builds exactly what was named. The addition is announced per recipe
-(`gsa: note: added build-order prerequisite <id> (not installed)`), joins the
+(`note: added build-order prerequisite <id> (not installed)`), joins the
 plan in topological position (§C.5), and appears in the dry run, which reads
 the same installed DB as the run. An unreadable installed DB refuses (rule
 71). The expansion is ONE seam applied by every verb whose selection becomes
@@ -1405,7 +1405,7 @@ mapping from lane code to status is total and defined in §H.3.
 | 3 | refusal | the run refused to start or aborted at a fail-closed gate: privilege refusal (§B.10 — not root, no build user, or `-Mm` under root), preflight (`sudo cannot install non-interactively`), integrity stop (published checksum mismatch — `docs/build-guide.md`), **a host prerequisite a build cannot start without is absent** (`fakeroot` off the PATH a lane inherits; reason `host-prerequisite-missing`, §H.3), install refusal (a `refuse` decision row reached execution), confirmation gate (`-Mcc`/`-Mccc`/`-Mm` on a destructive plan without `--noconfirm`: plan printed, `confirmation-required` — §B.7), **the operator declined a prompt** (`q`/EOF at the `@app` or build-dir dialogue; reason `prompt-declined`, §C.4) |
 | 4 | parked-cone-with-failures | **cone-stop (default) run with ≥1 `failed` row** — dispatch continued with unrelated work; parked rows may be empty when the failed package is a leaf |
 | 5 | deferral-only | ≥1 `deferred`/`parked` row and no `failed` row (extension of the six-class list; preserves "a deferral exits non-zero" without claiming a build failure) |
-| 130 | interrupted | a signal terminated the run; the full run record is emitted first |
+| 130 | interrupted | a signal terminated the run; the outcome is reported and the record is saved |
 
 **Precise answer for the cone-stop case:** a cone-stop run in which at least
 one package failed and others succeeded returns **4** — not 0 (a failure
@@ -1431,9 +1431,12 @@ outcome from prose or log content.
 ONE run record — plan + per-package outcome rows + continuation — is computed
 once, as one typed structure, and rendered three ways: the streaming dashboard,
 the prose summary, and the machine block. The three renderings are views of the
-same rows; no rendering re-derives state. The block is default-on, printed to
-stdout after the dashboard finishes, and emitted on the interrupt and
-preflight-refusal paths too.
+same rows. Live human output ends with the prose outcome summary. Machine
+mode (explicit `--machine` or captured stdout, §L.9) prints the record block
+on stdout, including for interrupts and preflight refusals. Explicit
+`--dry-run` plans include the proposed record in either mode. History inspection with `gsa -Mh --show <run-id>` prints the stored
+record in either mode. Human-readable diagnostics use a single severity
+label when present, such as `note:` or `warning:`.
 
 *Amendment (2026-12-16, database refresh).* A standalone `-Sy` delegates
 to pacman and emits no per-recipe plan, sync event or run record.
@@ -2150,7 +2153,7 @@ See [portability](portability.md) for measurement, precedence and fallback.
 - **Signals**: the first signal sends ONE `SIGTERM` to each child process
   group, starts a shared grace window, then `SIGKILL`s survivors. A second
   signal escalates immediately (kill children now, no further grace). The run
-  then writes the full run record (§H) and exits 130. SIGHUP/SIGTERM/SIGINT
+  then reports the outcome, persists the run record (§H) and exits 130. SIGHUP/SIGTERM/SIGINT
   receipt by a child is reported through the lane codes 129/143/130.
   *Amendment (2026-10-14, gap G5 closed by documentation):* the grace window
   is 30 s (`gsa-sched::signals::STOP_GRACE_DEFAULT_S`) and its knob is

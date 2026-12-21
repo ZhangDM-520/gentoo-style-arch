@@ -1211,10 +1211,8 @@ fn run_prose(
         // H3 (2026-10-28): the prose summary is the §I.4 loud reporting
         // alone. The lanes/jobs/intensity numbers are answered by the one
         // parallelism line at dispatch and the run record's scalars, the
-        // outcome/rc by the record's scalars — restating them here was the
-        // duplicated messaging the human report named. Sections are
-        // separated by a blank line so a summary never packs against the
-        // events above it or the machine record below it.
+        // outcome by the package rows below. Separate the summary from
+        // the events above with a blank line.
         out.push('\n');
         out.push_str(&format!(
             "Build run: {} package(s)\n",
@@ -1383,10 +1381,7 @@ fn run_prose(
             }
         }
     }
-    // H3: the human summary stops here — the run record block below carries
-    // the `outcome:`/`rc:` scalars (restating them in prose was the
-    // duplicated messaging the human report named). The machine stream
-    // keeps its `outcome` event: its grammar is pinned (§L.6).
+    // The machine stream keeps its `outcome` event (§L.6).
     if !human {
         let (level, action) = match record.outcome.to_string().as_str() {
             "success" | "planned" => (Level::Info, None),

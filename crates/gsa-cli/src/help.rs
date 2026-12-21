@@ -67,7 +67,7 @@ run as the build user, and -Mm requires the build user (§B.10).",
     Section {
         head: "Output modes (-S/-B/-U/-M):",
         blocks: &[
-            ("--machine", "emit LEVEL event k=v lines (INFO, WARNING or ERROR); default for captured stdout"),
+            ("--machine", "emit LEVEL event k=v lines and run records; default for captured stdout"),
             ("-Q*, -Sl, -Ml", "--machine keeps a stable row vocabulary on stdout; -Sl can note a range clamp on stderr"),
         ],
     },
@@ -220,7 +220,7 @@ Engine environment inputs (GSA_BUILD_JOBS is engine OUTPUT, exported per lane �
     Section {
         head: "Exit codes (contract §G)
   0 success, 1 fail-fast build failure, 2 usage error, 3 refusal
-  4 cone-stop failure, 5 deferral only, 130 interrupted (emits the run record)",
+  4 cone-stop failure, 5 deferral only, 130 interrupted (saves the run record)",
         blocks: &[],
     },
 ];

@@ -10,9 +10,8 @@
 //! WARNING lane-failed pkg=vtk status=failed rc=1 dur=2145 action=inspect-log log=/var/lib/gsa/logs/vtk.log
 //! ```
 //!
-//! Row vocabularies (decision rows, plan/outcome rows, `format: 2` run
-//! records) are the machine channel already and stay byte-stable in both
-//! modes. Mode selection: `--machine` forces; otherwise stdout being a TTY
+//! Decision rows keep their own stable grammar. Live `format: 2` run
+//! records are printed in machine mode and for explicit plan previews. Mode selection: `--machine` forces; otherwise stdout being a TTY
 //! picks human (a capture is a machine — this also keeps fixtures on stable
 //! output). There is no `--human` flag (H2, 2026-10-28): human is the
 //! default surface, never an opt-in.

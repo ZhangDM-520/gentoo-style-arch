@@ -18,9 +18,8 @@ set -euo pipefail
 #   e. `-Mm` refuses under a root supervisor (build-user-only verb);
 #   f. the fetch half drops too: `gsa -Sw`'s `makepkg --verifysource` child
 #      runs as the build user (the §D.1 fetch engine is a build-side command);
-#   g. a real `-B` run under sudo prints the ONE banner line and its makepkg
-#      child runs as the build user (docs/plans/plan-gsa-isolation.md test (c); the
-#      cache-placement half of that scenario lands with W4's build_dir).
+#   g. a real `-B` run under sudo emits no ownership banner and its makepkg
+#      child runs as the build user with archives in the build cache.
 #   h. a `SUDO_*` triplet naming ROOT is not a build user (a nested
 #      entrypoint or `sudo -E` re-exec): the run refuses pre-dispatch with
 #      the build-user guidance instead of dropping to root and failing at
@@ -264,7 +263,7 @@ if [ -z "$only" ] || [ "$only" = f ]; then
     )
 fi
 
-# ── g. real build run: banner once, makepkg as the build user ────────────
+# ── g. real build run: quiet privilege gate, makepkg as the build user ────────────
 if [ -z "$only" ] || [ "$only" = g ]; then
     (
         ws="$fixture/g/ws"
@@ -280,8 +279,9 @@ if [ -z "$only" ] || [ "$only" = g ]; then
         want=$(id -u)
         got=$(sed -n 's/^uid=\([0-9]*\).*/\1/p' "$log" | head -1)
         [ "$got" = "$want" ] || fail "g: makepkg ran as uid=$got want $want (the drop is broken)"
-        n=$(vgrep "$FIXTURE_OUTPUT" -c 'gsa: privileged run:')
-        [ "$n" = 1 ] || fail "g: exactly one banner line expected, got $n: $FIXTURE_OUTPUT"
+        if vgrep "$FIXTURE_OUTPUT" -q 'privileged run: engine and pacman'; then
+            fail "g: unexpected ownership banner: $FIXTURE_OUTPUT"
+        fi
         # W4 (plan test (c)): the archive lands in the build-user cache, not
         # beside the recipe (the stub honours the engine's PKGDEST).
         [ -f "$fixture/g/cache/pkgs/pkg1-1.0.0-1-any.pkg.tar.zst" ] ||

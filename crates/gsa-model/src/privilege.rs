@@ -113,18 +113,6 @@ fn drop_identity_env(cmd: &mut Command, bu: &BuildUser, home: Option<std::path::
     cmd.env("LOGNAME", &bu.name);
 }
 
-/// One banner line for a privileged run (the "transparent handle"): who the
-/// engine/pacman run as, and who every build-side command runs as.
-pub fn privileged_banner(needs_build_user: bool) -> String {
-    match (needs_build_user, build_user()) {
-        (true, Some(bu)) => format!(
-            "gsa: privileged run: engine and pacman as root; makepkg and build-cache writes as {} (uid {})",
-            bu.name, bu.uid
-        ),
-        _ => "gsa: privileged run: engine and pacman as root".to_string(),
-    }
-}
-
 /// Chown a build-domain path (recursively) to the build user after an
 /// engine-side write. No-op when not privileged. Errors are real: a
 /// root-owned file left in the workspace is exactly the poisoning this module
@@ -249,12 +237,6 @@ mod tests {
             env.contains(&(OsString::from("HOME"), OsString::from("/nonexistent"))),
             "an unresolvable home must not leave the engine's own HOME in place"
         );
-    }
-
-    #[test]
-    fn banner_names_the_split() {
-        let banner = privileged_banner(false);
-        assert!(banner.contains("engine and pacman as root"), "{banner}");
     }
 
     #[test]

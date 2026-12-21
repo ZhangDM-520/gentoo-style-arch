@@ -480,7 +480,7 @@ pub fn apply_missing_prerequisites(
     for id in &additions {
         let _ = writeln!(
             err,
-            "gsa: note: added build-order prerequisite {id} (not installed)"
+            "note: added build-order prerequisite {id} (not installed)"
         );
     }
     merge_prerequisites(selection, &additions, ctx.graph);

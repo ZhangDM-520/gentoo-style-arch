@@ -525,7 +525,7 @@ pub fn consume_repair_marker(state_dir: &Path, marker_key: &str) {
     if marker.exists() {
         if let Err(error) = std::fs::remove_file(&marker) {
             eprintln!(
-                "gsa: note: abi-repair marker {} could not be consumed after install: {error} (the read side will mark {marker_key} for rebuild again)",
+                "note: abi-repair marker {} could not be consumed after install: {error} (the read side will mark {marker_key} for rebuild again)",
                 marker.display()
             );
         }
@@ -1581,7 +1581,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                     match hint {
                         gates::StockHint::Verified => {
                             eprintln!(
-                                "gsa: note: stock upgrade available: {} {} -> {} (cached; --with {} adds it to this transaction)",
+                                "note: stock upgrade available: {} {} -> {} (cached; --with {} adds it to this transaction)",
                                 upgrade.name, upgrade.installed, upgrade.repo, upgrade.name
                             );
                             let reason = format!(
@@ -1601,12 +1601,12 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                         // the gate rejects is the one thing the hint may
                         // never do.
                         gates::StockHint::CachedUnfit => eprintln!(
-                            "gsa: note: stock upgrade available: {} {} -> {} (the cached archive does not fit this transaction — --with would refuse it)",
+                            "note: stock upgrade available: {} {} -> {} (the cached archive does not fit this transaction — --with would refuse it)",
                             upgrade.name, upgrade.installed, upgrade.repo
                         ),
                         // Nothing cached: `--with` downloads and verifies.
                         gates::StockHint::Absent => eprintln!(
-                            "gsa: note: stock upgrade available: {} {} -> {} (not cached; --with {} downloads and verifies it)",
+                            "note: stock upgrade available: {} {} -> {} (not cached; --with {} downloads and verifies it)",
                             upgrade.name, upgrade.installed, upgrade.repo, upgrade.name
                         ),
                     }
@@ -1620,7 +1620,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                 }
                 if !names.is_empty() {
                     eprintln!(
-                        "gsa: note: transact the stock upgrades with --with {}",
+                        "note: transact the stock upgrades with --with {}",
                         names.join(" ")
                     );
                 }
@@ -1741,7 +1741,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
         }
     } else if !accepted.is_empty() {
         eprintln!(
-            "gsa: warning: IgnorePkg registration skipped (--no-register-ignorepkg) — {} archive name(s) were NOT added to the pacman.conf closure",
+            "warning: IgnorePkg registration skipped (--no-register-ignorepkg) — {} archive name(s) were NOT added to the pacman.conf closure",
             accepted.len()
         );
     }
@@ -1807,12 +1807,12 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                     &db_root,
                 ) {
                     Ok(pruned) => eprintln!(
-                        "gsa: note: rolled back IgnorePkg registration of {} name(s) never installed ({})",
+                        "note: rolled back IgnorePkg registration of {} name(s) never installed ({})",
                         pruned.removed.len(),
                         pruned.removed.join(", ")
                     ),
                     Err(error) => eprintln!(
-                        "gsa: warning: IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
+                        "warning: IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
                         conf.display(),
                         rollback.join(", "),
                         conf.display()
@@ -1863,7 +1863,7 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
                 &db,
             ) {
                 eprintln!(
-                    "gsa: note: subscription record failed for {recipe_id}: {error} (wave planning will fail toward whole-closure)"
+                    "note: subscription record failed for {recipe_id}: {error} (wave planning will fail toward whole-closure)"
                 );
             }
         }

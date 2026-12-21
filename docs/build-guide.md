@@ -616,8 +616,7 @@ Under `sudo gsa …` the engine and pacman run as root while the makepkg family
 and every build-side tool are dropped to the build user (`SUDO_UID`) via
 `setpriv`, with the identity environment following the drop. A bare root
 shell (no `SUDO_*`) is refused for build-touching verbs with guidance — the
-engine never improvises a build user. One banner line on stderr names the
-split.
+engine never improvises a build user. The privilege check is quiet on success.
 
 Nothing ever prompts: **every** privilege escalation is `sudo -n` and a TTY
 changes nothing (contract §K.3). The engine keeps "I cannot refresh a
@@ -693,7 +692,7 @@ The engine never prompts (contract §K.3): the mutating confirmations
 (`confirmation-required`) without `--noconfirm`; `--noconfirm` proceeds and
 `--dry-run` renders the targets without mutating anything. Ctrl-C terminates
 isolated lane process groups (one `SIGTERM` each, shared grace window,
-`SIGKILL` for survivors), writes the full run record, and exits 130 (contract
+`SIGKILL` for survivors), reports the outcome, saves the run record, and exits 130 (contract
 §K.3).
 
 ## Runtime state and the build cache
@@ -1037,13 +1036,13 @@ package has no recorded instance — the absence is the information.
 One run record per run — plan plus one outcome row per package plus the
 continuation — is computed once, as one typed structure, and rendered three
 ways: the interactive dashboard (live), the prose summary, and the machine
-block below. The machine block is default-on, printed to stdout after the
-dashboard has finished (so its ANSI renderer cannot garble it), and on the
-interrupt and preflight-refusal paths too. Since the 2026-10-14 cutover the
-same structure is also persisted into the state root's run history
-(`gsa -Mh`) — storage of one record, not a fourth derivation (contract
-§H.1). A run that never got as far as persisting (killed, or still live)
-is listed by `gsa -Mh` after the recorded ones: `in-progress` while the run
+block below. Human runs end with the outcome summary. Captured stdout and
+`--machine` include the full record block, including on interrupt and
+preflight refusal. Explicit `--dry-run` plans include the proposed record.
+Completed real runs save the same record in the state root (contract §H.1).
+Use `gsa -Mh` to find the run ID and `gsa -Mh --show <run-id>` to read its
+full record and continuation. A run that never got as far as persisting
+(killed, or still live) is listed by `gsa -Mh` after the recorded ones: `in-progress` while the run
 lock is held, `died` once it is not, with its kept lane markers under
 `runs/<run-id>/` (contract §J.1) — `gsa -Mh --prune` retires a died run's
 directory.

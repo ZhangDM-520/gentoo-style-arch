@@ -779,10 +779,12 @@ catalog_live_inputs() (
         </dev/null >"$fixture/live/pty" 2>&1 || rc=$?
     [ "$rc" = 5 ] && [ "$(grep -Fc "$diagnosis" "$fixture/live/pty")" = 1 ] \
         || fail "the root cause should survive the terminal summary:" "$fixture/live/pty"
-    cmp -s <(rr2_plan_rows <"$fixture/live/overlap.out") <(rr2_plan_rows <"$fixture/live/pty") \
-        && cmp -s \
+    # Four authority probes and the captured run precede this terminal run.
+    "$GSA_TEST_GSA_BIN" -Mh --show 6 --state-dir "$fixture/live/state" >"$fixture/live/pty-record"
+    diff -u <(rr2_plan_rows <"$fixture/live/overlap.out") <(rr2_plan_rows <"$fixture/live/pty-record") \
+        && diff -u \
             <(rr2_outcome_rows <"$fixture/live/overlap.out" | awk '{$4="-"; print}') \
-            <(rr2_outcome_rows <"$fixture/live/pty" | awk '{$4="-"; print}') \
+            <(rr2_outcome_rows <"$fixture/live/pty-record" | awk '{$4="-"; print}') \
         || fail "the terminal and pipe records disagree on decisions:" "$fixture/live/pty"
 
     sed -i '/^pkgver=/d' "$recipe/PKGBUILD"

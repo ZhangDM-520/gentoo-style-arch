@@ -173,7 +173,6 @@ fn sync_pacman(inv: &Invocation, err: &mut dyn Write) -> i32 {
     if let Some(exit) = privilege_gate(
         &inv.spelling(),
         invocation_privilege(inv, &Command::SyncPass),
-        true,
         err,
     ) {
         return exit.render(err);
@@ -479,15 +478,11 @@ pub(crate) fn command_privilege(command: &Command) -> Privilege {
     }
 }
 
-/// The transparent privilege gate (contract §B.10): pacman's shape —
-/// `you cannot perform this operation unless you are root` — plus one banner
-/// line naming who builds. Returns `Some(exit)` when the run must stop here
-/// (§G.1 rc 3, "the run refused to start"), before any state is written.
-/// `announce` is false for hidden fixture seams, whose output is parsed.
+/// The privilege gate is quiet on success (contract §B.10). Returns
+/// `Some(exit)` when the run must stop before any state is written (§G.1 rc 3).
 pub(crate) fn privilege_gate(
     spelling: &str,
     privilege: Privilege,
-    announce: bool,
     err: &mut dyn Write,
 ) -> Option<Exit> {
     use gsa_model::privilege as p;
@@ -508,12 +503,9 @@ pub(crate) fn privilege_gate(
             if p::effective_uid() != 0 {
                 let _ = writeln!(
                     err,
-                    "gsa: error: you cannot perform this operation unless you are root"
+                    "error: you cannot perform this operation unless you are root"
                 );
-                let _ = writeln!(
-                    err,
-                    "gsa: hint: rerun as 'sudo gsa {spelling} …' — the engine and pacman run as root; builds run as your user"
-                );
+                let _ = writeln!(err, "hint: rerun as 'sudo gsa {spelling} …'");
                 return Some(refused);
             }
             if needs_build_user && p::build_user().is_none() {
@@ -522,9 +514,6 @@ pub(crate) fn privilege_gate(
                     "gsa: a build run needs a build user: run 'sudo gsa {spelling} …' from your build user's shell (makepkg cannot run as root, and a root shell has no user to drop to)"
                 );
                 return Some(refused);
-            }
-            if announce {
-                let _ = writeln!(err, "{}", p::privileged_banner(needs_build_user));
             }
             None
         }
@@ -552,13 +541,13 @@ fn cmd_error(message: impl Into<String>) -> Exit {
 }
 
 /// One selection note, in the active vocabulary: the human default keeps the
-/// readable `gsa: note: …` prose; the machine mode is the leveled kv
+/// readable `note: …` prose; the machine mode is the leveled kv
 /// `note` event (same message, whitespace-squashed — `output::kv_line`'s
 /// one-line grammar).
 fn write_notes(err: &mut dyn Write, notes: &[String]) {
     for note in notes {
         if output::is_human() {
-            let _ = writeln!(err, "gsa: note: {note}");
+            let _ = writeln!(err, "note: {note}");
         } else {
             let _ = writeln!(
                 err,
@@ -1663,7 +1652,6 @@ mod tests {
                     Privilege::Root {
                         needs_build_user: true
                     },
-                    true,
                     &mut err
                 ),
                 Some(Exit::refuse(crate::exit::RefusalClass::StartupRefused))
@@ -1676,10 +1664,7 @@ mod tests {
             assert!(err.contains("sudo gsa -B"), "{err}");
             // A read passes untouched and prints nothing.
             let mut quiet = Vec::new();
-            assert_eq!(
-                privilege_gate("-Q", Privilege::ReadOnly, true, &mut quiet),
-                None
-            );
+            assert_eq!(privilege_gate("-Q", Privilege::ReadOnly, &mut quiet), None);
             assert!(quiet.is_empty(), "{quiet:?}");
         }
     }

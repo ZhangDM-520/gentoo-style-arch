@@ -14,7 +14,7 @@
 //! `db.lck` is never deleted (rule 23). The transaction runs as a child in
 //! its own process group so the first signal can SIGTERM that group, hold a
 //! bounded grace window (`signals::stop_grace_seconds`), then SIGKILL —
-//! exit 130 with the full run record (§I.3).
+//! exit 130 after reporting and saving the outcome (§I.3).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -720,7 +720,6 @@ fn run_upgrade_inner(
     if let Some(exit) = crate::privilege_gate(
         &inv.spelling(),
         crate::invocation_privilege(inv, &crate::Command::Upgrade),
-        true,
         err,
     ) {
         return Err(exit);
@@ -1017,13 +1016,13 @@ fn run_upgrade_inner(
             Ok(found) => {
                 if let Some(rows) = discovery_problem(id, &found) {
                     for row in rows {
-                        let _ = writeln!(err, "gsa: note: {}: {}", row.subject, row.reason);
+                        let _ = writeln!(err, "note: {}: {}", row.subject, row.reason);
                     }
                     items.push(uncovered());
                 } else if found.candidates.is_empty() {
                     let _ = writeln!(
                         err,
-                        "gsa: note: {id}: no built archives in {}; build the complete consumer archive set before retrying",
+                        "note: {id}: no built archives in {}; build the complete consumer archive set before retrying",
                         found.recipe_dir.display()
                     );
                     items.push(uncovered());
@@ -1032,7 +1031,7 @@ fn run_upgrade_inner(
                 }
             }
             Err(message) => {
-                let _ = writeln!(err, "gsa: note: {id}: discover-failed {message}");
+                let _ = writeln!(err, "note: {id}: discover-failed {message}");
                 items.push(uncovered());
             }
         }
@@ -1131,7 +1130,7 @@ fn run_upgrade_inner(
     if cursor < decided.len() {
         let _ = writeln!(
             err,
-            "gsa: note: {} decision row(s) beyond the candidates — kept in plan order",
+            "note: {} decision row(s) beyond the candidates — kept in plan order",
             decided.len() - cursor
         );
         for row in &decided[cursor..] {
@@ -1164,7 +1163,7 @@ fn run_upgrade_inner(
             "{}",
             render::render_run_prose(&record, &log_dir, &[], None)
         );
-        let _ = write!(out, "{}", record.render_machine());
+        record::render_live_record(out, &record);
         return Ok(dry_rc);
     }
 
@@ -1251,7 +1250,7 @@ fn run_upgrade_inner(
     if !register {
         let _ = writeln!(
             err,
-            "gsa: note: --no-register-ignorepkg: skipping the dynamic IgnorePkg registration"
+            "note: --no-register-ignorepkg: skipping the dynamic IgnorePkg registration"
         );
     } else {
         // Names for every ACCEPTED archive (install AND skip rows — rule 9),
@@ -1312,7 +1311,7 @@ fn run_upgrade_inner(
             Ok(report) => {
                 let _ = writeln!(
                     err,
-                    "gsa: note: {}",
+                    "note: {}",
                     register_report_line(&subject_label, &conf, &report)
                 );
                 // The exact write set (`added`) — the only names the
@@ -1469,7 +1468,7 @@ fn run_upgrade_inner(
         ) {
             let _ = writeln!(
                 err,
-                "gsa: note: subscription record failed for {id}: {error} (wave planning will fail toward whole-closure)"
+                "note: subscription record failed for {id}: {error} (wave planning will fail toward whole-closure)"
             );
         }
     }
@@ -1680,7 +1679,7 @@ fn note_subject_substitutions(rows: &[DecisionRow], err: &mut dyn Write) {
         if RecipeId::new(&row.subject).is_err() {
             let _ = writeln!(
                 err,
-                "gsa: note: decision row subject '{}' is not a recipe id — recorded as '{}'",
+                "note: decision row subject '{}' is not a recipe id — recorded as '{}'",
                 row.subject,
                 record::subject_id(&row.subject)
             );
@@ -1770,7 +1769,7 @@ pub(crate) fn record_state_dir(inv: &Invocation, err: &mut dyn std::io::Write) -
     match state_dir_of(inv) {
         Ok(dir) => dir,
         Err(message) => {
-            let _ = writeln!(err, "gsa: note: {message}");
+            let _ = writeln!(err, "note: {message}");
             PathBuf::from(gsa_model::config::DEFAULT_STATE_DIR)
         }
     }
@@ -1840,7 +1839,7 @@ fn finish_record(
         render::render_run_prose(&record, log_dir, &[], Some(&qa))
     );
     let rec_state = record_state_dir(inv, err);
-    record::emit_machine_record(out, &record, &rec_state, err);
+    record::finish_run_record(out, &record, &rec_state, err);
     run_outcome.rc
 }
 
@@ -1871,7 +1870,7 @@ fn execute_supervised(
         Err(error) => {
             let _ = writeln!(
                 err,
-                "gsa: note: cannot install signal handlers ({error}) — transaction runs unsupervised"
+                "note: cannot install signal handlers ({error}) — transaction runs unsupervised"
             );
             return (execute_txn(request), false, 0);
         }
@@ -2075,7 +2074,7 @@ fn rollback_uninstalled(
         Ok(pruned) => {
             let _ = writeln!(
                 err,
-                "gsa: note: rolled back IgnorePkg registration of {} name(s) never installed ({})",
+                "note: rolled back IgnorePkg registration of {} name(s) never installed ({})",
                 pruned.removed.len(),
                 pruned.removed.join(", ")
             );
@@ -2083,7 +2082,7 @@ fn rollback_uninstalled(
         Err(error) => {
             let _ = writeln!(
                 err,
-                "gsa: warning: IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
+                "warning: IgnorePkg rollback failed in {} ({error}) — {} stay registered although the transaction did not install them (pre-image backup: {}.bak-<YYYYMMDD>)",
                 conf.display(),
                 rollback.join(", "),
                 conf.display()
@@ -2257,7 +2256,6 @@ fn run_install_register_inner(
         crate::Privilege::Root {
             needs_build_user: false,
         },
-        false,
         err,
     ) {
         return Err(exit);
@@ -2314,7 +2312,6 @@ fn run_register_ignorepkg_inner(
         crate::Privilege::Root {
             needs_build_user: false,
         },
-        false,
         err,
     ) {
         return Err(exit);

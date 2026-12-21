@@ -9,8 +9,8 @@
 //!   writes `gsa: {message}\n`, so a multi-line message keeps its later
 //!   lines verbatim.
 //! - [`Exit::Refuse`] is the refusal class (rc 3). A [`RecordOwed::Yes`]
-//!   refusal already rendered the prose summary + `format: 2` record +
-//!   persisted history at the seam that refused, so the renderer prints
+//!   refusal already reported the outcome and saved the record at the
+//!   seam that refused, so the renderer prints
 //!   nothing more — the record said it. A [`RecordOwed::No`] refusal owns its
 //!   `note` lines (caller keeps any `gsa: ` prefix) because no record will.
 
@@ -42,8 +42,7 @@ pub(crate) struct Refusal {
 /// Whether the refusing seam already emitted the run record (§H.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordOwed {
-    /// The emitting seam already wrote the prose summary + `format: 2`
-    /// record + persisted history (the build family).
+    /// The seam already reported the outcome and saved the record.
     Yes,
     /// No run existed (privilege/usage-shaped gates).
     No,
@@ -102,7 +101,7 @@ impl RefusalClass {
 }
 
 impl Refusal {
-    /// A refusal whose seam already emitted the full run record.
+    /// A refusal whose seam already finished the run record.
     pub(crate) fn recorded(class: RefusalClass) -> Self {
         Self {
             class,
@@ -218,8 +217,7 @@ mod tests {
 
     #[test]
     fn a_recorded_refusal_prints_no_note() {
-        // `record: Yes` means the seam already emitted the prose summary and
-        // the `format: 2` block; printing the note again would double it.
+        // The recorded refusal already reported its outcome.
         let exit = Exit::Refuse(Refusal {
             class: RefusalClass::AbiConsumerUncovered,
             record: RecordOwed::Yes,
