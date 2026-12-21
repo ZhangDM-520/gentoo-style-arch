@@ -111,6 +111,7 @@ pub const NOT_MIRRORED: &[&str] = &[
     "--install-register",
     "--register-ignorepkg",
     "--qa-check",
+    "--abi-need-check",
     "--check-recipe-catalog",
     "--read-recipe-catalog",
     "--stage-recipe-catalog",

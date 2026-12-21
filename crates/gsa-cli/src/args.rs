@@ -553,6 +553,7 @@ pub enum Hidden {
     InstallRegister(Vec<String>),
     RegisterIgnorepkg(Vec<String>),
     QaCheck(Vec<String>),
+    AbiNeedCheck(Vec<String>),
     /// `--build-identity <gcc|clang>`: the exact identity the toolchain
     /// drift marker records (§B.11). One line, so a "why did it clean?"
     /// question has an answer an operator or a fixture can diff.
@@ -718,7 +719,7 @@ pub enum Parsed {
     Hidden(Hidden),
 }
 
-const HIDDEN_SEAMS: [&str; 20] = [
+const HIDDEN_SEAMS: [&str; 21] = [
     "--install-decide",
     "--lane-job",
     "--build-history-user",
@@ -728,6 +729,7 @@ const HIDDEN_SEAMS: [&str; 20] = [
     "--install-register",
     "--register-ignorepkg",
     "--qa-check",
+    "--abi-need-check",
     "--build-identity",
     "--print-conf",
     "--complete",
@@ -830,6 +832,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 "--install-register" => Hidden::InstallRegister(rest),
                 "--register-ignorepkg" => Hidden::RegisterIgnorepkg(rest),
                 "--qa-check" => Hidden::QaCheck(rest),
+                "--abi-need-check" => Hidden::AbiNeedCheck(rest),
                 "--print-conf" => Hidden::PrintConf(rest),
                 "--seam-roster" => {
                     if let Some(extra) = rest.first() {

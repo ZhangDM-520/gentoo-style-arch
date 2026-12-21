@@ -31,6 +31,7 @@
 //! (docs/plans/plan-native-pm.md §4.5) — the old provider stays installed until the
 //! whole wave lands.
 
+pub mod need_check;
 pub mod provides;
 pub mod records;
 pub mod revdep;

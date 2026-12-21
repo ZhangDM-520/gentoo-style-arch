@@ -9,6 +9,7 @@
 //! references, invalid ranges, malformed configuration records, and every
 //! spelling deferred to a later phase.
 
+mod abi_need_check;
 mod args;
 mod build;
 mod builddir;
@@ -1229,6 +1230,10 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             // The QA check registry's single-entry point (§D.1): one named
             // check, its findings on stdout, rc per §G.
             qa::run_qa_check(&args, out, err)
+        }
+        Ok(Parsed::Hidden(Hidden::AbiNeedCheck(args))) => {
+            // Native runtime-dependency check (tools/abi-need-check.sh shim).
+            abi_need_check::run_abi_need_check(&args, out, err)
         }
         Ok(Parsed::Invoke(mut inv)) => match classify(&inv) {
             Disposition::Deferred(why) => {

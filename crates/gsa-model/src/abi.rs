@@ -8,7 +8,7 @@
 
 /// The ELF class a runtime file truth or soname provide claim must match
 /// (Arch layout: the 32-bit ABI lives under `usr/lib32/`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum ElfClass {
     X64,
     X32,
