@@ -94,6 +94,33 @@ cat >"$ws/bin/pacman" <<EOF
 #!/usr/bin/env bash
 set -u
 printf 'pacman %s\n' "\$*" >>"$fixture/pacman.log"
+[ "\${1:-}" = -U ] || exit 0
+[ ! -t 1 ] || printf 'fixture pacman native tty\n'
+printf 'fixture pacman progress 0%%\rfixture pacman progress 100%%\n'
+printf 'warning: fixture pacman hook\n' >&2
+if [ -f "$fixture/pacman-observe" ]; then
+    read -r observe <"$fixture/pacman-observe"
+    # Make the child observe its own output while it is still running. A
+    # replay at exit cannot satisfy the fixture, even if its ordering looks right.
+    for ((i=0; i<100; i++)); do
+        if grep -Fq 'fixture pacman progress 100%' "\$observe" &&
+           grep -Fq 'warning: fixture pacman hook' "\$observe"; then
+            touch "$fixture/pacman-live"
+            break
+        fi
+        sleep .05
+    done
+fi
+if [ -f "$fixture/pacman-fail" ]; then
+    printf 'error: fixture install failed\n' >&2
+    exit 1
+fi
+if [ -f "$fixture/pacman-lock" ]; then
+    printf 'error: unable to lock database\n' >&2
+    printf 'If you are sure a package manager is not already\n' >&2
+    printf 'running, you can remove %s\n' "$fixture/db/db.lck" >&2
+    exit 1
+fi
 exit 0
 EOF
 chmod +x "$ws/bin/pacman"
@@ -242,19 +269,27 @@ grep -Fq -- '--- run record begin ---' "$out" \
 
 # ─── D. the box counts the run's own packages (latent accounting) ──────────
 echo "D: a --leaf install run shows its own count, never the latent pool"
+run_install_pty() {
+    local state=$1 out=$2
+    shift 2
+    set +e
+    timeout 90 script -qec \
+        "/usr/bin/sudo -n env GSA_BUILD_HISTORY=off PATH='$ws/bin:/usr/bin:/bin' HOME='$ws/home' \
+            TMPDIR='$fixture/tmp' GSA_STATE_DIR='$state' \
+            GSA_BUILD_DIR='$fixture/build' \
+            GSA_CPU_THREADS=8 GSA_MEMORY_GIB=22 GSA_FAKE_BUILD_SECONDS=1 \
+            GSA_FAKE_REAL_ARCHIVE=1 TERM=xterm \
+            bash -c 'cd \"$ws\" && exec $gsa_bin -S --leaf --lanes 2 --intensity low \
+                --config \"$ws/pacman.conf\" --no-prefetch \
+                --state-dir \"$state\" $* p1'" /dev/null >"$out" 2>&1
+    RC=$?
+    set -e
+    return "$RC"
+}
 out=$fixture/latent.out
-set +e
-timeout 90 script -qec \
-    "/usr/bin/sudo -n env GSA_BUILD_HISTORY=off PATH='$ws/bin:/usr/bin:/bin' HOME='$ws/home' \
-        TMPDIR='$fixture/tmp' GSA_STATE_DIR='$fixture/state-latent' \
-        GSA_BUILD_DIR='$fixture/build' \
-        GSA_CPU_THREADS=8 GSA_MEMORY_GIB=22 GSA_FAKE_BUILD_SECONDS=1 \
-        GSA_FAKE_REAL_ARCHIVE=1 TERM=xterm \
-        bash -c 'cd \"$ws\" && exec $gsa_bin -S --leaf --lanes 2 --intensity low \
-            --config \"$ws/pacman.conf\" --no-prefetch \
-            --state-dir \"$fixture/state-latent\" p1'" /dev/null >"$out" 2>&1
-RC=$?
-set -e
+printf "%s\n" "$out" >"$fixture/pacman-observe"
+run_install_pty "$fixture/state-latent" "$out" || true
+rm "$fixture/pacman-observe"
 [ "$RC" = 0 ] || fail "the latent-accounting install run failed (rc=$RC)" "$out"
 tr -d '\r' <"$out" | sed -E 's#\x1b\[[0-9;?]*[[:alpha:]]##g' >"$fixture/latent.txt"
 grep -Fq 'Progress: 1/1 started | 1 done | 0 failed | ✓ DONE' "$fixture/latent.txt" \
@@ -265,4 +300,52 @@ fi
 grep -q 'pacman ' "$fixture/pacman.log" \
     || fail "the install never reached the pacman stub:" "$out"
 
-printf 'dashboard-pty fixture: PASS (TTY box, human STATUS, machine purity, latent accounting)\n'
+[ -f "$fixture/pacman-live" ] \
+    || fail "pacman progress and hook warning did not arrive before exit:" "$out"
+python3 - "$out" <<'PYTHON' || fail "pacman handoff did not preserve terminal ordering:" "$out"
+import pathlib
+import re
+import sys
+
+stream = pathlib.Path(sys.argv[1]).read_bytes()
+takeover = stream.index(b"fixture pacman native tty")
+before, after = stream[:takeover], stream[takeover:]
+assert re.search(rb"\x1b\[\d+A(?:\r|\n|\x1b\[[0-9;?]*[A-Za-z])+\x1b\[\?25h", before), "old frame was not erased"
+assert b"fixture pacman progress 0%\rfixture pacman progress 100%" in after, "pacman progress was rewritten"
+repaint = after.index(b"\x1b[?25l")
+assert after.index(b"warning: fixture pacman hook") < repaint, "dashboard redrew during pacman"
+assert b"Progress:" in after[repaint:], "no fresh frame after pacman"
+assert stream.count(b"\x1b[?25l") == stream.count(b"\x1b[?25h"), "cursor visibility unbalanced"
+PYTHON
+
+out=$fixture/failed-install.out
+: >"$fixture/pacman-fail"
+run_install_pty "$fixture/state-failed-install" "$out" || true
+rm "$fixture/pacman-fail"
+[ "$RC" -eq 4 ] || fail "failed pacman transaction should settle with rc 4, got $RC:" "$out"
+grep -Fq 'error: fixture install failed' "$out" \
+    || fail "the failure from pacman was hidden:" "$out"
+grep -Fq '0 done | 1 failed' "$out" \
+    || fail "the failed transaction did not settle on the dashboard:" "$out"
+
+out=$fixture/lock-install.out
+: >"$fixture/pacman-lock"
+run_install_pty "$fixture/state-lock-install" "$out" || true
+rm "$fixture/pacman-lock"
+[ "$RC" -eq 4 ] || fail "pacman database lock failure should settle with rc 4, got $RC:" "$out"
+grep -Fq 'another package manager holds the database lock' "$out" \
+    || fail "the database lock failure lost its wait-and-retry diagnostic:" "$out"
+if grep -Eq 'package manager is not already|you can remove' "$out"; then
+    fail "the database lock failure leaked unsafe pacman advice:" "$out"
+fi
+
+out=$fixture/machine-install.out
+run_install_pty "$fixture/state-machine-install" "$out" --machine \
+    || fail "the machine install failed (rc=$RC):" "$out"
+grep -Fq -- '--- run record begin ---' "$out" \
+    || fail "the machine install lost the run record:" "$out"
+if grep -Eq $'fixture pacman|\033\[' "$out"; then
+    fail "the machine install gained pacman text or cursor sequences:" "$out"
+fi
+
+printf 'dashboard-pty fixture: PASS (TTY box, human STATUS, machine purity, latent accounting, pacman handoff)\n'

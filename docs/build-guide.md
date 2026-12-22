@@ -206,6 +206,11 @@ entry, which is the freshness guard working as intended. Add the `f` cluster
 letter (`gsa -Sf`, `gsa -Uf`) when the install must run anyway — for example
 after repackaging a same-version payload.
 
+On a terminal, `gsa -S` clears its live build dashboard while pacman runs.
+Pacman's transaction output stays in terminal history, and the dashboard
+resumes below it. With `--machine` or redirected stdout, GSA captures
+pacman's output and emits its structured install events.
+
 Every archive the seam decides on is ANNOUNCED, so a run always answers "did
 this touch `/usr`?" — one line per archive, naming the decision, the package,
 the version and the archive (`gsa -S` on a terminal shows `✓ install …` for a

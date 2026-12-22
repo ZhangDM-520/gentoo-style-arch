@@ -127,7 +127,7 @@ pub struct RunSetup {
     /// force-install mode (fish `lane_force_install=1`): such installs never
     /// take the same-version skip. Runs on the supervisor's single event
     /// loop, which is what makes "one `pacman -U` at a time" structural (§K.3).
-    pub install: Option<Box<dyn FnMut(&str, &std::path::Path, bool) -> InstallStep + Send>>,
+    pub install: Option<Box<InstallHook>>,
     /// The post-build registration hook (contract §J.4): called with
     /// (package id, recipe directory, in-flight recipe ids, built) when a
     /// lane published `ok`, before the install hook — the instance is
@@ -215,6 +215,9 @@ pub fn is_install_refusal(reason: &str) -> bool {
     reason.starts_with("install-refused")
 }
 
+/// The final argument lets the hook request the terminal at actual pacman spawn.
+pub type InstallHook = dyn FnMut(&str, &Path, bool, &mut dyn FnMut()) -> InstallStep + Send;
+
 /// Streaming dashboard events — the run record rows in motion. The dashboard
 /// is a view of these; it never re-derives state (ADR 0003).
 #[derive(Clone, Debug)]
@@ -240,6 +243,8 @@ pub enum SupEvent {
     /// per-package row keeps the build reason (§H.3) and the plan row keeps
     /// the planned action.
     Archive(gsa_model::ArchiveAnnouncement),
+    /// UI-only handoff immediately before a foreground pacman subprocess.
+    InstallTerminal,
     /// One prefetch advisory (owner decision 5): loud at failure time,
     /// advisory — the lane will retry at build time. Never a run-record row.
     PrefetchWarning(String),
@@ -910,6 +915,14 @@ impl<'a> SupCtx<'a> {
             .next()
     }
 
+    fn install(&mut self, pkg: &str, recipe_dir: &Path, forced: bool) -> Option<InstallStep> {
+        let hook = self.setup.install.as_mut()?;
+        let events = &mut self.events;
+        Some(hook(pkg, recipe_dir, forced, &mut || {
+            events(&SupEvent::InstallTerminal);
+        }))
+    }
+
     fn apply_install_halt(&mut self, reason: &str, stop_dispatch: bool) {
         if is_install_refusal(reason) {
             self.refused = true;
@@ -1079,8 +1092,8 @@ impl<'a> SupCtx<'a> {
         let mut status = RowStatus::Succeeded;
         let mut rc = None;
         let mut row_reason = reason;
-        if let Some(hook) = self.setup.install.as_mut() {
-            match hook(&pkg, &recipe_dir, false) {
+        if let Some(step) = self.install(&pkg, &recipe_dir, false) {
+            match step {
                 // A claimed build still installs, so its announcement is the
                 // same one a built package gets (rule 20: one seam).
                 InstallStep::Done { announcements, .. } => {
@@ -1782,8 +1795,8 @@ pub fn run(
                                     ctx.emit(&SupEvent::Diagnostic(note));
                                 }
                             }
-                            if let Some(hook) = ctx.setup.install.as_mut() {
-                                match hook(&pkg, &recipe_dir, forced) {
+                            if let Some(step) = ctx.install(&pkg, &recipe_dir, forced) {
+                                match step {
                                     InstallStep::Done {
                                         reason: step_reason,
                                         announcements,
@@ -2621,7 +2634,7 @@ mod tests {
         let installed: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let installed_cb = std::sync::Arc::clone(&installed);
-        setup.install = Some(Box::new(move |pkg, _, _| {
+        setup.install = Some(Box::new(move |pkg, _, _, _| {
             installed_cb.lock().unwrap().push(pkg.to_string());
             if pkg == "p1" {
                 let _ =

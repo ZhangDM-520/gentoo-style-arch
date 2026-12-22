@@ -2120,6 +2120,13 @@ See [portability](portability.md) for measurement, precedence and fallback.
 
 ### K.3 Transactions and signals
 
+- During a human terminal build/install run, the dashboard clears its live
+  frame immediately before the post-build `pacman -U` is spawned. Pacman writes
+  to terminal stdout directly and its stderr is forwarded live, with lock
+  removal advice suppressed. The next supervisor event draws below the
+  transaction output. Machine runs and redirected stdout retain captured
+  transaction output and the existing event grammar.
+
 - **One `pacman -U` at a time**, serialized by the state-root mutex; makepkg's
   own dependency installs are routed through the same lock (the `PACMAN` shim).
   A system `db.lck` is NEVER deleted automatically; lock idleness is proven by

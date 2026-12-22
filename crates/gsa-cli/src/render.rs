@@ -806,9 +806,10 @@ fn render_event_human(event: &SupEvent, pkg: &dyn Fn(usize) -> String) -> String
         SupEvent::PrefetchWarning(message) => human_line(Line::Warning, &format!("⚠ {message}")),
         // A view heartbeat, never a message (the TTY dashboard redraws on
         // it) — it renders empty in BOTH vocabularies.
-        SupEvent::Tick | SupEvent::Activated { .. } | SupEvent::Reopened { .. } => {
-            return String::new()
-        }
+        SupEvent::Tick
+        | SupEvent::InstallTerminal
+        | SupEvent::Activated { .. }
+        | SupEvent::Reopened { .. } => return String::new(),
     };
     format!("{line}\n")
 }
@@ -914,9 +915,10 @@ fn render_event_machine(event: &SupEvent, pkg: &dyn Fn(usize) -> String) -> Stri
         // A view heartbeat, never a message: empty in BOTH vocabularies, so
         // a machine stream gains nothing per tick (early return — the frame
         // below terminates real lines only).
-        SupEvent::Tick | SupEvent::Activated { .. } | SupEvent::Reopened { .. } => {
-            return String::new()
-        }
+        SupEvent::Tick
+        | SupEvent::InstallTerminal
+        | SupEvent::Activated { .. }
+        | SupEvent::Reopened { .. } => return String::new(),
     };
     format!("{line}\n")
 }

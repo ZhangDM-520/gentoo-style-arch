@@ -1439,6 +1439,15 @@ pub fn announcement(
 /// One `-S` install step: decide, then (on a plan without `refuse`) register
 /// the accepted names and run the one `pacman -U` transaction.
 pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<BuiltInstall, String> {
+    install_built_package_with_terminal(recipe_dir, run, None)
+}
+
+/// An optional handoff enables live pacman output after transaction prechecks.
+pub fn install_built_package_with_terminal(
+    recipe_dir: &Path,
+    run: &InstallRun,
+    handoff: Option<&mut dyn FnMut()>,
+) -> Result<BuiltInstall, String> {
     // THIS PACKAGE WAS JUST BUILT: the archive the lane wrote is the newest
     // file, and the version-ranked chooser is what let a stale
     // higher-version archive lying in the recipe directory hijack the install
@@ -1776,14 +1785,17 @@ pub fn install_built_package(recipe_dir: &Path, run: &InstallRun) -> Result<Buil
     }
     // Rule 25(d): the provider's install stages the consumers'
     // forced-rebuild markers via the transaction itself (§E.3 gap-G1).
-    let outcome = execute_txn(&TxnRequest {
-        state_dir: run.state_dir.clone(),
-        conf: run.conf.clone(),
-        archives: install_archives,
-        pacman_args: run.pacman_args.clone(),
-        repairs: plan.repairs.clone(),
-        ownership: Some((run.run_id.clone(), ownership)),
-    });
+    let outcome = exec::execute_txn_with_terminal(
+        &TxnRequest {
+            state_dir: run.state_dir.clone(),
+            conf: run.conf.clone(),
+            archives: install_archives,
+            pacman_args: run.pacman_args.clone(),
+            repairs: plan.repairs.clone(),
+            ownership: Some((run.run_id.clone(), ownership)),
+        },
+        handoff,
+    );
     // Rule 9's complement: the before-ordering stands, but a transaction that
     // did not succeed must never leave names registered that it never
     // installed (a failed `pacman -U` installs nothing — the transaction is

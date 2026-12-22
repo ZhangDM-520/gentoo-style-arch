@@ -15,7 +15,7 @@
 
 use crate::output::{legacy, line as output_line, Line};
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use gsa_abi::{plan_waves, Subscriptions, TokenMove, WaveInputs};
@@ -29,9 +29,7 @@ use gsa_recipe::RecipeDb;
 use gsa_sched::budget::{self, Baselines, Budget, Override};
 use gsa_sched::lock;
 use gsa_sched::machine::Policy;
-use gsa_sched::supervisor::{
-    self, DependencyMode, InstallStep, PreSettle, PrefetchSetup, RunSetup, SupNode,
-};
+use gsa_sched::supervisor::{self, DependencyMode, PreSettle, PrefetchSetup, RunSetup, SupNode};
 use gsa_topo::ProjectConfig;
 
 use crate::args::Invocation;
@@ -841,78 +839,85 @@ fn run_build_with(
     // called per package on the supervisor's event loop, before its result
     // reaches the machine. `later_installs` is `later_after`'s order-truth
     // tail (rule 25(d) in-run repair coverage).
-    let install_hook: Option<Box<dyn FnMut(&str, &std::path::Path, bool) -> InstallStep + Send>> =
-        install.map(|mode| {
-            let run_id = run_id.clone();
-            let state_dir = state_dir.clone();
-            let conf = inv.config.as_ref().map(PathBuf::from);
-            let pacman_args = inv.pacman_args.clone().unwrap_or_default();
-            let register_ignorepkg = !inv.no_register_ignorepkg;
-            let origins = external.origins();
-            let external_upgrades = origins
-                .keys()
-                .filter(|id| updates.contains_recipe(id))
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            let outputs = external.outputs.clone();
-            let order = build_order_ids(&graph, &ids);
-            // Settled-lane ledger for `later_after_settled`: the hook fires
-            // per settled lane, so this is the run's landed set.
-            let mut settled: Vec<String> = Vec::new();
-            // The canonical repair-marker key map (rule 25(d), §E.3 gap-G1):
-            // the run order names recipe ids, link truth names pkgnames —
-            // this map is the ONE boundary that lets the ABI gate compare
-            // them and stage markers the consume side can read back.
-            let recipe_of_name = crate::install::workspace_recipe_of_name(&db);
-            // An excluded split is neither a future ABI repair nor a
-            // workspace pinner exemption, even if named like its base.
-            let workspace_names: Vec<String> = crate::install::workspace_output_names(&db)
-                .into_iter()
-                .filter(|name| {
-                    let id = recipe_of_name.get(name).unwrap_or(name);
-                    outputs
-                        .get(id)
-                        .is_none_or(|selected| selected.contains(name))
-                })
-                .collect();
-            Box::new(
-                move |pkg: &str, recipe_dir: &std::path::Path, forced: bool| {
-                    // Rule 25(d) coverage reads the ORDER, minus what has
-                    // already settled (see `later_after_settled`).
-                    let later = later_after_settled(&order, pkg, &settled);
-                    settled.push(pkg.to_string());
-                    // A remediation force build installs in force mode (fish
-                    // `lane_force_install=1`): never the same-version skip.
-                    let mode = if forced || external_upgrades.contains(pkg) {
-                        DecideMode::Force
-                    } else {
-                        mode
-                    };
-                    let run = InstallRun {
-                        origin: origins.get(pkg).cloned(),
-                        outputs: outputs.get(pkg).cloned(),
-                        run_id: run_id.clone(),
-                        recipe_id: pkg.to_string(),
-                        mode,
-                        state_dir: state_dir.clone(),
-                        conf: conf.clone(),
-                        pacman_args: pacman_args.clone(),
-                        register_ignorepkg,
-                        later_installs: later,
-                        recipe_of_name: recipe_of_name.clone(),
-                        workspace_names: workspace_names.clone(),
-                        // `--with` members ride EVERY install step's plan:
-                        // only the step whose provider drifts adopts them
-                        // (`Plan::with_used`), so the other steps transact
-                        // exactly their own archive.
-                        with: with_archives.clone(),
-                    };
-                    crate::install::install_step_from_result(gsa_install::install_built_package(
-                        recipe_dir, &run,
-                    ))
-                },
-            ) as Box<dyn FnMut(&str, &std::path::Path, bool) -> InstallStep + Send>
-        });
+    let install_hook: Option<Box<supervisor::InstallHook>> = install.map(|mode| {
+        let run_id = run_id.clone();
+        let state_dir = state_dir.clone();
+        let conf = inv.config.as_ref().map(PathBuf::from);
+        let pacman_args = inv.pacman_args.clone().unwrap_or_default();
+        let register_ignorepkg = !inv.no_register_ignorepkg;
+        let origins = external.origins();
+        let external_upgrades = origins
+            .keys()
+            .filter(|id| updates.contains_recipe(id))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let outputs = external.outputs.clone();
+        let order = build_order_ids(&graph, &ids);
+        // Settled-lane ledger for `later_after_settled`: the hook fires
+        // per settled lane, so this is the run's landed set.
+        let mut settled: Vec<String> = Vec::new();
+        // The canonical repair-marker key map (rule 25(d), §E.3 gap-G1):
+        // the run order names recipe ids, link truth names pkgnames —
+        // this map is the ONE boundary that lets the ABI gate compare
+        // them and stage markers the consume side can read back.
+        let recipe_of_name = crate::install::workspace_recipe_of_name(&db);
+        // An excluded split is neither a future ABI repair nor a
+        // workspace pinner exemption, even if named like its base.
+        let workspace_names: Vec<String> = crate::install::workspace_output_names(&db)
+            .into_iter()
+            .filter(|name| {
+                let id = recipe_of_name.get(name).unwrap_or(name);
+                outputs
+                    .get(id)
+                    .is_none_or(|selected| selected.contains(name))
+            })
+            .collect();
+        let live_install = crate::output::is_human() && std::io::stdout().is_terminal();
+        Box::new(
+            move |pkg: &str,
+                  recipe_dir: &std::path::Path,
+                  forced: bool,
+                  handoff: &mut dyn FnMut()| {
+                // Rule 25(d) coverage reads the ORDER, minus what has
+                // already settled (see `later_after_settled`).
+                let later = later_after_settled(&order, pkg, &settled);
+                settled.push(pkg.to_string());
+                // A remediation force build installs in force mode (fish
+                // `lane_force_install=1`): never the same-version skip.
+                let mode = if forced || external_upgrades.contains(pkg) {
+                    DecideMode::Force
+                } else {
+                    mode
+                };
+                let run = InstallRun {
+                    origin: origins.get(pkg).cloned(),
+                    outputs: outputs.get(pkg).cloned(),
+                    run_id: run_id.clone(),
+                    recipe_id: pkg.to_string(),
+                    mode,
+                    state_dir: state_dir.clone(),
+                    conf: conf.clone(),
+                    pacman_args: pacman_args.clone(),
+                    register_ignorepkg,
+                    later_installs: later,
+                    recipe_of_name: recipe_of_name.clone(),
+                    workspace_names: workspace_names.clone(),
+                    // `--with` members ride EVERY install step's plan:
+                    // only the step whose provider drifts adopts them
+                    // (`Plan::with_used`), so the other steps transact
+                    // exactly their own archive.
+                    with: with_archives.clone(),
+                };
+                crate::install::install_step_from_result(
+                    gsa_install::install_built_package_with_terminal(
+                        recipe_dir,
+                        &run,
+                        live_install.then_some(handoff),
+                    ),
+                )
+            },
+        ) as Box<supervisor::InstallHook>
+    });
     // ── the post-build registration hook (contract §J.4) ────────────────
     // Every successful build records its instance in the hash-bound binpkg
     // index and enforces the topology-derived retention budget (N=2 hubs /
@@ -1178,8 +1183,12 @@ fn run_build_with(
     let run_result = supervisor::run(
         setup,
         &mut |event| {
-            let line = render::render_event(event, &event_ids);
-            view.handle(event, &line, out);
+            if matches!(event, supervisor::SupEvent::InstallTerminal) {
+                view.yield_terminal(out);
+            } else {
+                let line = render::render_event(event, &event_ids);
+                view.handle(event, &line, out);
+            }
         },
         err,
     );

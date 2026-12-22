@@ -111,6 +111,7 @@ pub struct View {
     spinner: usize,
     rows_drawn: usize,
     box_active: bool,
+    terminal_yielded: bool,
     width: usize,
     last_status: u64,
 }
@@ -147,6 +148,7 @@ impl View {
             spinner: 1,
             rows_drawn: 0,
             box_active: false,
+            terminal_yielded: false,
             width: if interactive { terminal_width() } else { 0 },
             // Fish starts the 10 s STATUS clock at run start: the first hint
             // is never immediate.
@@ -204,6 +206,11 @@ impl View {
                 self.last_event = line.trim_end().to_string();
             }
         }
+        if self.terminal_yielded {
+            // The child may leave its last line unterminated.
+            let _ = write!(out, "\r\n");
+            self.terminal_yielded = false;
+        }
         if self.interactive {
             self.redraw(out);
         } else {
@@ -217,6 +224,18 @@ impl View {
     /// record, never a fourth derivation of the run's state.
     pub fn progress(&self) -> &Progress {
         &self.progress
+    }
+
+    /// Remove the live frame before pacman writes directly to the terminal.
+    pub fn yield_terminal(&mut self, out: &mut dyn Write) {
+        if self.interactive {
+            for _ in 0..self.rows_drawn {
+                let _ = write!(out, "\x1b[1A\r\x1b[2K");
+            }
+            self.finish(out);
+        }
+        self.terminal_yielded = true;
+        let _ = out.flush();
     }
 
     /// Restore the terminal when the box is done (and before any other

@@ -8,9 +8,10 @@
 //! open-file-descriptor scan, never by filenames.
 
 use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// One install transaction's inputs.
@@ -203,10 +204,53 @@ fn await_db_lock(db_root: &Path) -> Result<(), String> {
     )
 }
 
+/// Preserve pacman's stdout TTY and drain stderr on the supervisor thread,
+/// which already owns the CLI's terminal writers.
+fn foreground_output(cmd: &mut Command) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut reader = BufReader::new(child.stderr.take().expect("piped pacman stderr"));
+    let mut stderr = Vec::new();
+    let mut line = Vec::new();
+    let mut terminal = io::stderr();
+    let mut lock_error = false;
+    while let Ok(1..) = reader.read_until(b'\n', &mut line) {
+        let text = String::from_utf8_lossy(&line);
+        // Keep the raw stderr for classification, but suppress pacman's
+        // advice to remove a lock which may belong to a live transaction.
+        lock_error |= text.contains("unable to lock database");
+        let lock_advice = lock_error
+            && (text.contains("package manager is not already")
+                || (text.contains("you can remove") && text.contains("db.lck")));
+        if !lock_advice {
+            let _ = terminal.write_all(&line);
+            let _ = terminal.flush();
+        }
+        stderr.append(&mut line);
+    }
+    drop(reader);
+    let status = child.wait()?;
+    Ok(Output {
+        status,
+        stdout: Vec::new(),
+        stderr,
+    })
+}
+
 /// Run the ONE `pacman -U` transaction for this call, serialized through the
 /// state-root mutex. `-S` runs call this once per built package (an install
 /// transaction per package, install-before-dependents); `-U` runs once.
 pub fn execute_txn(req: &TxnRequest) -> TxnOutcome {
+    execute_txn_with_terminal(req, None)
+}
+
+pub(crate) fn execute_txn_with_terminal(
+    req: &TxnRequest,
+    handoff: Option<&mut dyn FnMut()>,
+) -> TxnOutcome {
     // Rule 25(d): the consumers' forced-rebuild markers stage BEFORE the
     // transaction lands (fish `repair_marker_write`) — fail-closed, a
     // marker that cannot be recorded aborts with nothing mutated.
@@ -247,7 +291,15 @@ pub fn execute_txn(req: &TxnRequest) -> TxnOutcome {
     };
 
     let mut cmd = sudo_pacman_command(req);
-    match cmd.output() {
+    let live = handoff.is_some();
+    let output = match handoff {
+        Some(handoff) => {
+            handoff();
+            foreground_output(&mut cmd)
+        }
+        None => cmd.output(),
+    };
+    match output {
         Err(e) => {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 TxnOutcome::SudoLost
@@ -300,7 +352,7 @@ pub fn execute_txn(req: &TxnRequest) -> TxnOutcome {
                 .unwrap_or_else(|| {
                     // No prose at all: name the exit status instead of
                     // inventing a cause.
-                    if stdout.trim().is_empty() {
+                    if !live && stdout.trim().is_empty() {
                         format!("pacman -U exited {rc} with no output")
                     } else {
                         format!("pacman -U exited {rc}")
