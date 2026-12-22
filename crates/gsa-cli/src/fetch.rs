@@ -143,10 +143,10 @@ fn run_fetch_only_inner(
     // world state (rule 71), and guessing would fetch a set the build will
     // not reproduce. `--leaf` builds exactly what was named.
     let (world, installed) = if inv.leaf {
-        (None, gsa_install::LocalDb::default())
+        (None, None)
     } else {
         match external.installed_world(inv, &graph, &db) {
-            Ok((world, local)) => (Some(world), local),
+            Ok((world, local)) => (Some(world), Some(local)),
             Err(message) => {
                 return Err(Exit::Refuse(Refusal::noted(
                     RefusalClass::StartupRefused,
@@ -174,9 +174,15 @@ fn run_fetch_only_inner(
     // only the named targets left the run to discover a missing source later
     // with no network (external review, 2026-11-12). The same seam decides and
     // the same note announces it; `--leaf` stays exact.
-    if let Err(message) =
-        crate::prepare::apply_missing_prerequisites(&mut selection, &ctx, &installed, inv, err)
-    {
+    if let Err(message) = crate::prepare::apply_missing_prerequisites(
+        &mut selection,
+        &ctx,
+        installed
+            .as_ref()
+            .map_or(&gsa_install::LocalDb::default(), |db| db.descriptors()),
+        inv,
+        err,
+    ) {
         // An unreadable installed DB cannot answer "what is missing", and
         // guessing would fetch a set the build will not reproduce.
         return Err(Exit::Refuse(Refusal::noted(

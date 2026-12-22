@@ -49,8 +49,7 @@ pub use provides::{
     base_lib_ok, is_soname_name, provide_covers, provide_name, soname_stem, stock_name, BASE_LIBS,
 };
 pub use records::{
-    record_install, subscriptions_for_install, subscriptions_path, Subscription, Subscriptions,
-    NO_TOKEN,
+    record_install, subscription_needs, subscriptions_path, Subscription, Subscriptions, NO_TOKEN,
 };
 pub use revdep::{
     load_preserved, preserved_registry_path, render as render_revdep, revdep_report,

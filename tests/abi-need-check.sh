@@ -1372,4 +1372,90 @@ out=$(printf 'pkg-optional\n' |
     GSA_ABI_NEED_CHECK_CACHE="$tmp/cache" "$tool" --from-names 2>/dev/null) || status=$?
 [[ $status == 1 ]] || fail "an unreadable .PKGINFO was read as 'optional' (want 1), got $status: $out"
 
+# One retained consumer needs two retiring libraries. The owner lookup
+# falls back from pacman to the local DB and is shared by both findings.
+hook_single_census() {
+    local dir="$tmp/hook-census"
+    local db="$dir/db" cache="$dir/cache" host="$dir/root"
+    local out err expected status=0
+    mkdir -p "$db/local/provider-1-1" "$db/local/retained-1-1" "$cache" \
+        "$host/usr/lib" "$host/usr/bin" "$dir/bin" "$dir/provider" "$dir/helper"
+    cp -L /usr/lib/libc.so.6 "$host/usr/lib/"
+    make_lib "$host/usr/lib" libgsa-census-a.so.1 libgsa-census-a.so.1
+    make_lib "$host/usr/lib" libgsa-census-b.so.1 libgsa-census-b.so.1
+    printf 'int main(void){return 0;}\n' |
+        cc -x c - -Wl,--no-as-needed -L"$host/usr/lib" \
+            -l:libgsa-census-a.so.1 -l:libgsa-census-b.so.1 -o "$host/usr/bin/retained"
+    printf '%%NAME%%\nprovider\n' >"$db/local/provider-1-1/desc"
+    printf '%%FILES%%\nusr/lib/libgsa-census-a.so.1\nusr/lib/libgsa-census-b.so.1\n' \
+        >"$db/local/provider-1-1/files"
+    printf '%%NAME%%\nretained\n' >"$db/local/retained-1-1/desc"
+    printf '%%FILES%%\nusr/bin/retained\n' >"$db/local/retained-1-1/files"
+    cat >"$dir/bin/pacman" <<EOF
+#!/usr/bin/env bash
+[[ \$1 == -Qoq ]] && printf '%s\n' "\$2" >>"$dir/owners"
+exit 1
+EOF
+    chmod +x "$dir/bin/pacman"
+    make_pkgroot "$dir/provider" provider
+    make_pkgroot "$dir/helper" helper
+    tar --zstd -cf "$cache/provider-2-1-any.pkg.tar.zst" -C "$dir/provider" .
+    cp "$cache/provider-2-1-any.pkg.tar.zst" "$cache/provider-1-1-any.pkg.tar.zst"
+    touch -d @1 "$cache/provider-1-1-any.pkg.tar.zst"
+    tar --zstd -cf "$cache/helper-1-1-any.pkg.tar.zst" -C "$dir/helper" .
+    local env_args=(PATH="$dir/bin:$PATH" GSA_ABI_NEED_CHECK_ROOT="$host"
+        GSA_ABI_NEED_CHECK_LOCALDB="$db" GSA_ABI_NEED_CHECK_CACHE="$cache"
+        GSA_ABI_NEED_CHECK_FACTCACHE="$dir/facts")
+    local trace=()
+    if command -v strace >/dev/null; then
+        trace=(strace -f -e trace=openat -P "$cache" -P "$db/local" -o "$dir/trace")
+    else
+        printf 'SKIP hook census syscall counts (strace unavailable)\n'
+    fi
+    out=$(printf 'provider\nhelper\n' | env "${env_args[@]}" "${trace[@]}" \
+        "$tool" --from-names 2>"$dir/stderr") || status=$?
+    expected=$(cat <<'EOF'
+warning: abi-need-check: provider: drops libgsa-census-a.so.1 (installed consumers: retained)
+abi-need-check: need-rebuild retained libgsa-census-a.so.1
+warning: abi-need-check: provider: drops libgsa-census-b.so.1 (installed consumers: retained)
+abi-need-check: need-rebuild retained libgsa-census-b.so.1
+EOF
+    )
+    [[ $status == 0 && $out == "$expected" ]] ||
+        fail "census warning rows changed: status=$status $out"
+    err=$(<"$dir/stderr")
+    [[ $err == 'warning: abi-need-check: provider: multiple cached archives; checking provider-2-1-any.pkg.tar.zst (pacman supplied no version)' ]] ||
+        fail "census cache ambiguity changed: $err"
+    local cache_opens=unmeasured db_opens=unmeasured owner_calls
+    owner_calls=$(wc -l <"$dir/owners")
+    if ((${#trace[@]})); then
+        cache_opens=$(grep -Fc "\"$cache\"" "$dir/trace") || :
+        db_opens=$(grep -Fc "\"$db/local\"" "$dir/trace") || :
+    fi
+    [[ $owner_calls == 1 && ( $cache_opens == unmeasured || ( $cache_opens == 1 && $db_opens == 1 ) ) ]] ||
+        fail "hook census counts: cache=$cache_opens local DB=$db_opens owner=$owner_calls (want 1 each)"
+
+    # Preserve strict reads of prefix candidates, even if the candidate is
+    # a distinct package. Its unreadable desc must not poison other names.
+    mkdir -p "$db/local/provider-extra-1-1/desc"
+    status=0
+    out=$(printf 'helper\nprovider\n' | env "${env_args[@]}" \
+        "$tool" --from-names 2>/dev/null) || status=$?
+    [[ $status == 1 && $out == "abi-need-check: provider: local DB desc is unreadable ("* ]] ||
+        fail "unreadable census candidate changed: status=$status $out"
+
+    status=0
+    out=$(printf 'provider\nhelper\n' | env "${env_args[@]}" "${trace[@]}" \
+        "$tmp/pacman" -U "$cache/provider-2-1-any.pkg.tar.zst" 2>/dev/null) || status=$?
+    [[ $status == 0 && $out == *'provider: skipped (local file install'* &&
+        $out == *'helper: skipped (local file install'* ]] ||
+        fail "local install ran the hook census: status=$status $out"
+    if ((${#trace[@]})); then
+        if grep -Fq -e "\"$cache\"" -e "\"$db/local\"" "$dir/trace"; then
+            fail "local install opened the hook cache or DB"
+        fi
+    fi
+}
+hook_single_census
+
 printf 'abi-need-check fixture: ok\n' 

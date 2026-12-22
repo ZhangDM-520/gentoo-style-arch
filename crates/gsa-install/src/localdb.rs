@@ -63,6 +63,39 @@ pub struct LocalDb {
     pub unreadable: Vec<String>,
 }
 
+/// Installed descriptors with file-list readability established. Only an ABI
+/// caller needs to turn the retained text into normalized and indexed paths.
+pub struct LocalCensus {
+    descriptors: LocalDb,
+    file_lists: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum FileLists {
+    Omit,
+    Retain,
+    Paths,
+    Index,
+}
+
+impl LocalCensus {
+    pub fn load(db_root: &Path) -> Result<Self, String> {
+        LocalDb::read_at(LocalDb::configured_probe_root(), db_root, FileLists::Retain)
+    }
+
+    pub fn descriptors(&self) -> &LocalDb {
+        &self.descriptors
+    }
+
+    pub fn full_db(&self) -> LocalDb {
+        let mut db = self.descriptors.clone();
+        for (name, text) in &self.file_lists {
+            db.packages.get_mut(name).expect("descriptor read").files = db.index_files(text);
+        }
+        db
+    }
+}
+
 /// Parse one pacman local-DB entry file (`desc`/`files`): `%KEY%` headers,
 /// values until the next blank line or header.
 fn parse_sections(text: &str) -> BTreeMap<String, Vec<String>> {
@@ -120,6 +153,10 @@ fn normalize_path(path: &str) -> &str {
     path.strip_prefix('/').unwrap_or(path)
 }
 
+fn owned_paths(text: &str) -> impl Iterator<Item = String> + '_ {
+    section_lines(text, "FILES").map(|path| normalize_path(path).to_string())
+}
+
 impl LocalDb {
     pub(crate) fn entry_identity(&self, name: &str) -> Option<EntryIdentity> {
         self.identities.get(name).copied()
@@ -137,24 +174,75 @@ impl LocalDb {
     /// must never look like an operator knob (the `_GSA_STOP_GRACE_S`
     /// convention).
     pub fn load(db_root: &Path) -> Result<LocalDb, String> {
-        let probe_root = std::env::var_os("_GSA_TEST_PROBE_ROOT")
+        Self::load_at(Self::configured_probe_root(), db_root)
+    }
+
+    fn configured_probe_root() -> PathBuf {
+        std::env::var_os("_GSA_TEST_PROBE_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_default();
-        Self::load_at(probe_root, db_root)
+            .unwrap_or_default()
+    }
+
+    /// Metadata-only reports do not need to open file lists.
+    pub fn load_descriptors(db_root: &Path) -> Result<LocalDb, String> {
+        Ok(Self::read_at(PathBuf::new(), db_root, FileLists::Omit)?.descriptors)
+    }
+
+    /// Load package file lists without building the path index used by
+    /// install decisions. Settlement only reads individual package rows.
+    pub(crate) fn load_paths(db_root: &Path) -> Result<Self, String> {
+        Ok(Self::read_at(Self::configured_probe_root(), db_root, FileLists::Paths)?.descriptors)
+    }
+
+    /// The report's ELF view owns the only basename index it needs.
+    pub fn load_abi_view(db_root: &Path) -> Result<gsa_abi::InstalledView, String> {
+        Self::load_paths(db_root).map(Self::into_abi_view)
+    }
+
+    pub(crate) fn into_abi_view(self) -> gsa_abi::InstalledView {
+        let probe_root = if self.root.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            self.root
+        };
+        gsa_abi::InstalledView::with_root(
+            probe_root,
+            self.packages
+                .into_values()
+                .map(|pkg| gsa_abi::InstalledPkg {
+                    name: pkg.name,
+                    version: pkg.version,
+                    provides: pkg.provides,
+                    depends: pkg.depends,
+                    files: pkg.files,
+                }),
+        )
     }
 
     /// `load` with an explicit owned-file probe root (empty = production
     /// `/`): fixtures materialize owned files under a synthetic root to pin
     /// BOTH halves of rule 25(b) file truth — the `from_packages_at` twin.
     pub fn load_at(probe_root: PathBuf, db_root: &Path) -> Result<LocalDb, String> {
+        Ok(Self::read_at(probe_root, db_root, FileLists::Index)?.descriptors)
+    }
+
+    fn read_at(
+        probe_root: PathBuf,
+        db_root: &Path,
+        file_lists: FileLists,
+    ) -> Result<LocalCensus, String> {
         let local = db_root.join("local");
-        let mut db = LocalDb {
-            root: probe_root,
-            ..LocalDb::default()
+        let mut census = LocalCensus {
+            descriptors: LocalDb {
+                root: probe_root,
+                ..LocalDb::default()
+            },
+            file_lists: Vec::new(),
         };
+        let db = &mut census.descriptors;
         let entries = match std::fs::read_dir(&local) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(db),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(census),
             Err(e) => return Err(format!("cannot read {}: {e}", local.display())),
         };
         for entry in entries {
@@ -193,29 +281,26 @@ impl LocalDb {
             let depends = sections.get("DEPENDS").cloned().unwrap_or_default();
             let base = first(&sections, "BASE");
             let package_desc = first(&sections, "DESC");
-            let mut files: Vec<String> = Vec::new();
-            match std::fs::read_to_string(dir.join("files")) {
-                Ok(files_text) => {
-                    for path in section_lines(&files_text, "FILES") {
-                        files.push(normalize_path(path).to_string());
+            let mut files = Vec::new();
+            if !matches!(file_lists, FileLists::Omit) {
+                let files_text = match std::fs::read_to_string(dir.join("files")) {
+                    Ok(text) => text,
+                    // A missing list is legal for a package owning nothing.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => {
+                        let note = format!("{}/files: {e}", dir.display());
+                        gsa_model::diagnostic::note(&format!(
+                            "unreadable local-DB file list {note}"
+                        ));
+                        db.unreadable.push(note);
+                        String::new()
                     }
-                }
-                // No `files` file is legal (a package owning nothing); a
-                // `files` that exists and cannot be read is an unknown owned
-                // set, which is exactly what the link and soname gates read.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    let note = format!("{}/files: {e}", dir.display());
-                    gsa_model::diagnostic::note(&format!("unreadable local-DB file list {note}"));
-                    db.unreadable.push(note);
-                }
-            }
-            for path in &files {
-                if let Some(base_name) = path.rsplit('/').next() {
-                    db.basenames
-                        .entry(base_name.to_string())
-                        .or_default()
-                        .push(path.to_string());
+                };
+                match file_lists {
+                    FileLists::Retain => census.file_lists.push((name.clone(), files_text)),
+                    FileLists::Paths => files = owned_paths(&files_text).collect(),
+                    FileLists::Index => files = db.index_files(&files_text),
+                    FileLists::Omit => unreachable!(),
                 }
             }
             let metadata = std::fs::metadata(&dir).ok();
@@ -245,7 +330,20 @@ impl LocalDb {
                 },
             );
         }
-        Ok(db)
+        Ok(census)
+    }
+
+    fn index_files(&mut self, text: &str) -> Vec<String> {
+        let files = owned_paths(text).collect::<Vec<_>>();
+        for path in &files {
+            if let Some(base_name) = path.rsplit('/').next() {
+                self.basenames
+                    .entry(base_name.to_string())
+                    .or_default()
+                    .push(path.to_string());
+            }
+        }
+        files
     }
 
     pub fn get(&self, name: &str) -> Option<&InstalledPackage> {

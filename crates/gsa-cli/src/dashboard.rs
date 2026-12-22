@@ -394,14 +394,20 @@ impl View {
             return vec!["  · idle".to_string(); 3];
         };
         let log = gsa_model::log_path(&self.state_dir, pkg);
-        let mut text = String::new();
+        // Read only a bounded suffix, while never crossing the lane start.
+        let mut bytes = Vec::new();
         if let Ok(mut file) = std::fs::File::open(&log) {
             use std::io::{Read, Seek};
-            let _ = file.seek(std::io::SeekFrom::Start(offset));
-            let _ = file.read_to_string(&mut text);
+            if let Ok(end) = file.seek(std::io::SeekFrom::End(0)) {
+                let start = offset.max(end.saturating_sub(64 * 1024));
+                if start <= end && file.seek(std::io::SeekFrom::Start(start)).is_ok() {
+                    let _ = file.take(end - start).read_to_end(&mut bytes);
+                }
+            }
         }
-        let lines: Vec<String> = text.lines().map(sanitize).collect();
-        let tail = &lines[lines.len().saturating_sub(3)..];
+        let text = String::from_utf8_lossy(&bytes);
+        let mut tail: Vec<_> = text.lines().rev().take(3).map(sanitize).collect();
+        tail.reverse();
         let mut rows = Vec::with_capacity(3);
         for i in 0..3 {
             match tail.get(i).filter(|line| !line.is_empty()) {
@@ -467,6 +473,41 @@ mod tests {
                 reason: "test".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn dashboard_bounded_tail() {
+        use std::io::Write as _;
+        let state = std::env::temp_dir().join(format!("gsa-tail-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("logs")).unwrap();
+        let path = state.join("logs/p1.log");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"old lane\n").unwrap();
+        let offset = 9;
+        let block = b"discarded short line\n".repeat(4096);
+        for _ in 0..800 {
+            file.write_all(&block).unwrap();
+        }
+        file.write_all(b"first\nsecond\nthird\xff\n").unwrap();
+        drop(file);
+        let view = View::new(false, state.clone(), vec![id("p1")], 1, Vec::new());
+        assert_eq!(
+            view.tail_rows(Some(("p1", offset))),
+            ["  > first", "  > second", "  > third�"]
+        );
+        std::fs::write(&path, b"short").unwrap();
+        assert_eq!(
+            view.tail_rows(Some(("p1", offset))),
+            ["  · no output yet"; 3]
+        );
+        std::fs::write(&path, format!("{}\x1b[31mend", "x".repeat(100_000))).unwrap();
+        let rows = view.tail_rows(Some(("p1", 0)));
+        assert!(rows[0].ends_with("end") && !rows[0].contains('\x1b'));
+        assert!(style::visible_width(&fit(&rows[0], 40)) <= 39);
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::write(&path, b"part").unwrap();
+        assert_eq!(view.tail_rows(Some(("p1", 0)))[0], "  > part");
+        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]

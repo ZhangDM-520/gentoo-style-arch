@@ -37,7 +37,7 @@
 //! Rows: `audit <family> <clean|N finding(s)>` summary, then
 //! `<family> <subject> <detail…>` findings.
 
-use gsa_install::localdb::pacman_db_root;
+use gsa_install::{localdb::pacman_db_root, LocalDb};
 use gsa_qa::input::{collect_archives_checked, load_workspace, QaInput, QaInstalled};
 
 use crate::{hygiene, MaintCtx, Row};
@@ -204,9 +204,9 @@ fn toolchain_edges(root: &std::path::Path, ctx: &MaintCtx<'_>) -> Vec<(String, S
 
 /// The `installed-pgo` family: files of installed PGO-instrumenting recipes
 /// whose bytes still carry a baked profiling destination.
-fn installed_pgo(ctx: &MaintCtx<'_>) -> Vec<(String, String)> {
+fn installed_pgo(ctx: &MaintCtx<'_>, db: Result<&LocalDb, &str>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let db = match gsa_install::LocalDb::load(&pacman_db_root()) {
+    let db = match db {
         Ok(db) => db,
         Err(_) => return vec![("(local-db)".to_string(), "unreadable".to_string())],
     };
@@ -245,7 +245,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn recipe_contract(root: &std::path::Path) -> Vec<(String, String)> {
+fn recipe_contract(root: &std::path::Path, db: Result<&LocalDb, &str>) -> Vec<(String, String)> {
     match load_workspace(root) {
         Ok(workspace) => {
             let mut archive_warn = Vec::new();
@@ -259,7 +259,7 @@ fn recipe_contract(root: &std::path::Path) -> Vec<(String, String)> {
                             }
                         }
                     }
-                    match gsa_install::LocalDb::load(&pacman_db_root()) {
+                    match db {
                         Ok(db) => {
                             let installed: Vec<QaInstalled> = db
                                 .packages()
@@ -329,10 +329,11 @@ pub fn report(ctx: &MaintCtx<'_>) -> Vec<Row> {
     push_family(&mut rows, "stale-artifact", stale);
 
     if let Some(root) = ctx.workspace() {
-        let qa = recipe_contract(root);
+        let installed = LocalDb::load(&pacman_db_root()).map_err(|error| error.to_string());
+        let qa = recipe_contract(root, installed.as_ref().map_err(String::as_str));
         push_family(&mut rows, "recipe-contract", qa);
 
-        let pgo = installed_pgo(ctx);
+        let pgo = installed_pgo(ctx, installed.as_ref().map_err(String::as_str));
         push_family(&mut rows, "installed-pgo", pgo);
 
         let recipe_integrity = recipe_integrity(ctx);

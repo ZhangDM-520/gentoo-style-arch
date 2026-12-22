@@ -685,13 +685,15 @@ fn execute(
             .map(|url| {
                 if command == Command::Plan
                     || command == Command::QueryUpdates
-                    || gsa_model::privilege::effective_uid() == 0
                     || std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_some()
                 {
+                    catalog::resolve_for_build(&url, err).map_err(cmd_error)
+                } else if let Some(cached) = catalog::for_report(&url, err) {
+                    Ok(cached)
+                } else if gsa_model::privilege::effective_uid() == 0 {
                     catalog::load_for_build(&url).map_err(cmd_error)
                 } else {
-                    catalog::for_report(&url, err)
-                        .ok_or_else(|| cmd_error(format!("cannot load recipe catalog from {url}")))
+                    Err(cmd_error(format!("cannot load recipe catalog from {url}")))
                 }
             })
             .transpose()?
@@ -704,37 +706,10 @@ fn execute(
     } else {
         resolve_workspace(inv)?
     };
-    let mut project = match &catalog {
+    let project = match &catalog {
         Some(catalog) => catalog.project(&root).map_err(cmd_error)?,
         None => load_project(&root).map_err(|e| cmd_error(e.to_string()))?,
     };
-    if external_plan {
-        let mut invocation = inv.clone();
-        let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
-        let mut external = external::plan_project(
-            &project,
-            &root,
-            catalog.as_ref(),
-            &user_sets,
-            &mut invocation,
-            &Default::default(),
-            err,
-        )
-        .map_err(|error| error.0)?;
-        external.topology(&mut project).map_err(cmd_error)?;
-        let graph = Graph::build(&project.topology.records)
-            .map_err(|error| cmd_error(error.to_string()))?;
-        let db = external
-            .recipe_db(&root, &graph, catalog.as_ref())
-            .map_err(cmd_error)?;
-        let ctx = Ctx {
-            project: &project,
-            graph: &graph,
-            db: &db,
-            user_sets,
-        };
-        return build::plan_only(&ctx, &invocation, &project, &root, &mut external, out, err);
-    }
     let graph = Graph::build(&project.topology.records)
         .map_err(|e| cmd_error(format!("recipe topology: {e}")))?;
 
@@ -760,6 +735,33 @@ fn execute(
         db: &db,
         user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
     };
+
+    if external_plan {
+        let mut invocation = inv.clone();
+        let mut external = external::plan_context(
+            &ctx,
+            &mut invocation,
+            catalog.as_ref(),
+            &Default::default(),
+            err,
+        )
+        .map_err(|error| error.0)?;
+        if let Some(project) = external.overlay_project(&project).map_err(cmd_error)? {
+            let expanded_graph = Graph::build(&project.topology.records)
+                .map_err(|error| cmd_error(error.to_string()))?;
+            let db = external
+                .overlay_db(&db, &expanded_graph, graph.records().len())
+                .map_err(cmd_error)?;
+            let ctx = Ctx {
+                project: &project,
+                graph: &expanded_graph,
+                db: &db,
+                user_sets: ctx.user_sets,
+            };
+            return build::plan_only(&ctx, &invocation, &project, &root, &mut external, out, err);
+        }
+        return build::plan_only(&ctx, &invocation, &project, &root, &mut external, out, err);
+    }
 
     match command {
         Command::Topology
@@ -803,13 +805,13 @@ fn execute(
                 // refusal a run would make (rule 71).
                 let mut world_error: Option<String> = None;
                 let (world, installed) = if inv.leaf {
-                    (None, gsa_install::LocalDb::default())
+                    (None, None)
                 } else {
                     match crate::world::InstalledWorld::load(inv, &graph, &db) {
-                        Ok((world, local)) => (Some(world), local),
+                        Ok((world, local)) => (Some(world), Some(local)),
                         Err(message) => {
                             world_error = Some(message);
-                            (None, gsa_install::LocalDb::default())
+                            (None, None)
                         }
                     }
                 };
@@ -833,7 +835,9 @@ fn execute(
                         Vec::new()
                     }
                     None => {
-                        match prepare::missing_prerequisite_ids(&selection, &ctx, inv, &installed) {
+                        let empty = gsa_install::LocalDb::default();
+                        let local = installed.as_ref().map_or(&empty, |db| db.descriptors());
+                        match prepare::missing_prerequisite_ids(&selection, &ctx, inv, local) {
                             Ok(ids) => ids
                                 .iter()
                                 .filter_map(|id| RecipeId::new(id.as_str()).ok())
@@ -1190,6 +1194,10 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         Ok(Parsed::Hidden(Hidden::Complete(words))) => {
             // Shell completion (§D.1): advisory and fail-soft.
             complete::run(&words, out)
+        }
+        Ok(Parsed::Hidden(Hidden::RefreshCompletionCatalog(url))) => {
+            catalog::refresh_completion(&url);
+            RC_OK
         }
         Ok(Parsed::Hidden(Hidden::PrintCompletion(shell))) => {
             complete::print_wrapper(&shell, out, err)

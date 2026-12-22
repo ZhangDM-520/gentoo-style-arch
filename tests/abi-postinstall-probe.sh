@@ -216,6 +216,9 @@ case ${args[0]:-} in
         [[ $a == *.pkg.tar.zst ]] || continue
         printf '%s\n' "$a" >>"${GSA_FAKE_DB_DIR:?}/installed.list"
     done
+    if [[ -d $GSA_FAKE_DB_DIR/settled ]]; then
+        cp -a "$GSA_FAKE_DB_DIR/settled/." "$GSA_FAKE_DB_DIR/local/"
+    fi
     exit 0
     ;;
 -Ql)
@@ -377,6 +380,65 @@ seam_rows C
 [[ $(rr2_decision app-git decision <<<"$SEAM_OUTPUT") == install ]] ||
     fail "C: decision is not install: $SEAM_OUTPUT"
 checks=$((checks + 2))
+
+# Checked installs read each archive's metadata, shipped surface, PGO
+# evidence and dynamic surface once. The settlement has to see a
+# dependency that first appears inside the pacman transaction.
+checked_install_evidence_reuse() {
+    reset_case
+    stage_archive app-git
+    stage_archive libs-git
+    local app="$ws/packages/app-git/app-git-1.0.0-1-x86_64.pkg.tar.zst"
+    local libs="$ws/packages/libs-git/libs-git-1.0.0-1-x86_64.pkg.tar.zst"
+    local status=0 out archive opens
+    if command -v strace >/dev/null; then
+        out=$(cd "$ws" && strace -f -e trace=openat -P "$app" -P "$libs" -o "$tmp/decision.trace" \
+            "$GSA_TEST_GSA_BIN" --install-decide checked "$app" "$libs" 2>&1) || status=$?
+        [[ $status == 0 && $out == $'app-git install ok\nlibs-git install ok' ]] ||
+            fail "checked evidence changed split-batch decisions: status=$status $out"
+        for archive in "$app" "$libs"; do
+            opens=$(grep -Fc "\"$archive\"" "$tmp/decision.trace") || :
+            [[ $opens == 4 ]] || fail "checked install opened ${archive##*/} $opens times (want 4)"
+        done
+    else
+        printf 'SKIP checked install syscall counts (strace unavailable)\n'
+    fi
+
+    # The old DB has no provider; the split batch's shipped bytes admit
+    # the install. Its record must name the declared provider from the
+    # fresh DB, ahead of an alternate package claiming the same file.
+    db_install aa-file-owner 1-1 -- usr/lib/libgreet.so.1
+    mkdir -p "$ws/db/settled"
+    db_install landed-provider 1-1 'libgreet.so=1-64'
+    mv "$ws/db/local/landed-provider-1-1" "$ws/db/settled/"
+    local evidence_state="$tmp/evidence-state"
+    mkdir -p "$evidence_state/index"
+    printf '{"torn":' >"$evidence_state/index/binpkg.jsonl"
+    local engine="$GSA_TEST_GSA_BIN"
+    if command -v strace >/dev/null; then
+        {
+            printf '#!/usr/bin/env bash\n'
+            printf 'exec strace -f -e trace=openat -P %q -P %q -o %q %q "$@"\n' \
+                "$evidence_state/index/binpkg.jsonl" "$ws/db/local" "$tmp/settlement.trace" "$engine"
+        } >"$tmp/evidence-engine"
+        chmod +x "$tmp/evidence-engine"
+        engine="$tmp/evidence-engine"
+    fi
+    GSA_TEST_GSA_BIN="$engine" GSA_STATE_DIR="$evidence_state" run_ua evidence
+    mv "$ws/db/settled" "$tmp/settled-db"
+    [[ $UA_RC == 0 ]] || fail "checked evidence transaction failed: $UA_OUTPUT"
+    if [[ -f $tmp/settlement.trace ]]; then
+        opens=$(grep -Fc "\"$evidence_state/index/binpkg.jsonl\"" "$tmp/settlement.trace") || :
+        [[ $opens == 2 ]] || fail "checked install folded the index $opens times (want one decision and one settlement fold)"
+        opens=$(grep -Fc "\"$ws/db/local\"" "$tmp/settlement.trace") || :
+        [[ $opens == 4 ]] || fail "checked install loaded the DB $opens times (want plan, receipt capture, ownership and subscriptions/QA)"
+    fi
+    grep -Fq 'app-git|0:1.0.0-1|landed-provider|' "$evidence_state/abi/subscriptions" ||
+        fail "checked install subscriptions missed the freshly installed declared provider"
+    [[ $(<"$evidence_state/index/binpkg.jsonl") == '{"torn":' ]] ||
+        fail "checked install rewrote a torn index"
+}
+checked_install_evidence_reuse
 
 # ─── D. the exclusions registry is the probe's resolution source (c) ──────
 reset_case

@@ -995,6 +995,7 @@ impl RecipeMeta {
 /// The in-memory recipe cache: `.SRCINFO` (or its scan fallback) parsed once
 /// per recipe, with a pkgname→recipe index and lazily cached `PKGBUILD`
 /// scans for facts `.SRCINFO` does not carry.
+#[derive(Clone)]
 pub struct RecipeDb {
     pub root: PathBuf,
     metas: HashMap<String, Rc<RecipeMeta>>,
@@ -1089,6 +1090,23 @@ impl RecipeDb {
 
     pub fn get(&self, id: &str) -> Option<Rc<RecipeMeta>> {
         self.metas.get(id).cloned()
+    }
+
+    /// Append metadata for records added after base selection. The original
+    /// recipes keep their parsed metadata and cached scans.
+    pub fn with_additional(
+        &self,
+        records: &[TopologyRecord],
+        read_srcinfo: impl FnMut(&TopologyRecord) -> Result<Option<String>, RecipeError>,
+    ) -> Result<Self, RecipeError> {
+        let extra = Self::load_with(&self.root, records, read_srcinfo)?;
+        let mut db = self.clone();
+        db.metas.extend(extra.metas);
+        db.order.extend(extra.order);
+        for (name, owners) in extra.pkgname_index {
+            db.pkgname_index.entry(name).or_default().extend(owners);
+        }
+        Ok(db)
     }
 
     /// Owner recipes of a pacman package name, split outputs included.

@@ -7,8 +7,8 @@
 //!
 //! Subprocesses kept for contract/test compatibility:
 //! * `ldconfig -p` — loaded lazily at most once per run.
-//! * `pacman -Qoq <path>` — fallback only when an installed consumer path is
-//!   absent from the in-memory local-DB file map.
+//! * `pacman -Qoq <path>` — queried once per retained consumer path, with
+//!   the local-DB file map as fallback.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -240,64 +240,65 @@ fn libc_getppid() -> u32 {
     0
 }
 
-/// Resolve the newest cached archive for an exact package name.
-fn resolve_cached_archive(cache_dir: &Path, name: &str) -> Option<(PathBuf, bool)> {
-    let entries = fs::read_dir(cache_dir).ok()?;
-    let prefix = format!("{name}-");
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    let mut candidates = 0usize;
+struct CachedArchive {
+    path: PathBuf,
+    mtime: std::time::SystemTime,
+    ambiguous: bool,
+}
+
+/// Keep the newest archive per requested package name, with directory order
+/// breaking mtime ties as before.
+fn cached_archives<'a>(cache_dir: &Path, targets: &'a [String]) -> HashMap<&'a str, CachedArchive> {
+    let names: HashSet<_> = targets.iter().map(String::as_str).collect();
+    let mut archives: HashMap<&str, CachedArchive> = HashMap::new();
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return archives;
+    };
     for entry in entries.flatten() {
+        let filename = entry.file_name();
+        let Some(stem) = filename.to_str().and_then(|filename| {
+            ARCHIVE_EXTS
+                .iter()
+                .find_map(|ext| filename.strip_suffix(ext))
+        }) else {
+            continue;
+        };
+        let mut parts = stem.rsplitn(4, '-');
+        let (Some(arch), Some(rel), Some(ver), Some(name)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if arch.is_empty() || rel.is_empty() || ver.is_empty() || name.is_empty() {
+            continue;
+        }
+        let Some(&name) = names.get(name) else {
+            continue;
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !fname.starts_with(&prefix) {
-            continue;
-        }
-        let mut matched_stem = None;
-        for ext in ARCHIVE_EXTS {
-            if let Some(stem) = fname.strip_suffix(ext) {
-                matched_stem = Some(stem);
-                break;
-            }
-        }
-        let Some(stem) = matched_stem else {
-            continue;
-        };
-        let Some(rest) = stem.strip_prefix(&prefix) else {
-            continue;
-        };
-        let mut parts = rest.rsplitn(3, '-');
-        let (Some(arch), Some(rel), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        if ver.is_empty()
-            || rel.is_empty()
-            || arch.is_empty()
-            || ver.contains('-')
-            || rel.contains('-')
-            || arch.contains('-')
-        {
-            continue;
-        }
-        if format!("{name}-{ver}-{rel}-{arch}") != stem {
-            continue;
-        }
-        candidates += 1;
         let mtime = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        match &best {
-            None => best = Some((mtime, path)),
-            Some((best_mtime, _)) if mtime > *best_mtime => best = Some((mtime, path)),
-            _ => {}
-        }
+        archives
+            .entry(name)
+            .and_modify(|archive| {
+                archive.ambiguous = true;
+                if mtime > archive.mtime {
+                    archive.mtime = mtime;
+                    archive.path = path.clone();
+                }
+            })
+            .or_insert(CachedArchive {
+                path,
+                mtime,
+                ambiguous: false,
+            });
     }
-    best.map(|(_, path)| (path, candidates > 1))
+    archives
 }
 
 fn max_threads() -> usize {
@@ -314,6 +315,7 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
 
     let resolved_targets: Vec<PathBuf> = if config.from_names {
         let mut out = Vec::new();
+        let mut archives = None;
         for name in targets {
             if name.is_empty() {
                 continue;
@@ -334,18 +336,22 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
                 }
                 continue;
             }
-            match resolve_cached_archive(&config.cache_dir, name) {
-                Some((path, ambiguous)) => {
-                    if ambiguous {
-                        let selected = path
+            match archives
+                .get_or_insert_with(|| cached_archives(&config.cache_dir, targets))
+                .get(name.as_str())
+            {
+                Some(archive) => {
+                    if archive.ambiguous {
+                        let selected = archive
+                            .path
                             .file_name()
-                            .unwrap_or(path.as_os_str())
+                            .unwrap_or(archive.path.as_os_str())
                             .to_string_lossy();
                         stderr_lines.push(format!(
                             "warning: abi-need-check: {name}: multiple cached archives; checking {selected} (pacman supplied no version)"
                         ));
                     }
-                    out.push(path);
+                    out.push(archive.path.clone());
                 }
                 None => {
                     lines.push(format!(
@@ -441,8 +447,10 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
     let ld_cache = LdCache::default();
     let host_memo: Mutex<HashMap<(String, ElfClass), bool>> = Mutex::new(HashMap::new());
 
-    let (world, evidence_errors) = if config.from_names && !surface.pkgnames.is_empty() {
-        let (world, errors) = TransactionWorld::read(config, &payloads, &ld_cache);
+    let local = (config.from_names && !surface.pkgnames.is_empty())
+        .then(|| LocalCensus::read(&config.abi_localdb, &surface.pkgnames));
+    let (world, evidence_errors) = if let Some(local) = &local {
+        let (world, errors) = TransactionWorld::read(config, &payloads, &ld_cache, local);
         (Some(world), errors)
     } else {
         (None, Vec::new())
@@ -478,8 +486,8 @@ pub fn run_need_check(config: &NeedCheckConfig, targets: &[String]) -> NeedCheck
     lines.extend(evidence_errors);
 
     // Phase 3: warn about retained consumers of links the transaction removes.
-    if let Some(world) = &world {
-        let warnings = run_drop_scan(config, &surface, world);
+    if let (Some(world), Some(local)) = (&world, &local) {
+        let warnings = run_drop_scan(config, &surface, world, local);
         if !warnings.is_empty() {
             clean_lines.clear();
             lines.extend(warnings);
@@ -1697,44 +1705,126 @@ fn join_abi_root(root: &Path, rel: &str) -> PathBuf {
     }
 }
 
-fn db_pkg_dir(localdb: &Path, name: &str) -> Result<Option<PathBuf>, String> {
-    let local = localdb.join("local");
-    let prefix = format!("{name}-");
-    let mut found = None;
-    let rd = match fs::read_dir(&local) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "local DB directory is unreadable ({}): {e}",
-                local.display()
-            ))
-        }
-    };
-    for entry_res in rd {
-        let entry = entry_res.map_err(|e| {
-            format!(
-                "local DB directory entry unreadable ({}): {e}",
-                local.display()
-            )
-        })?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !fname.starts_with(&prefix) {
-            continue;
-        }
-        if let Some(desc_name) = read_desc_name(&path.join("desc"))? {
-            if desc_name == name {
-                found = Some(path);
-            }
+struct LocalEntry {
+    path: PathBuf,
+    name: std::cell::OnceCell<Result<Option<String>, String>>,
+}
+
+impl LocalEntry {
+    fn name(&self) -> Result<Option<&str>, &str> {
+        match self
+            .name
+            .get_or_init(|| read_desc_name(&self.path.join("desc")))
+        {
+            Ok(name) => Ok(name.as_deref()),
+            Err(error) => Err(error),
         }
     }
-    Ok(found)
+}
+
+#[derive(Default)]
+struct LocalCensus<'a> {
+    entries: Vec<LocalEntry>,
+    matching: HashMap<&'a str, Vec<usize>>,
+    first_error: Option<(usize, String)>,
+}
+
+impl<'a> LocalCensus<'a> {
+    fn read(localdb: &Path, names: &'a HashSet<String>) -> Self {
+        let local = localdb.join("local");
+        let mut census = Self::default();
+        let entries = match fs::read_dir(&local) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return census,
+            Err(e) => {
+                census.first_error = Some((
+                    0,
+                    format!(
+                        "local DB directory is unreadable ({}): {e}",
+                        local.display()
+                    ),
+                ));
+                return census;
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    census.first_error.get_or_insert_with(|| {
+                        (
+                            census.entries.len(),
+                            format!(
+                                "local DB directory entry unreadable ({}): {e}",
+                                local.display()
+                            ),
+                        )
+                    });
+                    continue;
+                }
+            };
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
+                // A prefix twin can have an unreadable desc, which has
+                // always been strict evidence for the requested prefix.
+                for (separator, _) in filename.match_indices('-') {
+                    if let Some(name) = names.get(&filename[..separator]) {
+                        census
+                            .matching
+                            .entry(name)
+                            .or_default()
+                            .push(census.entries.len());
+                    }
+                }
+            }
+            census.entries.push(LocalEntry {
+                path,
+                name: std::cell::OnceCell::new(),
+            });
+        }
+        census
+    }
+
+    fn pkg_dir(&self, name: &str) -> Result<Option<&Path>, &str> {
+        let mut found = None;
+        for &index in self.matching.get(name).into_iter().flatten() {
+            if self
+                .first_error
+                .as_ref()
+                .is_some_and(|(cutoff, _)| index >= *cutoff)
+            {
+                break;
+            }
+            let entry = &self.entries[index];
+            if entry.name()? == Some(name) {
+                found = Some(entry.path.as_path());
+            }
+        }
+        match &self.first_error {
+            Some((_, error)) => Err(error),
+            None => Ok(found),
+        }
+    }
+
+    fn file_owners(&self) -> HashMap<String, &str> {
+        let mut owners = HashMap::new();
+        for entry in &self.entries {
+            let Ok(Some(owner)) = entry.name() else {
+                continue;
+            };
+            let Ok(files) = fs::read_to_string(entry.path.join("files")) else {
+                continue;
+            };
+            for line in files.lines() {
+                if !line.is_empty() && line != "%FILES%" && !line.ends_with('/') {
+                    owners.insert(line.to_string(), owner);
+                }
+            }
+        }
+        owners
+    }
 }
 
 fn read_desc_name(desc_path: &Path) -> Result<Option<String>, String> {
@@ -1786,6 +1876,7 @@ impl<'a> TransactionWorld<'a> {
         config: &'a NeedCheckConfig,
         payloads: &'a [PayloadFacts],
         ld_cache: &'a LdCache,
+        local: &LocalCensus<'_>,
     ) -> (Self, Vec<String>) {
         let mut world = Self {
             root: &config.abi_root,
@@ -1814,7 +1905,7 @@ impl<'a> TransactionWorld<'a> {
                     .insert(rel.clone(), IncomingPath::Symlink(target));
             }
             let pkg = &payload.pkgname;
-            let entry = match db_pkg_dir(&config.abi_localdb, pkg) {
+            let entry = match local.pkg_dir(pkg) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => continue,
                 Err(message) => {
@@ -2000,32 +2091,6 @@ impl<'a> TransactionWorld<'a> {
     }
 }
 
-fn build_file_owner_map(localdb: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(rd) = fs::read_dir(localdb.join("local")) else {
-        return map;
-    };
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(Some(owner)) = read_desc_name(&dir.join("desc")) else {
-            continue;
-        };
-        let Ok(files_text) = fs::read_to_string(dir.join("files")) else {
-            continue;
-        };
-        for line in files_text.lines() {
-            if line.is_empty() || line == "%FILES%" || line.ends_with('/') {
-                continue;
-            }
-            map.insert(line.to_string(), owner.clone());
-        }
-    }
-    map
-}
-
 fn collect_drop_candidates(abi_root: &Path, out: &mut Vec<PathBuf>) {
     for rel in DROP_SCAN_ROOTS {
         let root = join_abi_root(abi_root, rel);
@@ -2064,6 +2129,7 @@ fn run_drop_scan(
     config: &NeedCheckConfig,
     surface: &TxSurface,
     world: &TransactionWorld<'_>,
+    local: &LocalCensus<'_>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
 
@@ -2122,50 +2188,44 @@ fn run_drop_scan(
         out
     });
 
-    let mut file_owner: Option<HashMap<String, String>> = None;
+    let mut file_owners = None;
+    let mut owner_by_path = HashMap::new();
     let mut needing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
 
     for (key, path) in hits_per_file.into_iter().flatten() {
-        let rel = if !config.abi_root.as_os_str().is_empty() {
-            path.strip_prefix(&config.abi_root)
+        let owner_opt = owner_by_path.entry(path.clone()).or_insert_with(|| {
+            Command::new("pacman")
+                .arg("-Qoq")
+                .arg(&path)
+                .env("LC_ALL", "C")
+                .output()
                 .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        } else {
-            path.to_string_lossy()
-                .strip_prefix('/')
-                .map(|s| s.to_string())
-        };
-        let owner_opt = Command::new("pacman")
-            .arg("-Qoq")
-            .arg(&path)
-            .env("LC_ALL", "C")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s)
-                }
-            })
-            .or_else(|| {
-                let map =
-                    file_owner.get_or_insert_with(|| build_file_owner_map(&config.abi_localdb));
-                rel.as_deref().and_then(|r| map.get(r).cloned())
-            });
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let owner = String::from_utf8_lossy(&o.stdout);
+                    let owner = owner.trim();
+                    (!owner.is_empty()).then(|| owner.to_string())
+                })
+                .or_else(|| {
+                    let map = file_owners.get_or_insert_with(|| local.file_owners());
+                    let rel = path
+                        .strip_prefix(join_abi_root(&config.abi_root, ""))
+                        .ok()?;
+                    map.get(rel.to_string_lossy().as_ref())
+                        .map(|owner| (*owner).to_string())
+                })
+        });
 
         let owner = match owner_opt {
             None => path.to_string_lossy().into_owned(),
             Some(o) => {
-                if surface.pkgnames.contains(&o) {
+                if surface.pkgnames.contains(o.as_str()) {
                     continue;
                 }
-                if config.exclusions.covers_hook(&o) {
+                if config.exclusions.covers_hook(o) {
                     continue;
                 }
-                o
+                o.clone()
             }
         };
         needing.entry(key).or_default().insert(owner);

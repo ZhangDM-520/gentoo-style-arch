@@ -266,32 +266,36 @@ pub fn member_names(archive: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Every SYMLINK member of one archive, in archive order: `(link, target)`.
-/// A dangling link names a path that resolves nothing — the resolution
-/// sources a NEEDED probe may use are bytes, and a broken link is not bytes
-/// (blind review, 2026-11-11: a dangling `libfoo.so.9` "resolved" a need).
-pub fn member_symlinks(archive: &Path) -> Result<Vec<(String, String)>, String> {
+/// The member names and symlinks needed to assemble a transaction's shipped paths.
+#[derive(Clone, Debug, Default)]
+pub struct MemberPaths {
+    pub names: Vec<String>,
+    pub symlinks: Vec<(String, String)>,
+}
+
+/// Read the two path lists in archive order from a single streamed walk.
+pub fn member_paths(archive: &Path) -> Result<MemberPaths, String> {
     let mut tar = open_archive(archive)?;
     let entries = tar.entries().map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
+    let mut paths = MemberPaths::default();
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.header().entry_type().is_symlink() {
-            continue;
-        }
         let name = entry
             .path()
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .into_owned();
-        let target = entry
-            .link_name()
-            .map_err(|e| e.to_string())?
-            .map(|t| t.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        out.push((name, target));
+        if entry.header().entry_type().is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|e| e.to_string())?
+                .map(|t| t.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            paths.symlinks.push((name.clone(), target));
+        }
+        paths.names.push(name);
     }
-    Ok(out)
+    Ok(paths)
 }
 
 /// Resolve one archive-internal symlink target against the link's own
@@ -331,14 +335,14 @@ pub fn members_with_needed(archive: &Path) -> Result<Vec<(String, Vec<String>)>,
         .collect())
 }
 
+pub type MemberDynamic = (String, Option<String>, Vec<String>);
+
 /// One member's dynamic surface, per member, in archive order:
 /// `(member, DT_SONAME, DT_NEEDED)` — the ABI closure lint's per-member
 /// probe (fish `readelf -dW` rows). Non-ELF members contribute `None` and an
 /// empty list. Read one member at a time — memory is bounded by the largest
 /// single member. `Err` = the archive could not be read.
-pub fn members_with_dynamic(
-    archive: &Path,
-) -> Result<Vec<(String, Option<String>, Vec<String>)>, String> {
+pub fn members_with_dynamic(archive: &Path) -> Result<Vec<MemberDynamic>, String> {
     let mut tar = open_archive(archive)?;
     let entries = tar.entries().map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -351,8 +355,9 @@ pub fn members_with_dynamic(
             .into_owned();
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        let soname = crate::elf::soname(&bytes);
-        let needed = crate::elf::needed_libs(&bytes);
+        let (soname, needed) = crate::elf::dynamic_info(&bytes)
+            .map(|info| (info.soname, info.needed))
+            .unwrap_or_default();
         out.push((name, soname, needed));
     }
     Ok(out)

@@ -1219,6 +1219,7 @@ fn run_upgrade_inner(
             true,
             false,
             &log_dir,
+            None,
         ));
     }
     if let Err(message) = gsa_sched::lock::ensure_state_dirs(&state_dir, err) {
@@ -1489,6 +1490,7 @@ fn run_upgrade_inner(
     // ── record the `:=` subscriptions of what landed (plan §4.1) ─────────
     // Loud on failure, never aborting: the wave planner fails toward
     // whole-closure on missing records (never under).
+    let mut recorder = None;
     for (row, candidate) in &paired {
         if row.decision != Decision::Install {
             continue;
@@ -1501,19 +1503,22 @@ fn run_upgrade_inner(
             continue;
         };
         let id = candidate_id(&graph, &owners, candidate, &info.pkgname);
-        if let Err(error) = gsa_install::record_subscriptions(
-            &state_dir,
-            &id,
-            &info.version,
-            &candidate.archive,
-            &localdb,
-        ) {
+        let recorded = recorder
+            .get_or_insert_with(|| gsa_install::SubscriptionRecorder::load(&state_dir, &db_root))
+            .as_mut()
+            .map_err(|error| error.clone())
+            .and_then(|recorder| recorder.record(&id, &info.version, &candidate.archive));
+        if let Err(error) = recorded {
             let _ = writeln!(
                 err,
                 "{}", legacy(Line::Warning, "note: ", format!("subscription record failed for {id}: {error} (wave planning will fail toward whole-closure)")));
         }
     }
 
+    let settled = recorder
+        .as_ref()
+        .and_then(|recorder| recorder.as_ref().ok())
+        .and_then(gsa_install::SubscriptionRecorder::installed_view);
     if interrupted {
         // §I.3: the full record still runs; the run exits 130. Any wave that
         // already landed keeps `succeeded`; unlanded install rows stay
@@ -1531,6 +1536,7 @@ fn run_upgrade_inner(
             false,
             true,
             &log_dir,
+            settled,
         ));
     }
 
@@ -1546,6 +1552,7 @@ fn run_upgrade_inner(
         false,
         false,
         &log_dir,
+        settled,
     ))
 }
 
@@ -1849,6 +1856,7 @@ fn finish_refused(
         true,
         false,
         log_dir,
+        None,
     )
 }
 
@@ -1865,6 +1873,7 @@ fn finish_record(
     refused: bool,
     interrupted: bool,
     log_dir: &Path,
+    settled: Option<&gsa_abi::InstalledView>,
 ) -> i32 {
     let run_outcome = RunOutcome::compute(&outcomes, inv.fail_fast, interrupted, refused);
     // The install-time QA report surface (contract §E.4): every
@@ -1878,6 +1887,7 @@ fn finish_record(
         &plan,
         workspace,
         inv.config.as_deref().map(Path::new),
+        settled,
     );
     let record = record::build_txn_record(inv, &inv.targets, plan, outcomes, &run_outcome);
     let _ = write!(

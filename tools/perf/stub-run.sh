@@ -54,6 +54,7 @@ make_workspace "$ws" "$lanes" "$jobs" xhigh
 stub_sudo "$ws"
 stub_makepkg "$ws"
 stub_pacman "$ws"
+fixture_installed "$ws"
 export GSA_FAKE_PACMAN_LOG="$ws/pacman.log"
 export PATH="$ws/bin:$PATH"
 
@@ -72,8 +73,12 @@ if [ "$FIXTURE_RC" -ne 0 ]; then
     exit 1
 fi
 
-built=$(grep -c 'status=succeeded' <<<"$FIXTURE_OUTPUT" || true)
-printf 'packages=%s succeeded=%s lanes=%s jobs=%s\n' "$packages" "${built:-0}" "$lanes" "$jobs"
+built=$(rr2_outcome_rows <<<"$FIXTURE_OUTPUT" | awk '$2 == "succeeded" { n++ } END { print n+0 }')
+if [ "$built" -ne "$packages" ]; then
+    printf 'stub-run: expected %s successful outcomes, got %s\n' "$packages" "$built" >&2
+    exit 1
+fi
+printf 'packages=%s succeeded=%s lanes=%s jobs=%s\n' "$packages" "$built" "$lanes" "$jobs"
 printf 'engine wall: %s ms (%s ms/package)\n' "$ms" "$(( ms / packages ))"
 printf 'RESULT packages=%s engine_ms=%s ms_per_package=%s lanes=%s jobs=%s\n' \
     "$packages" "$ms" "$(( ms / packages ))" "$lanes" "$jobs"

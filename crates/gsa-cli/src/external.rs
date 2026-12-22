@@ -255,7 +255,7 @@ fn package_fields(
 pub(crate) struct ExternalPlan {
     pub recipes: BTreeMap<String, Resolved>,
     world_error: Option<String>,
-    local_db: Option<(PathBuf, LocalDb)>,
+    local_db: Option<(PathBuf, gsa_install::localdb::LocalCensus)>,
     selected_world: Option<crate::world::InstalledWorld>,
     edges: BTreeMap<String, BTreeSet<String>>,
     bindings: BTreeMap<String, BTreeMap<String, String>>,
@@ -351,8 +351,31 @@ impl ExternalPlan {
             .topology
             .extend_records(rows)
             .map_err(|error| error.to_string())?;
-        Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    pub(crate) fn overlay_project(
+        &self,
+        project: &gsa_topo::ProjectConfig,
+    ) -> Result<Option<gsa_topo::ProjectConfig>, String> {
+        if self.recipes.is_empty() {
+            return Ok(None);
+        }
+        let mut project = project.clone();
+        self.topology(&mut project)?;
+        Ok(Some(project))
+    }
+
+    pub(crate) fn overlay_db(
+        &self,
+        db: &gsa_recipe::RecipeDb,
+        graph: &Graph<'_>,
+        base_len: usize,
+    ) -> Result<gsa_recipe::RecipeDb, String> {
+        db.with_additional(&graph.records()[base_len..], |record| {
+            Ok(self.srcinfo(record).map(str::to_owned))
+        })
+        .map_err(|error| error.to_string())
     }
 
     pub(crate) fn installed_world(
@@ -360,7 +383,13 @@ impl ExternalPlan {
         inv: &Invocation,
         graph: &Graph<'_>,
         db: &gsa_recipe::RecipeDb,
-    ) -> Result<(crate::world::InstalledWorld, LocalDb), String> {
+    ) -> Result<
+        (
+            crate::world::InstalledWorld,
+            gsa_install::localdb::LocalCensus,
+        ),
+        String,
+    > {
         use crate::world::InstalledWorld;
         if let Some(message) = self.world_error.take() {
             return Err(message);
@@ -369,8 +398,9 @@ impl ExternalPlan {
             return InstalledWorld::load(inv, graph, db);
         };
         let world = match self.selected_world.take() {
-            Some(world) => world.with_final_graph(graph, db, &local),
-            None => InstalledWorld::from_local(inv, graph, db, &db_root, &local)?,
+            Some(world) if self.recipes.is_empty() => world,
+            Some(world) => world.with_final_graph(graph, db, local.descriptors()),
+            None => InstalledWorld::from_local(inv, graph, db, &db_root, local.descriptors())?,
         };
         Ok((world, local))
     }
@@ -456,7 +486,7 @@ struct Resolver<'a> {
     stock: Option<Vec<Stock>>,
     conf: Option<&'a Path>,
     pacman_root: &'a Path,
-    installed: LocalDb,
+    installed: gsa_install::localdb::LocalCensus,
     plan: ExternalPlan,
     explicit: BTreeSet<String>,
 }
@@ -777,7 +807,7 @@ impl Resolver<'_> {
                             self.gsa.db.get(dep.as_str()).is_some_and(|meta| {
                                 meta.pkgnames()
                                     .iter()
-                                    .all(|name| self.installed.get(name).is_none())
+                                    .all(|name| self.installed.descriptors().get(name).is_none())
                             })
                         })
                         .map(ToString::to_string),
@@ -878,7 +908,7 @@ impl Resolver<'_> {
                 .is_some_and(|provider| self.explicit.contains(&provider.recipe))
             {
                 if let Some(installed) =
-                    installed_provider(&self.installed, &requirement, |name| {
+                    installed_provider(self.installed.descriptors(), &requirement, |name| {
                         !self.plan.outputs.iter().any(|(base, outputs)| {
                             (!needs_tool || base != id) && outputs.contains(name)
                         })
@@ -1163,7 +1193,7 @@ pub(crate) fn plan_project(
 ) -> Result<ExternalPlan, PlanError> {
     let graph = Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
     let db = ExternalPlan::default().recipe_db(root, &graph, catalog)?;
-    let result = plan(
+    plan_context(
         &Ctx {
             project,
             graph: &graph,
@@ -1174,7 +1204,17 @@ pub(crate) fn plan_project(
         catalog,
         updates,
         menu,
-    )?;
+    )
+}
+
+pub(crate) fn plan_context(
+    ctx: &Ctx<'_>,
+    inv: &mut Invocation,
+    catalog: Option<&crate::catalog::Catalog>,
+    updates: &Updates,
+    menu: &mut dyn Write,
+) -> Result<ExternalPlan, PlanError> {
+    let result = plan(ctx, inv, catalog, updates, menu)?;
     verify_official_replay(&result)?;
     Ok(result)
 }
@@ -1278,19 +1318,33 @@ fn plan(
     }
     let catalog_selection = {
         // Resolve anchors against the named recipes before adding inferred edges.
-        let mut project = ctx.project.clone();
-        resolver.plan.topology(&mut project)?;
-        let graph = Graph::build(&project.topology.records).map_err(|error| error.to_string())?;
-        let db = resolver.plan.recipe_db(&project.root, &graph, catalog)?;
+        let project = resolver.plan.overlay_project(ctx.project)?;
+        let graph = project
+            .as_ref()
+            .map(|project| {
+                Graph::build(&project.topology.records).map_err(|error| error.to_string())
+            })
+            .transpose()?;
+        let db = graph
+            .as_ref()
+            .map(|graph| {
+                resolver
+                    .plan
+                    .overlay_db(ctx.db, graph, ctx.graph.records().len())
+            })
+            .transpose()?;
+        let project = project.as_ref().unwrap_or(ctx.project);
+        let graph = graph.as_ref().unwrap_or(ctx.graph);
+        let db = db.as_ref().unwrap_or(ctx.db);
         let world = if inv.leaf {
             None
         } else {
             match crate::world::InstalledWorld::from_local(
                 inv,
-                &graph,
-                &db,
+                graph,
+                db,
                 &root,
-                &resolver.installed,
+                resolver.installed.descriptors(),
             ) {
                 Ok(world) => Some(world),
                 Err(message) if named_locally => {
@@ -1306,9 +1360,9 @@ fn plan(
         Some(
             select::build_selection_for_build(
                 &Ctx {
-                    project: &project,
-                    graph: &graph,
-                    db: &db,
+                    project,
+                    graph,
+                    db,
                     user_sets: ctx.user_sets.clone(),
                 },
                 &inv.targets,

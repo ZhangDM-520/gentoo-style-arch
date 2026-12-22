@@ -20,6 +20,7 @@ pub(super) struct Planning {
     pub expansion_basis: usize,
     pub state_dir: PathBuf,
     pub result: Result<Vec<WithArchive>, RefusalClass>,
+    pub installed: Option<gsa_install::localdb::LocalCensus>,
 }
 
 pub(super) fn assess(
@@ -42,13 +43,15 @@ pub(super) fn assess(
         ),
     };
     let evidence = if inv.leaf {
-        Ok((None, LocalDb::default()))
+        Ok(None)
     } else {
-        external
-            .installed_world(inv, ctx.graph, ctx.db)
-            .map(|(world, db)| (Some(world), db))
+        external.installed_world(inv, ctx.graph, ctx.db).map(Some)
     };
-    let world = evidence.as_ref().ok().and_then(|(world, _)| world.as_ref());
+    let world = evidence
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|(world, _)| world);
     let mut selection = match &external.catalog_selection {
         Some(selection) => selection.clone(),
         None => draft
@@ -70,7 +73,11 @@ pub(super) fn assess(
         gsa_model::config::resolve_state_dir(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
 
     let result: Result<_, String> = (|| {
-        let (world, installed) = evidence?;
+        let installed = evidence
+            .as_ref()
+            .map_err(Clone::clone)?
+            .as_ref()
+            .map(|(_, db)| db);
         let members = crate::stock::lookup(inv.config.as_deref(), &inv.with)?;
         let archives = match mode {
             Mode::Plan => {
@@ -83,7 +90,14 @@ pub(super) fn assess(
                 crate::stock::materialize_and_announce(members, inv.config.as_deref(), err)?
             }
         };
-        crate::prepare::apply_missing_prerequisites(&mut selection, ctx, &installed, inv, err)?;
+        let empty = LocalDb::default();
+        crate::prepare::apply_missing_prerequisites(
+            &mut selection,
+            ctx,
+            installed.map_or(&empty, |db| db.descriptors()),
+            inv,
+            err,
+        )?;
         external.add_prerequisites(&mut selection, ctx.graph);
         let recipe_of_name = crate::install::workspace_recipe_of_name(ctx.db);
         let wave = wave_check(
@@ -95,8 +109,8 @@ pub(super) fn assess(
                 state_dir: &state_dir,
                 conf: inv.config.as_deref().map(Path::new),
                 recipe_of_name: &recipe_of_name,
-                world: world.as_ref(),
-                installed: world.as_ref().map(|_| &installed),
+                world,
+                installed,
             },
         )
         .map_err(|WaveStateError(message)| message)?;
@@ -117,5 +131,6 @@ pub(super) fn assess(
         expansion_basis,
         state_dir,
         result,
+        installed: evidence.ok().flatten().map(|(_, db)| db),
     })
 }

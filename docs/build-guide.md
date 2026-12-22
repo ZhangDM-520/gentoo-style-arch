@@ -753,13 +753,18 @@ successful manifest refresh. If the remote is unavailable, retry later or
 use `GSA_RECIPE_CATALOG_SHA256` to replay a known cached manifest. Missing
 bundles still require network access.
 
-The default catalog uses a filtered Git fetch and reads the manifest at
-that commit. Publish the matching `source_tree` entries in `gsa-recipe`
+The default catalog checks the head with a filtered Git fetch. When that
+head is already accepted and the cached manifest matches its Git blob,
+GSA reuses those bytes. It checks the package trees and shared policy
+against the confirmed commit. An interactive build announces this check
+before waiting for publication resolution.
+
+Publish the matching `source_tree` entries in `gsa-recipe`
 before deploying this engine. A missing or stale entry requires a publisher
 fix. If Git history rolls back, verify the upstream change with the
 maintainer. Clearing the cache discards the local rollback history.
-GSA checks shared policy at that commit and compares staged files, including
-patches and install scripts, with the selected Git trees. Custom HTTPS
+GSA compares staged files, including patches and install scripts, with
+the selected Git trees. Custom HTTPS
 catalogs have no Git history or source-tree check. They still require matching
 archive digests and recipe declarations.
 
@@ -842,11 +847,12 @@ engine change, and a shipped completion can never disagree with the parser.
   offers `gcc` and `clang`; `gsa -U <TAB>` offers refs and hands a path back to the
   shell.
 - Completion runs as the invoking user, including on a sudo command line.
-  It can fetch and cache the manifest without fetching a recipe bundle.
-- With an unavailable catalog, an unreadable workspace or a
-  corrupt record it answers nothing and exits 0 rather than printing a
-  diagnostic into the prompt. That is the one place the
-  unreadable-is-not-absent rule does not apply — see contract §D.1.
+  Catalog candidates come from the local cache. A background worker refreshes
+  a missing, invalid or hour-old manifest and keeps the last good cache if
+  the refresh fails.
+- An unavailable source contributes no candidates. Other sources, such as
+  the local pacman database for `-Qi`, still answer. Completion exits 0
+  without printing diagnostics into the prompt (contract §D.1).
 - Verifying a host: `gsa --print-completion fish | fish -n` (and the bash/zsh
   equivalents) after an engine upgrade. That the three files are actually
   *placed* is the `gsa-pm` packaging's job and is pinned there, not here:

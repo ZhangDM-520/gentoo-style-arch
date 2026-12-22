@@ -252,9 +252,7 @@ fn maintenance_catalog(
         let Some((cached, fresh)) = cached_for_report(url) else {
             return Ok(None);
         };
-        if verb == MaintVerb::Doctor
-            && (has_flag(inv, "--fix") || gsa_model::privilege::effective_uid() == 0)
-        {
+        if verb == MaintVerb::Doctor && has_flag(inv, "--fix") {
             return match load_for_build(url) {
                 Ok(catalog) => Ok(Some(catalog)),
                 Err(message) => {
@@ -541,6 +539,7 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
             return finish(result, out);
         }
         MaintVerb::Logs => {
+            let mut tail = None;
             if let Some(spec) = &inv.tail {
                 let id = if direct_log {
                     spec.clone()
@@ -554,47 +553,31 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
                         "log",
                         format!("{} bytes {}", file_size(&path), path.display()),
                     ));
-                    match gsa_maint::hygiene::tail_lines(&path) {
-                        // ONE ROW PER LOG LINE: a tail exists to be read, and
-                        // folding the whole file into one `⏎`-separated row
-                        // made the verb the tool points at on failure
-                        // unreadable (2026-11-11 blind review).
-                        Ok(text) => {
-                            let mut any = false;
-                            for line in text.lines() {
-                                any = true;
-                                rows.push(Row::new(&id, "tail", line.to_string()));
-                            }
-                            if !any {
-                                rows.push(Row::new(&id, "tail", "(empty log)"));
-                            }
-                        }
+                    match gsa_maint::hygiene::LogTail::open(&path) {
+                        Ok(log) => tail = Some((id, path, log)),
                         Err(message) => rows.push(Row::new(&id, "failed", message)),
                     }
                 } else {
                     rows.push(Row::new(&id, "log-missing", path.display().to_string()));
                 }
             }
-            if let Some(spec) = &inv.keep {
+            let (prune_rows, prune_rc) = if let Some(spec) = &inv.keep {
                 let keep: usize = match spec.parse() {
                     Ok(keep) => keep,
                     Err(_) => {
                         return Err(Exit::Usage(format!("--keep wants a number (got '{spec}')")));
                     }
                 };
-                let (prune_rows, prune_rc) =
-                    mutating_rows(&state_dir, inv, out, err, "logs", |apply| {
-                        Ok((
-                            gsa_maint::hygiene::prune_logs(state.path(), keep, apply),
-                            RC_OK,
-                        ))
-                    })?;
-                rows.extend(prune_rows);
-                if prune_rc != RC_OK {
-                    let _ = write!(out, "{}", render_rows(&rows));
-                    return Ok(prune_rc);
-                }
-            } else if inv.tail.is_none() {
+                mutating_rows(&state_dir, inv, out, err, "logs", |apply| {
+                    Ok((
+                        gsa_maint::hygiene::prune_logs(state.path(), keep, apply),
+                        RC_OK,
+                    ))
+                })?
+            } else {
+                (Vec::new(), RC_OK)
+            };
+            if inv.tail.is_none() && inv.keep.is_none() {
                 for entry in gsa_maint::hygiene::log_entries(state.path()) {
                     rows.push(Row::new(
                         entry.pkg,
@@ -618,6 +601,26 @@ fn run_inner(inv: &Invocation, out: &mut dyn Write, err: &mut dyn Write) -> Resu
                         "no build logs under the state root",
                     ));
                 }
+            }
+            if let Some((id, path, mut log)) = tail {
+                let _ = write!(out, "{}", render_rows(&rows));
+                rows.clear();
+                if let Err(gsa_maint::hygiene::LogTailWriteError::Source(error)) = log
+                    .write_rows(out, |reason| {
+                        format!("{id} {}", styled_action("tail", reason))
+                    })
+                {
+                    rows.push(Row::new(
+                        id,
+                        "failed",
+                        format!("cannot read {}: {error}", path.display()),
+                    ));
+                }
+            }
+            rows.extend(prune_rows);
+            if prune_rc != RC_OK {
+                let _ = write!(out, "{}", render_rows(&rows));
+                return Ok(prune_rc);
             }
         }
         MaintVerb::Mirrors => {
@@ -994,6 +997,15 @@ fn render_rows(rows: &[Row]) -> String {
 /// hunts for onto a role — `clean` green, `failed` red, a drift or a gap
 /// yellow — and leaves everything else plain.
 fn render_row(row: &Row) -> String {
+    let action = styled_action(&row.action, &row.reason);
+    if row.reason.is_empty() {
+        format!("{} {action}", row.subject)
+    } else {
+        format!("{} {action} {}", row.subject, row.reason)
+    }
+}
+
+fn styled_action(action: &str, reason: &str) -> String {
     // gsa-maint puts the audit verdict in the REASON (`audit <family>` +
     // `clean`/`N finding(s)`), a prune outcome in the ACTION; both fields are
     // read here so `-Ma`, `-Md` and the mutating verbs agree.
@@ -1006,15 +1018,10 @@ fn render_row(row: &Row) -> String {
         }
         _ => None,
     };
-    let role = verdict(&row.action).or_else(|| verdict(&row.reason));
-    let action = match role {
-        Some(role) => style::styled(role, row.action.clone()),
-        None => row.action.clone(),
-    };
-    if row.reason.is_empty() {
-        format!("{} {action}", row.subject)
-    } else {
-        format!("{} {action} {}", row.subject, row.reason)
+    let role = verdict(action).or_else(|| verdict(reason));
+    match role {
+        Some(role) => style::styled(role, action.to_owned()),
+        None => action.to_owned(),
     }
 }
 

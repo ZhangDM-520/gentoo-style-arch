@@ -10,6 +10,9 @@
 //! (rotated siblings share the stem) and removes the rest, loudly. The
 //! default when a verb prunes without an explicit N is [`LOG_KEEP_DEFAULT`].
 
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -72,13 +75,151 @@ fn log_pkg_stem(name: &str) -> Option<String> {
     Some(stem.to_string())
 }
 
-/// The last [`TAIL_LINES`] lines of one log (the browse surface's tail).
-pub fn tail_lines(path: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(TAIL_LINES);
-    Ok(lines[start..].join("\n"))
+/// A validated log with byte ranges for the last [`TAIL_LINES`] lines.
+/// Keep the descriptor open so a concurrent rotation or retention prune
+/// cannot change which file is streamed.
+#[derive(Debug)]
+pub struct LogTail {
+    file: File,
+    lines: Vec<Range<u64>>,
+}
+
+#[derive(Debug)]
+pub enum LogTailWriteError {
+    Source(io::Error),
+    Output(io::Error),
+}
+
+impl LogTail {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut chunk = [0; 64 * 1024];
+        validate_log(&mut file, len, &mut chunk)?;
+
+        let mut lines = Vec::new();
+        let mut pos = len;
+        let mut end = len;
+        'scan: while pos > 0 {
+            let size = pos.min(chunk.len() as u64) as usize;
+            pos -= size as u64;
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut chunk[..size])?;
+            for (index, byte) in chunk[..size].iter().enumerate().rev() {
+                if *byte == b'\n' {
+                    let at = pos + index as u64;
+                    // A terminal newline delimits the last real line.
+                    if at + 1 != len {
+                        lines.push(at + 1..end);
+                        if lines.len() == TAIL_LINES {
+                            break 'scan;
+                        }
+                    }
+                    end = at;
+                }
+            }
+        }
+        if len > 0 && lines.len() < TAIL_LINES {
+            lines.push(0..end);
+        }
+
+        // Match the CRLF normalization of the original lines().join()
+        // and the renderer's second lines() call. A final empty line in
+        // the joined string is a terminator, not a rendered row.
+        for (index, line) in lines.iter_mut().enumerate() {
+            if line.end == len || line.is_empty() {
+                continue;
+            }
+            let check = (line.end - line.start).min(if index == 0 { 1 } else { 2 });
+            file.seek(SeekFrom::Start(line.end - check))?;
+            file.read_exact(&mut chunk[..check as usize])?;
+            line.end -= chunk[..check as usize]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\r')
+                .count() as u64;
+        }
+        if lines.first().is_some_and(Range::is_empty) {
+            lines.remove(0);
+        }
+        Ok(Self { file, lines })
+    }
+
+    /// Stream each line even when an individual log line is very large.
+    /// The renderer needs only a short suffix to style the reason.
+    pub fn write_rows(
+        &mut self,
+        out: &mut dyn Write,
+        prefix: impl Fn(&str) -> String,
+    ) -> Result<(), LogTailWriteError> {
+        use LogTailWriteError::{Output, Source};
+
+        if self.lines.is_empty() {
+            return writeln!(out, "{} (empty log)", prefix("(empty log)")).map_err(Output);
+        }
+        let mut sample = [0; 16];
+        let mut chunk = [0; 64 * 1024];
+        for line in self.lines.iter().rev() {
+            let len = line.end - line.start;
+            let size = len.min(sample.len() as u64) as usize;
+            self.file
+                .seek(SeekFrom::Start(line.end - size as u64))
+                .map_err(Source)?;
+            self.file.read_exact(&mut sample[..size]).map_err(Source)?;
+            self.file
+                .seek(SeekFrom::Start(line.start))
+                .map_err(Source)?;
+
+            let suffix = String::from_utf8_lossy(&sample[..size]);
+            write!(out, "{}", prefix(&suffix)).map_err(Output)?;
+            if len > 0 {
+                write!(out, " ").map_err(Output)?;
+                let mut remaining = len;
+                while remaining > 0 {
+                    let size = remaining.min(chunk.len() as u64) as usize;
+                    if let Err(error) = self.file.read_exact(&mut chunk[..size]) {
+                        // Keep the failure row separate from the unfinished tail row.
+                        let _ = writeln!(out);
+                        return Err(Source(error));
+                    }
+                    out.write_all(&chunk[..size]).map_err(Output)?;
+                    remaining -= size as u64;
+                }
+            }
+            writeln!(out).map_err(Output)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_log(file: &mut File, len: u64, chunk: &mut [u8]) -> io::Result<()> {
+    let mut remaining = len;
+    let mut split = 0;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    };
+    while remaining > 0 {
+        let count = remaining.min((chunk.len() - split) as u64) as usize;
+        let end = split + count;
+        file.read_exact(&mut chunk[split..end])?;
+        remaining -= count as u64;
+        split = match std::str::from_utf8(&chunk[..end]) {
+            Ok(_) => 0,
+            Err(error) if error.error_len().is_none() && remaining > 0 => {
+                chunk.copy_within(error.valid_up_to()..end, 0);
+                end - error.valid_up_to()
+            }
+            Err(_) => return Err(invalid()),
+        };
+    }
+    Ok(())
 }
 
 /// Log retention (§B.7 `-Ml --keep N`): keep the N newest files per

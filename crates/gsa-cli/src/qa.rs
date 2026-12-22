@@ -76,6 +76,7 @@ pub fn report_transaction(
     plan: &[gsa_model::PlanRow],
     workspace: Result<Workspace, String>,
     conf: Option<&Path>,
+    settled: Option<&gsa_abi::InstalledView>,
 ) -> Vec<String> {
     let mut targets = Vec::new();
     // A refusal or skip can still report recipe lints. It has no
@@ -109,7 +110,7 @@ pub fn report_transaction(
             )),
         }
     }
-    lines.extend(report(&targets, workspace, conf, Some(selected)));
+    lines.extend(report(&targets, workspace, conf, Some(selected), settled));
     lines
 }
 
@@ -118,7 +119,7 @@ pub fn report_workspace(
     workspace: Result<Workspace, String>,
     conf: Option<&Path>,
 ) -> Vec<String> {
-    report(targets, workspace, conf, None)
+    report(targets, workspace, conf, None, None)
 }
 
 fn report(
@@ -126,6 +127,7 @@ fn report(
     workspace: Result<Workspace, String>,
     conf: Option<&Path>,
     selected: Option<Vec<QaArchive>>,
+    settled: Option<&gsa_abi::InstalledView>,
 ) -> Vec<String> {
     let workspace = match workspace {
         Ok(workspace) => workspace,
@@ -151,7 +153,19 @@ fn report(
             .lines()
             .map(str::to_owned),
     );
-    let installed = installed_view_for(conf);
+    let installed = match settled {
+        Some(view) => view
+            .packages()
+            .map(|pkg| QaInstalled {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                provides: pkg.provides.clone(),
+                depends: pkg.depends.clone(),
+                files: pkg.files.clone(),
+            })
+            .collect(),
+        None => installed_view_for(conf),
+    };
     let input = QaInput {
         recipes: &workspace.recipes,
         targets,
@@ -183,6 +197,7 @@ mod tests {
             &[],
             Ok(workspace),
             Some(&root.join("missing.conf")),
+            None,
         );
         assert!(
             lines

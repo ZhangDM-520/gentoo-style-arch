@@ -90,8 +90,14 @@ def download_failure_classes():
 read()
 download_failure_classes()
 assert first in Path('requests').read_text(), 'manifest URL must pin the remote commit'
-Path("manifest.json").write_text("wrong")
 cache=root/'cache/gsa/catalogs'/(hashlib.sha256(url.encode()).hexdigest()+'.json')
+before=Path('requests').read_bytes()
+read()
+assert Path('requests').read_bytes()==before, 'catalog_same_head_reuse: unchanged publication downloaded its manifest'
+cache.write_bytes(b'tampered cache')
+read()
+assert Path('requests').read_bytes().count(first.encode())==2, 'catalog_same_head_reuse: did not replace wrong cache bytes'
+Path("manifest.json").write_text("wrong")
 def check_cached(flag):
     before=Path("requests").read_bytes()
     cached=subprocess.run([sys.argv[1],'--read-recipe-catalog',url,'--cached'],capture_output=True)
@@ -104,6 +110,7 @@ completion=subprocess.run([sys.argv[1],'--complete','-S','de'],capture_output=Tr
 assert completion.returncode==0 and 'demo' in completion.stdout and not completion.stderr,completion
 result=subprocess.run([sys.argv[1],'-Qt'],capture_output=True,text=True)
 assert result.returncode==0 and 'demo|' in result.stdout and 'stale recipe catalog' in result.stderr,result
+cache.write_bytes(b'corrupt')
 read("does not match Git commit")
 Path("requests").write_text("")
 for flags in (["-B","--dry-run","demo"],["-Qu"]):
@@ -183,7 +190,7 @@ Path('requests').write_text('')
 message=stage('SHA-256 mismatch').stderr
 assert 'corrupt cached bundle ignored' in message
 assert entry['bundle']['sha256'] in message and hashlib.sha256(b'wrong').hexdigest() in message,message
-assert len(Path('requests').read_text().splitlines())==2 and cached.read_bytes()==b'corrupt'
+assert len(Path('requests').read_text().splitlines())==1 and cached.read_bytes()==b'corrupt'
 assert 'unchanged' in message,message
 locked=entry['bundle']['sha256']
 entry['bundle']['sha256']=hashlib.sha256(b'other').hexdigest()

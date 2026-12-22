@@ -614,4 +614,37 @@ digest_missing=$(GSA_CONF_DIR="$site_dir" "$GSA_TEST_GSA_BIN" --build-identity g
 [ "$digest_missing" != "$digest_b" ] \
     || fail "removing the site file did not move the identity ('$digest_missing')"
 
-printf 'toolchain drift fixture: PASS (one-time clean, skip-preserve, drift clean + retry, baseline-before-marker, site-edit identity)\n'
+# p1 changes the version reported by an unchanged wrapper during preparation.
+# The p3 refusal isolates p2 drift cleanup from any dispatch-time checks.
+add_package "$ws" p3 "$gsa_meta_any"
+cat >>"$ws/packages/p3/PKGBUILD" <<'EOF'
+prepare() {
+    CC=gcc make
+    CC=clang make
+}
+EOF
+add_package "$ws" p4 "$gsa_meta_any"
+printf 'touch %q\n' "$fixture/p4-evaluated" >>"$ws/packages/p4/PKGBUILD"
+cat >"$ws/bin/gcc" <<EOF
+#!/usr/bin/env bash
+set -eu
+printf 'gcc (fixture) %s\n' "\$(cat '$fixture/compiler.version')"
+EOF
+printf '%s\n' "$VERSION_B" >"$fixture/compiler.version"
+printf 'printf "%%s\\n" %q >%q\n' "$VERSION_A" "$fixture/compiler.version" >>"$ws/packages/p1/PKGBUILD"
+mkdir -p "$GSA_BUILD_DIR/build/p2"
+touch "$GSA_BUILD_DIR/build/p2/wrapper-stale.o"
+
+run_case preparation_wrapper_drift "$VERSION_B" --skip-built p1 p2 p3 p4
+[ "$FIXTURE_RC" = 3 ] || fail "preparation_wrapper_drift did not refuse before dispatch" "$fixture/out-preparation_wrapper_drift.txt"
+[ "$(rr2_outcome p3 reason <"$fixture/out-preparation_wrapper_drift.txt")" = toolchain-ambiguous ] ||
+    fail "preparation_wrapper_drift did not preserve the first refusal"
+[ ! -e "$fixture/p4-evaluated" ] || fail "preparation_wrapper_drift evaluated a recipe after refusal"
+assert_msg preparation_wrapper_drift "p2: build identity changed (compiler version changed); cleaning cached build artifacts (previous: gcc|$IDENT_B|"
+assert_msg preparation_wrapper_drift "; current: gcc|$IDENT_A|"
+assert_plan preparation_wrapper_drift p2 build
+[ ! -e "$GSA_BUILD_DIR/build/p2/wrapper-stale.o" ] ||
+    fail "p2 retained the stale build tree after the wrapper's backing version changed"
+assert_marker "$marker_p2" "$IDENT_B"
+
+printf 'toolchain drift fixture: PASS (one-time clean, skip-preserve, drift clean + retry, baseline-before-marker, site-edit identity, preparation wrapper drift)\n'

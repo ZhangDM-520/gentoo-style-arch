@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use gsa_recipe::pkginfo::{member_names, members_with_needed};
+use gsa_recipe::pkginfo::{member_paths, members_with_dynamic, MemberDynamic, MemberPaths};
 
 use crate::localdb::{provide_covers_as, LocalDb};
 use gsa_abi::view::{path_class, ElfClass};
@@ -87,31 +87,26 @@ pub struct ShippedBytes {
 }
 
 impl ShippedBytes {
-    /// Build the index from every candidate's member names. `Err` = one
-    /// archive could not be walked (fail closed — the probe would otherwise
-    /// under-report resolution sources).
-    pub fn collect(archives: &[&Path]) -> Result<ShippedBytes, String> {
+    /// Build the index from the archived paths, before any dangling links
+    /// have been removed. A path added by another archive can resolve a link.
+    pub fn from_members<'a>(members: impl Iterator<Item = &'a MemberPaths>) -> Self {
         let mut index = ShippedBytes::default();
-        let mut links: Vec<(String, String)> = Vec::new();
-        for archive in archives {
-            for name in member_names(archive)
-                .map_err(|e| format!("cannot list {}: {e}", archive.display()))?
-            {
-                let normalized = name.strip_prefix("./").unwrap_or(&name);
-                index.paths.insert(normalized.to_string());
-            }
-            for (link, target) in gsa_recipe::pkginfo::member_symlinks(archive)
-                .map_err(|e| format!("cannot list {}: {e}", archive.display()))?
-            {
-                let link = link.strip_prefix("./").unwrap_or(&link).to_string();
-                links.push((link, target));
-            }
+        let mut links = Vec::new();
+        for members in members {
+            index.paths.extend(
+                members
+                    .names
+                    .iter()
+                    .map(|name| name.strip_prefix("./").unwrap_or(name).to_string()),
+            );
+            links.extend(members.symlinks.iter());
         }
         // A symlink resolves a need only when its target is a member too: a
         // DANGLING link names a path that carries no bytes, so it covered a
         // `DT_NEEDED` nothing could satisfy and the install went through
         // rc 0 with the link broken (blind review, 2026-11-11).
-        for (link, target) in &links {
+        for (link, target) in links {
+            let link = link.strip_prefix("./").unwrap_or(link);
             let resolves = gsa_recipe::pkginfo::resolve_member_link(link, target)
                 .is_some_and(|resolved| index.paths.contains(&resolved));
             if !resolves {
@@ -127,7 +122,15 @@ impl ShippedBytes {
                     .push(path.clone());
             }
         }
-        Ok(index)
+        index
+    }
+
+    pub fn collect(archives: &[&Path]) -> Result<Self, String> {
+        let members = archives
+            .iter()
+            .map(|archive| shipped_members(archive))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_members(members.iter()))
     }
 
     /// A NEEDED name resolves when its file is in the transaction: a bare
@@ -156,6 +159,10 @@ impl ShippedBytes {
     }
 }
 
+pub(crate) fn shipped_members(archive: &Path) -> Result<MemberPaths, String> {
+    member_paths(archive).map_err(|error| format!("cannot list {}: {error}", archive.display()))
+}
+
 /// One unresolved `DT_NEEDED` of one archive member (rule 25(e)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeededMiss {
@@ -169,46 +176,43 @@ pub struct NeededMiss {
 /// the transaction ships, or (c) the installed DB (provides + owned files —
 /// runtime file truth so stock providers declaring no soname provide do not
 /// false-abort). Base-system sonames and the exclusions registry skip.
-/// `Err` = the archive could not be read → the caller refuses fail-closed.
-pub fn needed_misses(
-    archive: &Path,
+pub(crate) fn needed_misses(
+    members: &[MemberDynamic],
     own_provides: &[String],
     shipped: &ShippedBytes,
     db: &LocalDb,
     exclusions: &AbiExclusions,
-) -> Result<Vec<NeededMiss>, String> {
-    let members = members_with_needed(archive)
-        .map_err(|e| format!("cannot probe {}: {e}", archive.display()))?;
+) -> Vec<NeededMiss> {
     let mut misses = Vec::new();
-    for (member, needed) in members {
+    for (member, _, needed) in members {
         for soname in needed {
-            if base_lib_ok(&soname) || exclusions.covers(&soname) {
+            if base_lib_ok(soname) || exclusions.covers(soname) {
                 continue;
             }
             // Every provide and file-truth resolution runs in the CONSUMER
             // member's ELF class: `usr/lib32/*` members resolve `-32` / lib32
             // provides and files; `usr/lib/*` members never resolve through
             // 32-bit `-32` provides or lib32 bytes (`F-INS-04`).
-            let class = path_class(&member);
+            let class = path_class(member);
             if own_provides
                 .iter()
-                .any(|p| provide_covers_as(p, &soname, class))
+                .any(|p| provide_covers_as(p, soname, class))
             {
                 continue;
             }
-            if shipped.ships_as(&soname, class) {
+            if shipped.ships_as(soname, class) {
                 continue;
             }
-            if db.provides_cover_as(&soname, class) || db.owns_file_as(&soname, class) {
+            if db.provides_cover_as(soname, class) || db.owns_file_as(soname, class) {
                 continue;
             }
             misses.push(NeededMiss {
                 member: member.clone(),
-                soname,
+                soname: soname.clone(),
             });
         }
     }
-    Ok(misses)
+    misses
 }
 
 /// One `--with` archive's unfit byte or pin (issue #6, §E.3 2026-11-20
@@ -240,20 +244,37 @@ pub fn with_unresolved(
     db: &LocalDb,
     exclusions: &AbiExclusions,
 ) -> Result<Vec<WithUnresolved>, String> {
+    let members = probe_with_members(&with.archive)?;
+    Ok(with_unresolved_from_members(
+        with, drift, shipped, db, exclusions, &members,
+    ))
+}
+
+pub(crate) fn probe_with_members(archive: &Path) -> Result<Vec<MemberDynamic>, String> {
+    members_with_dynamic(archive)
+        .map_err(|error| format!("cannot probe {}: {error}", archive.display()))
+}
+
+pub(crate) fn with_unresolved_from_members(
+    with: &crate::WithArchive,
+    drift: &[gsa_abi::Drift],
+    shipped: &ShippedBytes,
+    db: &LocalDb,
+    exclusions: &AbiExclusions,
+    members: &[MemberDynamic],
+) -> Vec<WithUnresolved> {
     let mut out = Vec::new();
-    let members = members_with_needed(&with.archive)
-        .map_err(|e| format!("cannot probe {}: {e}", with.archive.display()))?;
-    for (member, needed) in members {
+    for (member, _, needed) in members {
         for soname in needed {
-            if base_lib_ok(&soname) || exclusions.covers(&soname) {
+            if base_lib_ok(soname) || exclusions.covers(soname) {
                 continue;
             }
-            let class = path_class(&member);
+            let class = path_class(member);
             if with
                 .pkginfo
                 .provides
                 .iter()
-                .any(|p| provide_covers_as(p, &soname, class))
+                .any(|p| provide_covers_as(p, soname, class))
             {
                 continue;
             }
@@ -261,7 +282,7 @@ pub fn with_unresolved(
             // same move also removes an older generation: the file is there
             // after the transaction (blind review 2026-11-20 — the dropped
             // test must not outrank shipped truth).
-            if shipped.ships_as(&soname, class) {
+            if shipped.ships_as(soname, class) {
                 continue;
             }
             // The generation this transaction removes is NOT coverage — the
@@ -269,31 +290,28 @@ pub fn with_unresolved(
             // transaction replaces.
             let dropped = drift.iter().any(|d| {
                 if d.inst_ver == "-" {
-                    gsa_abi::provides::provide_covers(&d.name, &soname)
+                    gsa_abi::provides::provide_covers(&d.name, soname)
                 } else {
-                    gsa_abi::provides::provide_covers(
-                        &format!("{}={}", d.name, d.inst_ver),
-                        &soname,
-                    )
+                    gsa_abi::provides::provide_covers(&format!("{}={}", d.name, d.inst_ver), soname)
                 }
             });
             if dropped {
                 out.push(WithUnresolved {
                     member: member.clone(),
-                    soname,
+                    soname: soname.clone(),
                 });
                 continue;
             }
-            if db.provides_cover_as(&soname, class) || db.owns_file_as(&soname, class) {
+            if db.provides_cover_as(soname, class) || db.owns_file_as(soname, class) {
                 continue;
             }
             out.push(WithUnresolved {
                 member: member.clone(),
-                soname,
+                soname: soname.clone(),
             });
         }
     }
-    Ok(out)
+    out
 }
 
 /// The `--with` pin check: every `Depends` entry of the archive that names a
@@ -351,37 +369,25 @@ pub struct RepoRow {
     pub arch: String,
 }
 
-/// Read the repo's answer for `names` — ONE `pacman -Si`, ONE block parser.
-/// The two policies over it are named at their call sites, never re-derived:
-/// [`repo_rows`] (an operator's `--with` list, all-or-nothing) and
-/// [`repo_rows_best_effort`] (the refusal hint, take what the read gave).
-fn read_repo_rows(conf: Option<&Path>, names: &[String]) -> (Vec<RepoRow>, Result<(), String>) {
+/// One configured query shared by install hints and update discovery.
+fn repo_query(conf: Option<&Path>, names: &[String]) -> std::io::Result<std::process::Output> {
     let mut cmd = std::process::Command::new("pacman");
     cmd.env("LC_ALL", "C");
     if let Some(conf) = conf {
         cmd.arg("--config").arg(conf);
     }
-    cmd.arg("-Si").args(names);
-    let output = match cmd.output() {
-        Ok(output) => output,
-        Err(e) => return (Vec::new(), Err(format!("cannot run pacman -Si: {e}"))),
-    };
-    let status = if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("pacman -Si failed")
-            .to_string();
-        Err(detail)
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
+    cmd.arg("-Si");
+    if names.iter().any(|name| name.starts_with('-')) {
+        cmd.arg("--");
+    }
+    cmd.args(names).output()
+}
+
+fn parse_repo_rows(text: &str) -> Vec<RepoRow> {
     let mut rows: Vec<RepoRow> = Vec::new();
     let (mut name, mut version, mut arch) = (String::new(), String::new(), String::new());
     let mut flush = |name: &mut String, version: &mut String, arch: &mut String| {
-        if !name.is_empty() && !version.is_empty() && !arch.is_empty() {
+        if !name.is_empty() && !version.is_empty() {
             rows.push(RepoRow {
                 name: std::mem::take(name),
                 version: std::mem::take(version),
@@ -409,7 +415,97 @@ fn read_repo_rows(conf: Option<&Path>, names: &[String]) -> (Vec<RepoRow>, Resul
         }
     }
     flush(&mut name, &mut version, &mut arch);
+    rows
+}
+
+fn read_repo_rows(conf: Option<&Path>, names: &[String]) -> (Vec<RepoRow>, Result<(), String>) {
+    let output = match repo_query(conf, names) {
+        Ok(output) => output,
+        Err(e) => return (Vec::new(), Err(format!("cannot run pacman -Si: {e}"))),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = if output.status.success() {
+        Ok(())
+    } else {
+        Err(stderr
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("pacman -Si failed")
+            .to_owned())
+    };
+    let rows = parse_repo_rows(&String::from_utf8_lossy(&output.stdout))
+        .into_iter()
+        .filter(|row| !row.arch.is_empty())
+        .collect();
     (rows, status)
+}
+
+/// Batch stock version checks. A nonzero status accompanied solely by
+/// named misses still carries usable version blocks for other names.
+pub fn repo_versions(
+    conf: Option<&Path>,
+    names: &BTreeSet<String>,
+) -> Result<BTreeMap<String, gsa_recipe::sync::VersionAnswer>, gsa_recipe::sync::ProviderError> {
+    use gsa_recipe::sync::{ProviderError, VersionAnswer, VersionFields};
+
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let args = names.iter().cloned().collect::<Vec<_>>();
+    let output = repo_query(conf, &args)
+        .map_err(|error| ProviderError::ToolMissing(format!("pacman: {error}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let missing_name = |line: &str| -> Option<String> {
+        let name = line
+            .trim()
+            .strip_prefix("error: package '")?
+            .strip_suffix("' was not found")?;
+        names.get(name).cloned()
+    };
+    let missing = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter_map(missing_name)
+        .collect::<BTreeSet<_>>();
+    let unexpected = stderr.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty() && !line.starts_with("warning:") && missing_name(line).is_none()
+    });
+    if !output.status.success() && !missing.is_empty() && unexpected {
+        // A mixed target miss and a separate error cannot classify the
+        // other targets. Fall back to their individual query semantics.
+        return names
+            .iter()
+            .map(|name| {
+                gsa_recipe::sync::arch_version(name, conf).map(|answer| (name.clone(), answer))
+            })
+            .collect();
+    }
+    let failed = !output.status.success() && missing.is_empty();
+    let mut versions = BTreeMap::new();
+    for row in parse_repo_rows(&stdout) {
+        // Keep the first repository answer as the single-name probe did.
+        versions.entry(row.name).or_insert(row.version);
+    }
+    Ok(names
+        .iter()
+        .map(|name| {
+            let answer = if failed {
+                VersionAnswer::QueryFailed(format!("pacman -Si returned {}", output.status))
+            } else if missing.contains(name) {
+                VersionAnswer::UnknownName
+            } else if let Some(version) = versions
+                .get(name)
+                .and_then(|value| VersionFields::parse(value))
+            {
+                VersionAnswer::Found(version)
+            } else {
+                VersionAnswer::QueryFailed("pacman returned no readable Version field".into())
+            };
+            (name.clone(), answer)
+        })
+        .collect())
 }
 
 /// The repo's answer for an OPERATOR's `--with` list: a name the configured

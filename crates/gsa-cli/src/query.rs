@@ -552,15 +552,7 @@ pub fn query_revdep(
             "gsa -Qr takes no references (it reports the whole installed view)".to_string(),
         );
     }
-    let db = LocalDb::load(&pacman_db_root()).map_err(|e| e.to_string())?;
-    let view =
-        gsa_abi::InstalledView::new(db.packages().into_iter().map(|pkg| gsa_abi::InstalledPkg {
-            name: pkg.name.clone(),
-            version: pkg.version.clone(),
-            provides: pkg.provides.clone(),
-            depends: pkg.depends.clone(),
-            files: pkg.files.clone(),
-        }));
+    let view = LocalDb::load_abi_view(&pacman_db_root())?;
     let state_dir = gsa_state::resolve_state_root(inv.state_dir.as_deref())?;
     // A query NEVER creates or chowns state (2026-11-11): a -Q verb must
     // run unprivileged against a pristine root and report an empty side-car.
@@ -665,7 +657,7 @@ pub fn query_list(inv: &Invocation, out: &mut dyn Write) -> Result<(), String> {
     if !inv.targets.is_empty() {
         return Err("gsa -Q takes no references (it reports the whole installed view)".to_string());
     }
-    let db = LocalDb::load(&pacman_db_root()).map_err(|e| e.to_string())?;
+    let db = LocalDb::load_descriptors(&pacman_db_root()).map_err(|e| e.to_string())?;
     let index = side_car_index(inv)?;
     let mut side: std::collections::BTreeMap<String, &gsa_state::IndexRow> =
         std::collections::BTreeMap::new();
@@ -919,7 +911,7 @@ pub fn query_search(inv: &Invocation, out: &mut dyn Write) -> Result<(), String>
     if inv.targets.is_empty() {
         return Err("requires at least one search pattern".to_string());
     }
-    let db = LocalDb::load(&pacman_db_root()).map_err(|e| e.to_string())?;
+    let db = LocalDb::load_descriptors(&pacman_db_root()).map_err(|e| e.to_string())?;
     for pkg in db.packages() {
         let desc = pkg.desc.clone().unwrap_or_default();
         if matches(&inv.targets, &[pkg.name.clone(), desc.clone()]) {
@@ -976,7 +968,7 @@ pub fn query_info(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), String> {
-    let db = LocalDb::load(&pacman_db_root()).map_err(|e| e.to_string())?;
+    let db = LocalDb::load_descriptors(&pacman_db_root()).map_err(|e| e.to_string())?;
     // `-Qi` is MERGED info (§B.3), so an INSTALLED name resolves even when no
     // recipe owns it: refusing `bash` with "unknown reference (nearest
     // candidates: a, b)" for a package `-Q` itself just listed made the two

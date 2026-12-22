@@ -200,6 +200,96 @@ printf 'zlib-fixture\n' >"$ws/config/sets/deskworld"
     printf '5c: completion creates no state\n'
 )
 
+completion_catalog_foreground() {
+    python3 - "$(realpath "${GSA_TEST_GSA_BIN:-/usr/bin/gsa}")" "$fixture" <<'PYTHON'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+engine, fixture = sys.argv[1:]
+root = Path(fixture) / 'catalog'
+root.mkdir()
+os.chdir(root)
+env = dict(os.environ, XDG_CACHE_HOME=str(root / 'cache'),
+           GSA_CONF=str(root / 'gsa.conf'), PATH=str(root) + ':' + os.environ['PATH'])
+url = 'https://example.invalid/completion.json'
+Path('gsa.conf').write_text(f'recipe_manifest_url = {url}\n')
+Path('pacman.conf').write_text(f'[options]\nDBPath = {root}/db\n')
+local = Path('db/local/demo-3-1')
+local.mkdir(parents=True)
+(local / 'desc').write_text('%NAME%\ndemo\n\n%VERSION%\n3-1\n')
+cache = root / 'cache/gsa/catalogs' / (hashlib.sha256(url.encode()).hexdigest() + '.json')
+cache.parent.mkdir(parents=True)
+entry = dict(id='demo', path='packages/demo', groups=['stable'], update_mode='stable',
+             stock={}, bundle=dict(url='https://example.invalid/demo.tar.gz', sha256='1'*64),
+             srcinfo=dict(base=dict(pkgbase=['demo'], pkgver=['1'], pkgrel=['1']),
+                          outputs={'demo': {}, 'demo-extra': {}}))
+good = json.dumps(dict(format=1, recipes=[entry], shared={'config/build-defaults.conf': ''}))
+cache.write_text(good)
+requests = Path('requests')
+requests.touch()
+Path('curl').write_text("""#!/bin/sh
+printf 'request\n' >>requests
+while [ ! -f release ]; do sleep .02; done
+exit 22
+""")
+Path('curl').chmod(0o755)
+
+def start(case_env=env):
+    return subprocess.Popen([engine, '--complete', '-Qi', '--config',
+                             str(root / 'pacman.conf'), 'demo'],
+                            env=case_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+def answer(process, expected):
+    stdout, stderr = process.communicate(timeout=2)
+    assert process.returncode == 0 and not stderr and stdout.splitlines() == expected, (
+        process.returncode, stdout, stderr, expected)
+
+def wait_until(predicate, message):
+    deadline = time.monotonic() + 3
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        time.sleep(.01)
+
+both = ['demo\t3-1', 'demo-extra']
+installed = ['demo\t3-1']
+answer(start(), both)
+assert not requests.read_text(), 'fresh cache fetched'
+os.utime(cache, (1, 1))
+try:
+    processes = [start() for _ in range(6)]
+    for process in processes:
+        answer(process, both)
+    wait_until(requests.read_text, 'refresh request never started')
+    assert requests.read_text().splitlines() == ['request'], 'refresh was not single-flight'
+finally:
+    Path('release').touch()
+    for process in processes:
+        process.communicate(timeout=3)
+# Observe the worker's retry marker before checking a post-failure burst.
+wait_until(cache.with_suffix('.retry').exists, 'refresh did not record failure')
+for _ in range(3):
+    answer(start(), both)
+assert requests.read_text().splitlines() == ['request'], 'failed refresh retried immediately'
+assert cache.read_text() == good, 'failed refresh replaced a good cache'
+for case in ['absent', 'invalid']:
+    case_cache = root / case
+    if case == 'invalid':
+        invalid = case_cache / 'gsa/catalogs' / cache.name
+        invalid.parent.mkdir(parents=True)
+        invalid.write_text('invalid catalog')
+    answer(start(dict(env, XDG_CACHE_HOME=str(case_cache))), installed)
+    retry = case_cache / 'gsa/catalogs' / cache.with_suffix('.retry').name
+    wait_until(retry.exists, f'{case} cache did not schedule a refresh')
+PYTHON
+    printf '5d: cached catalog completion and detached refresh\n'
+}
+
+
 # ─── 6. hidden from --help, owned by the contract ───────────────────────────
 (
     set -euo pipefail
@@ -252,10 +342,61 @@ printf 'zlib-fixture\n' >"$ws/config/sets/deskworld"
     # SKIP, never a pass.
     if command -v fish >/dev/null 2>&1; then
         fish -n "$fixture/wrapper.fish" || fail "7: the fish wrapper does not parse"
+        mkdir -p "$fixture/fish/nested-directory"
+        touch "$fixture/fish/a space.pkg.tar.zst" \
+            "$fixture/fish/Documents.pkg.tar.zst" "$fixture/fish/demo-local-file" \
+            "$fixture/fish/nested-directory/inner.pkg.tar.zst"
+        fish --no-config -c '
+            cd "$argv[2]"
+            set -gx HOME "$PWD"
+            function gsa
+                echo call >>calls
+                switch $argv[2]
+                    case -Qi
+                        printf "demo\t3-1\n"
+                    case -Qp
+                        printf "#mode files\n"
+                end
+            end
+            source "$argv[1]"
+            complete -C "gsa -Qi de" >names
+            complete -C "gsa -Qp a" >files
+            complete -C "gsa -Qp \"a sp" >quoted-files
+            complete -C "gsa -Qp ~/Doc" >tilde-files
+            complete -C "gsa -Qp \$PWD/Doc" >variable-files
+            complete -C "gsa -Qp Nest/In" >nested-files
+            complete -C "gsa-fixture-native-files Nest/In" >native-files
+            complete -C "gsa -Qx de" >empty
+        ' "$fixture/wrapper.fish" "$fixture/fish"
+        [[ $(cat "$fixture/fish/names") == $'demo\t3-1' ]] ||
+            fail "7: fish lost the name or tab-separated version"
+        [[ $(cat "$fixture/fish/files") == 'a space.pkg.tar.zst' ]] ||
+            fail "7: fish did not complete a path with spaces"
+        [[ $(cat "$fixture/fish/quoted-files") == 'a space.pkg.tar.zst' ]] ||
+            fail "7: fish did not complete a quoted path with spaces"
+        [[ $(cat "$fixture/fish/tilde-files") == '~/Documents.pkg.tar.zst' ]] ||
+            fail "7: fish did not complete a tilde path"
+        [[ $(cat "$fixture/fish/variable-files") == '$PWD/Documents.pkg.tar.zst' ]] ||
+            fail "7: fish did not complete a path with a variable"
+        [[ -s "$fixture/fish/native-files" ]] &&
+            cmp -s "$fixture/fish/nested-files" "$fixture/fish/native-files" ||
+            fail "7: fish did not match native completion through a partial directory"
+        [[ -f "$fixture/fish/empty" && ! -s "$fixture/fish/empty" ]] ||
+            fail "7: fish completed a path without file mode"
+        [[ $(wc -l <"$fixture/fish/calls") == 7 ]] ||
+            fail "7: fish invoked the engine more than once per request"
     else
         printf '7: SKIP fish -n (fish not installed)\n'
     fi
     bash -n "$fixture/wrapper.bash" || fail "7: the bash wrapper does not parse"
+    bash --noprofile --norc -c '
+        source "$1"
+        gsa() { printf "demo\t3-1\n"; }
+        COMP_WORDS=(gsa -Qi de)
+        COMP_CWORD=2
+        _gsa
+        [[ ${COMPREPLY[*]} == demo ]]
+    ' _ "$fixture/wrapper.bash" || fail "7: bash must insert the name alone"
     if command -v zsh >/dev/null 2>&1; then
         zsh -n "$fixture/wrapper.zsh" || fail "7: the zsh wrapper does not parse"
         zsh -f -c '
@@ -277,5 +418,7 @@ printf 'zlib-fixture\n' >"$ws/config/sets/deskworld"
         fail "7: the refusal does not name the shells: $FIXTURE_OUTPUT"
     printf '7: three wrappers, no grammar, all parse\n'
 )
+
+completion_catalog_foreground
 
 printf 'completion fixture: PASS\n'

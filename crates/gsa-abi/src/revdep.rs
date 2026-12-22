@@ -17,7 +17,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::provides::{base_lib_ok, provide_name};
-use crate::view::{path_class, InstalledPkg, InstalledView};
+use crate::view::{path_class, ElfClass, InstalledPkg, InstalledView};
+use std::collections::HashMap;
 
 /// One unresolved `DT_NEEDED` of one installed ELF member.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,9 +192,13 @@ pub fn revdep_report(view: &InstalledView, preserved: &[PreservedEntry]) -> Revd
     let mut report = RevdepReport::default();
 
     // (1) unresolved DT_NEEDED + (2) preserved survivor consumers.
-    let mut needed_by: Vec<(String, String, String)> = Vec::new(); // (consumer, member, soname)
+    // Cache provides separately from file truth. A preserved prefix match
+    // depends on the former even when a live owned file satisfies the need.
+    let mut links: HashMap<(String, ElfClass), (bool, bool)> = HashMap::new();
+    let mut needed_by = Vec::new();
     for pkg in view.packages() {
         for file in &pkg.files {
+            let class = path_class(file);
             let Some(bytes) = view.read_elf(file) else {
                 continue; // missing/unreadable/non-ELF files are skipped, never guessed
             };
@@ -201,11 +206,15 @@ pub fn revdep_report(view: &InstalledView, preserved: &[PreservedEntry]) -> Revd
                 if base_lib_ok(&soname) {
                     continue;
                 }
-                needed_by.push((pkg.name.clone(), file.clone(), soname.clone()));
-                // File truth and auto-versioned soname provides resolve in
-                // the CONSUMER member's ELF class (`usr/lib32/*` vs 64-bit).
-                let class = path_class(file);
-                if view.provides_cover_as(&soname, class) || view.owns_file_as(&soname, class) {
+                let (provided, resolved) =
+                    *links.entry((soname.clone(), class)).or_insert_with(|| {
+                        let provided = view.provides_cover_as(&soname, class);
+                        (provided, provided || view.owns_file_as(&soname, class))
+                    });
+                if !preserved.is_empty() {
+                    needed_by.push((pkg.name.as_str(), soname.clone(), provided));
+                }
+                if resolved {
                     continue;
                 }
                 report.unresolved.push(UnresolvedNeed {
@@ -217,32 +226,33 @@ pub fn revdep_report(view: &InstalledView, preserved: &[PreservedEntry]) -> Revd
         }
     }
     for entry in preserved {
-        let mut consumers: Vec<String> = needed_by
+        let mut consumers: Vec<&str> = needed_by
             .iter()
-            .filter(|(_, file, soname)| {
-                soname == &entry.soname
-                    || (soname.starts_with(entry.soname.as_str())
-                        && !view.provides_cover_as(soname, path_class(file)))
+            .filter(|(_, soname, provided)| {
+                soname == &entry.soname || (soname.starts_with(entry.soname.as_str()) && !provided)
             })
-            .map(|(consumer, _, _)| consumer.clone())
+            .map(|(consumer, _, _)| *consumer)
             .collect();
         consumers.sort();
         consumers.dedup();
         if !consumers.is_empty() {
             report.preserved.push(PreservedSurvivor {
                 entry: entry.clone(),
-                consumers,
+                consumers: consumers.into_iter().map(str::to_owned).collect(),
             });
         }
     }
 
     // (3) exact-pin leftovers.
+    let mut pin_providers = HashMap::new();
     for pkg in view.packages() {
         for dep in &pkg.depends {
             let Some((name, ver)) = exact_pin_of(dep) else {
                 continue;
             };
-            let providers = view.providers_of(name);
+            let providers = pin_providers
+                .entry(name)
+                .or_insert_with(|| view.providers_of(name));
             if providers.is_empty() {
                 report.exact_pins.push(ExactPin {
                     consumer: pkg.name.clone(),
@@ -496,28 +506,38 @@ mod tests {
     }
 
     #[test]
-    fn a_lib32_consumer_resolves_against_lib32_owners() {
+    fn shared_soname_lookups_stay_independent_for_each_elf_class() {
         let dir = std::env::temp_dir().join(format!("gsa-abi-revdep32-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("usr/lib32")).unwrap();
-        std::fs::write(
-            dir.join("usr/lib32/libapp.so.1"),
-            test_support::elf64(Some("libapp.so.1"), &["libgone.so.1"]),
-        )
-        .unwrap();
-        std::fs::write(dir.join("usr/lib32/libgone.so.1"), b"\x7fELF").unwrap();
+        let lib32 = "usr/lib32/libapp.so.1";
+        let lib64 = "usr/lib/libapp.so.1";
+        for path in [lib32, lib64] {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(
+                dir.join(path),
+                test_support::elf64(Some("libapp.so.1"), &["libgone.so.1"]),
+            )
+            .unwrap();
+        }
         let view = InstalledView::with_root(
             dir.clone(),
             [
-                pkgv("lib32-app", "0:1-1", &[], &[], &["usr/lib32/libapp.so.1"]),
-                pkgv("lib32-gone", "0:1-1", &[], &[], &["usr/lib32/libgone.so.1"]),
+                pkgv("app", "0:1-1", &[], &[], &[lib32, lib64]),
+                pkgv("lib32-gone", "0:1-1", &["libgone.so=1-32"], &[], &[]),
             ],
         );
-        let report = revdep_report(&view, &[]);
-        assert!(
-            report.unresolved.is_empty(),
-            "the lib32 member's need resolves in its own class, got {:?}",
-            report.unresolved
+        let preserved = PreservedEntry {
+            soname: "libgone.so".into(),
+            path: "/preserved/libgone.so".into(),
+            owner: "old".into(),
+            version: "0:1-1".into(),
+        };
+        assert_eq!(
+            render(&revdep_report(&view, &[preserved])),
+            [
+                "unresolved app usr/lib/libapp.so.1 libgone.so.1",
+                "preserved libgone.so /preserved/libgone.so old 0:1-1 app",
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

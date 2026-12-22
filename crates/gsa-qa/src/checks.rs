@@ -769,6 +769,7 @@ pub fn declared_deps(input: &QaInput<'_>) -> CheckResult {
         );
     }
     let mut result = CheckResult::clean();
+    let mut providers_by_soname = std::collections::HashMap::new();
     for archive in input.archives {
         if !input.wanted(&archive.recipe_id) {
             continue;
@@ -836,10 +837,16 @@ pub fn declared_deps(input: &QaInput<'_>) -> CheckResult {
                 // consulted first, the installed truth (provides + owned
                 // files) second — the first tier that explains the soname
                 // decides alone.
-                let mut providers = workspace_providers(input, &lookup);
-                if providers.is_empty() {
-                    providers = installed_providers(input, &lookup);
-                }
+                let providers = providers_by_soname
+                    .entry(lookup.clone())
+                    .or_insert_with(|| {
+                        let workspace = workspace_providers(input, &lookup);
+                        if workspace.is_empty() {
+                            installed_providers(input, &lookup)
+                        } else {
+                            workspace
+                        }
+                    });
                 if providers.is_empty() {
                     let stem = abi::soname_stem(&lookup).unwrap_or(&lookup);
                     result = result.with(
@@ -856,7 +863,7 @@ pub fn declared_deps(input: &QaInput<'_>) -> CheckResult {
                 if providers.iter().any(|provider| closure.covers(provider)) {
                     continue;
                 }
-                for provider in &providers {
+                for provider in providers.iter() {
                     result = result.with(
                         subject.clone(),
                         format!(

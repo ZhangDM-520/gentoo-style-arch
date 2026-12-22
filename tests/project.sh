@@ -114,6 +114,51 @@ gsa_bin="$GSA_TEST_GSA_BIN"
 export GSA_TEST_ENGINE=gsa
 export GSA_TEST_GSA_BIN="$gsa_bin"
 
+# One curated recipe census and one installed census serve external-capable
+# plans. Stock name collisions still do not confer managed ownership.
+if [[ -z ${GSA_PROJECT_ONLY:-} || $GSA_PROJECT_ONLY = startup_world_reuse ]]; then
+    (
+        ws="$fixture/startup"
+        gsa_bin=$(realpath "$gsa_bin")
+        make_workspace "$ws" 1 1 low
+        add_package "$ws" seed "$gsa_meta_any"
+        add_package "$ws" managed-consumer "$gsa_meta_any"
+        add_package "$ws" stock-consumer "$gsa_meta_any"
+        set_topology_record "$ws" managed-consumer git seed
+        set_topology_record "$ws" stock-consumer git seed
+        fixture_installed "$ws" managed-consumer
+        mkdir -p "$ws/state"
+        fixture_owners "$ws/state"
+        fixture_installed "$ws" stock-consumer
+        : >"$ws/gsa.conf"
+        export GSA_CONF="$ws/gsa.conf" GSA_STATE_DIR="$ws/state" PATH="$ws/bin:$PATH"
+        cd "$ws"
+        if command -v strace >/dev/null; then
+            strace -e trace=openat -qq -o "$ws/opens" "$gsa_bin" -S --dry-run seed >"$ws/plan"
+            [[ $(grep -cF 'stock-consumer/.SRCINFO"' "$ws/opens") = 2 ]] ||
+                fail 'startup_world_reuse: expected one topology read and one base recipe DB read'
+            [[ $(grep -cF 'stock-consumer-1-1/desc"' "$ws/opens") = 1 ]] ||
+                fail 'startup_world_reuse: expected one installed descriptor census'
+            [[ $(grep -cF 'stock-consumer-1-1/files"' "$ws/opens") = 1 ]] ||
+                fail 'startup_world_reuse: expected one installed file-readability census'
+        else
+            printf 'startup_world_reuse: SKIP open counts (strace unavailable)\n'
+            "$gsa_bin" -S --dry-run seed >"$ws/plan"
+        fi
+        [[ $(rr2_scalar order <"$ws/plan") = 'seed managed-consumer' ]] ||
+            fail 'startup_world_reuse: expected only the managed consumer in canonical order' "$ws/plan"
+        rm "$ws/db/local/stock-consumer-1-1/files"
+        mkdir "$ws/db/local/stock-consumer-1-1/files"
+        rc=0
+        "$gsa_bin" -S --dry-run seed >"$ws/refusal" 2>"$ws/diagnostic" || rc=$?
+        [[ $rc = 3 && $(rr2_scalar rc <"$ws/refusal") = 3 ]] ||
+            fail 'startup_world_reuse: expected unreadable file evidence to refuse' "$ws/refusal"
+        grep -qF 'installed world is unknown' "$ws/diagnostic" ||
+            fail 'startup_world_reuse: refusal did not report unknown world' "$ws/diagnostic"
+    )
+fi
+[[ -z ${GSA_PROJECT_ONLY:-} ]] || exit 0
+
 # ─── Stream-splitting wrapper: the data-channel purity checks need stdout
 # alone. run_engine captures stdout+stderr merged; this wrapper puts the
 # engine's pure stdout in $GSA_FAKE_STDOUT_LOG, its stderr in <log>.err, and

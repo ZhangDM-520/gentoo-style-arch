@@ -244,12 +244,13 @@ fn foreground_output(cmd: &mut Command) -> io::Result<Output> {
 /// state-root mutex. `-S` runs call this once per built package (an install
 /// transaction per package, install-before-dependents); `-U` runs once.
 pub fn execute_txn(req: &TxnRequest) -> TxnOutcome {
-    execute_txn_with_terminal(req, None)
+    execute_txn_with_terminal(req, None, &mut None)
 }
 
 pub(crate) fn execute_txn_with_terminal(
     req: &TxnRequest,
     handoff: Option<&mut dyn FnMut()>,
+    settled: &mut Option<crate::LocalDb>,
 ) -> TxnOutcome {
     // Rule 25(d): the consumers' forced-rebuild markers stage BEFORE the
     // transaction lands (fish `repair_marker_write`) — fail-closed, a
@@ -314,7 +315,7 @@ pub(crate) fn execute_txn_with_terminal(
             let rc = output.status.code().unwrap_or(-1);
             if rc == 0 {
                 if let Some((run_id, incoming)) = &req.ownership {
-                    crate::managed::record_landed(
+                    *settled = crate::managed::record_landed(
                         &req.state_dir,
                         &db_root,
                         incoming.clone(),

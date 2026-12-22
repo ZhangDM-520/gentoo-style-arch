@@ -75,16 +75,6 @@ impl Repository {
         Ok(())
     }
 
-    fn verify_manifest(&self, head: &str, bytes: &[u8]) -> Result<(), String> {
-        let expected = self.git(&["rev-parse", &format!("{head}:manifest.json")])?;
-        if blob_id(bytes) != expected {
-            return Err(format!(
-                "downloaded recipe manifest does not match Git commit {head}"
-            ));
-        }
-        Ok(())
-    }
-
     fn check_shared(&self, head: &str, catalog: &Catalog) -> Result<(), String> {
         let mut args = vec!["ls-tree", "-z", head, "--"];
         args.extend(SHARED_FILES);
@@ -170,19 +160,35 @@ pub(super) fn refresh(url: &str, path: &Path) -> Result<Vec<u8>, String> {
     if !crate::external::valid_commit(&head) {
         return Err("invalid recipe publication head".into());
     }
-    if let Some(previous) = previous {
-        if previous != head
+    if let Some(previous) = &previous {
+        if previous != &head
             && repo
-                .run(&["merge-base", "--is-ancestor", &previous, &head], 1)?
+                .run(&["merge-base", "--is-ancestor", previous, &head], 1)?
                 .is_none()
         {
             return Err(format!("recipe publication rollback or history rewrite: accepted {previous}, remote {head}. Verify the upstream history before retrying."));
         }
     }
-    let immutable = url.replace("/main/", &format!("/{head}/"));
-    let bytes = fetch_manifest(&immutable, "30")
-        .map_err(|error| format!("cannot refresh recipe manifest at {head}: {error}"))?;
-    repo.verify_manifest(&head, &bytes)?;
+    let expected = repo.git(&["rev-parse", &format!("{head}:manifest.json")])?;
+    let cached = previous
+        .filter(|accepted| accepted == &head)
+        .and_then(|_| read_cache(path))
+        .map(|(bytes, _)| bytes)
+        .filter(|bytes| blob_id(bytes) == expected);
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let immutable = url.replace("/main/", &format!("/{head}/"));
+            let bytes = fetch_manifest(&immutable, "30")
+                .map_err(|error| format!("cannot refresh recipe manifest at {head}: {error}"))?;
+            if blob_id(&bytes) != expected {
+                return Err(format!(
+                    "downloaded recipe manifest does not match Git commit {head}"
+                ));
+            }
+            bytes
+        }
+    };
     let catalog = validate(&bytes)?;
     repo.check_trees(&head, &catalog)?;
     repo.check_shared(&head, &catalog)?;

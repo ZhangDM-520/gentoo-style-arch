@@ -270,8 +270,20 @@ if want a; then
         mkdir -p "$state"
         printf 'dead temp\n' >"$state/junk.tmp.1" # stale-artifact
 
+        mkdir -p "$ws/bin" "$ws/db/local"
+        cat >"$ws/bin/pacman-conf" <<'STUB'
+#!/bin/sh
+[ "$1" = DBPath ] || exit 1
+printf '%s\n' DBPath >>audit-db-lookups
+printf '%s/db\n' "$PWD"
+STUB
+        chmod +x "$ws/bin/pacman-conf"
+        export PATH="$ws/bin:$PATH"
+
         run_engine "$ws" -Ma --state-dir "$state"
         [ "$FIXTURE_RC" = 0 ] || fail "-Ma is report-only and exits 0 even with findings (§E.4), got $FIXTURE_RC: $FIXTURE_OUTPUT"
+        [[ $(cat "$ws/audit-db-lookups") == DBPath ]] ||
+            fail "the audit must share one local DB snapshot across its report families"
         rows_shape "$FIXTURE_OUTPUT" ||
             fail "-Ma rows must follow <subject> <action> <reason…> (§E.2): $FIXTURE_OUTPUT"
 

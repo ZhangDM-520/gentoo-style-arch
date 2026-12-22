@@ -568,6 +568,7 @@ pub enum Hidden {
     /// being completed and may be empty. Advisory and fail-soft: it answers
     /// with candidates and rc 0, or with nothing at all.
     Complete(Vec<String>),
+    RefreshCompletionCatalog(String),
     /// `--print-completion <fish|bash|zsh>`: the wrapper text for one shell,
     /// which the `gsa-pm` recipe installs. Grammar-free by design — it calls
     /// `--complete` rather than restating the grammar in three languages.
@@ -719,7 +720,7 @@ pub enum Parsed {
     Hidden(Hidden),
 }
 
-const HIDDEN_SEAMS: [&str; 21] = [
+const HIDDEN_SEAMS: [&str; 22] = [
     "--install-decide",
     "--lane-job",
     "--build-history-user",
@@ -733,6 +734,7 @@ const HIDDEN_SEAMS: [&str; 21] = [
     "--build-identity",
     "--print-conf",
     "--complete",
+    "--refresh-completion-catalog",
     "--print-completion",
     "--seam-roster",
     "--check-recipe-catalog",
@@ -843,6 +845,10 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                     Hidden::SeamRoster
                 }
                 "--complete" => Hidden::Complete(rest),
+                "--refresh-completion-catalog" => match rest.as_slice() {
+                    [url] => Hidden::RefreshCompletionCatalog(url.clone()),
+                    _ => return Err("--refresh-completion-catalog takes one URL".into()),
+                },
                 "--diff-external-recipe" => Hidden::DiffExternalRecipe(rest),
                 "--approve-external-recipe" => Hidden::ApproveExternalRecipe(rest),
                 "--read-external-recipe" => Hidden::ReadExternalRecipe(rest),

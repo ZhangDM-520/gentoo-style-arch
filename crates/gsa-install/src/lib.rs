@@ -715,11 +715,7 @@ fn already_current(info: &Pkginfo, archive: &Path, db: &LocalDb) -> Option<Strin
 /// (legitimate for a base-only record, and discovery's `partial-set` covers
 /// the rest); an unreadable or unparseable one must NOT stand the gate down
 /// — it emits `refuse discover-failed`, the same class discovery raises.
-fn qa_refusals(
-    candidate: &Candidate,
-    info: &Pkginfo,
-    qa_installed: &[gsa_qa::QaInstalled],
-) -> Vec<DecisionRow> {
+fn qa_refusals(candidate: &Candidate, info: &Pkginfo) -> Vec<DecisionRow> {
     let mut recipes: Vec<gsa_qa::QaRecipe> = Vec::new();
     let mut recipe_id = String::new();
     // The committed `.SRCINFO` is the SECOND NAME AUTHORITY (rule 9) for
@@ -769,7 +765,9 @@ fn qa_refusals(
         recipes: &recipes,
         targets: &[],
         archives: &archives,
-        installed: qa_installed,
+        // The install-refusing stale-ignorepkg check needs only archive and
+        // recipe metadata. Installed evidence belongs to report-only checks.
+        installed: &[],
         exclusions: &[],
     };
     gsa_qa::gate::install_refusals(&input)
@@ -938,21 +936,13 @@ fn plan(candidates: &[Candidate], ctx: &DecisionContext, db: &LocalDb) -> Result
         .map(|m| m.candidate.archive.as_path())
         .collect();
     let transaction: Vec<std::path::PathBuf> = archives.iter().map(|a| a.to_path_buf()).collect();
-    let shipped = gates::ShippedBytes::collect(&archives)?;
-
-    // The QA gate's installed-DB view (contract §E.4): one conversion per
-    // plan, shared by every candidate's registry consult.
-    let qa_installed: Vec<gsa_qa::QaInstalled> = db
-        .packages()
-        .into_iter()
-        .map(|pkg| gsa_qa::QaInstalled {
-            name: pkg.name.clone(),
-            version: pkg.version.clone(),
-            provides: pkg.provides.clone(),
-            depends: pkg.depends.clone(),
-            files: pkg.files.clone(),
-        })
-        .collect();
+    let shipped_members = archives
+        .iter()
+        .map(|archive| gates::shipped_members(archive))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shipped = gates::ShippedBytes::from_members(shipped_members.iter());
+    let mut with_members = std::collections::BTreeMap::new();
+    let mut with_dynamic = std::collections::BTreeMap::new();
 
     let mut plans: Vec<CandidatePlan> = Vec::new();
     for meta in metas {
@@ -1122,12 +1112,12 @@ fn plan(candidates: &[Candidate], ctx: &DecisionContext, db: &LocalDb) -> Result
         // live consumer broke (2026-11-11 blind review). An archive whose
         // payload cannot be walked is a `discover-failed`-class damage: the
         // read fails closed through the same `?` the NEEDED probe uses.
-        let shipped_sonames: Vec<String> =
-            gsa_recipe::pkginfo::members_with_dynamic(&candidate.archive)
-                .map_err(|e| format!("cannot read {}: {e}", candidate.archive.display()))?
-                .into_iter()
-                .filter_map(|(_, soname, _)| soname)
-                .collect();
+        let dynamic = gsa_recipe::pkginfo::members_with_dynamic(&candidate.archive)
+            .map_err(|e| format!("cannot read {}: {e}", candidate.archive.display()))?;
+        let shipped_sonames: Vec<String> = dynamic
+            .iter()
+            .filter_map(|(_, soname, _)| soname.clone())
+            .collect();
         for extra in gsa_abi::soname_drift(&info.pkgname, &shipped_sonames, &view) {
             if !drift.iter().any(|d| d.name == extra.name) {
                 drift.push(extra);
@@ -1217,13 +1207,35 @@ fn plan(candidates: &[Candidate], ctx: &DecisionContext, db: &LocalDb) -> Result
                 .filter(|w| gate.with_members.iter().any(|n| w.member() == n))
                 .collect();
             if !used.is_empty() {
-                let mut tx_archives: Vec<&Path> = archives.clone();
-                tx_archives.extend(used.iter().map(|w| w.archive.as_path()));
-                let shipped_all = gates::ShippedBytes::collect(&tx_archives)?;
+                for with in &used {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        with_members.entry(with.archive.as_path())
+                    {
+                        entry.insert(gates::shipped_members(&with.archive)?);
+                    }
+                }
+                let shipped_all = gates::ShippedBytes::from_members(
+                    shipped_members.iter().chain(
+                        used.iter()
+                            .map(|with| &with_members[with.archive.as_path()]),
+                    ),
+                );
                 for with in &used {
                     let archive_path = with.archive.display();
-                    for miss in gates::with_unresolved(with, &drift, &shipped_all, db, &exclusions)?
-                    {
+                    let member_dynamic = match with_dynamic.entry(with.archive.as_path()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(gates::probe_with_members(&with.archive)?)
+                        }
+                    };
+                    for miss in gates::with_unresolved_from_members(
+                        with,
+                        &drift,
+                        &shipped_all,
+                        db,
+                        &exclusions,
+                        member_dynamic,
+                    ) {
                         rows.push(row(
                             &info.pkgbase,
                             Decision::Refuse,
@@ -1261,13 +1273,7 @@ fn plan(candidates: &[Candidate], ctx: &DecisionContext, db: &LocalDb) -> Result
         // Package-internal NEEDED probe (run #53 wall): the archive's own
         // ELF members must resolve via the transaction's provides/bytes or
         // the installed DB's provides/owned files.
-        let misses = gates::needed_misses(
-            &candidate.archive,
-            &info.provides,
-            &shipped,
-            db,
-            &exclusions,
-        )?;
+        let misses = gates::needed_misses(&dynamic, &info.provides, &shipped, db, &exclusions);
         for miss in &misses {
             rows.push(row(
                 &info.pkgbase,
@@ -1288,7 +1294,7 @@ fn plan(candidates: &[Candidate], ctx: &DecisionContext, db: &LocalDb) -> Result
         // emit `refuse <keyword> …` rows in THIS seam (never a second one;
         // rule 20). Runs BEFORE the force branch — force bypasses the
         // same-version skip, never a gate.
-        let qa_rows = qa_refusals(candidate, &info, &qa_installed);
+        let qa_rows = qa_refusals(candidate, &info);
         if !qa_rows.is_empty() {
             rows.extend(qa_rows);
             plans.push(CandidatePlan {
@@ -1777,6 +1783,7 @@ pub fn install_built_package_with_terminal(
     }
     // Rule 25(d): the provider's install stages the consumers'
     // forced-rebuild markers via the transaction itself (§E.3 gap-G1).
+    let mut settled = None;
     let outcome = exec::execute_txn_with_terminal(
         &TxnRequest {
             state_dir: run.state_dir.clone(),
@@ -1787,6 +1794,7 @@ pub fn install_built_package_with_terminal(
             ownership: Some((run.run_id.clone(), ownership)),
         },
         handoff,
+        &mut settled,
     );
     // Rule 9's complement: the before-ordering stands, but a transaction that
     // did not succeed must never leave names registered that it never
@@ -1824,6 +1832,7 @@ pub fn install_built_package_with_terminal(
     // failure is loud but never aborts a landed transaction: the wave
     // planner fails toward whole-closure on missing records (never under).
     if outcome == TxnOutcome::Ok {
+        let mut recorder = None;
         for group in &plan.candidates {
             if !group.rows.iter().any(|r| r.decision == Decision::Install) {
                 continue;
@@ -1852,13 +1861,16 @@ pub fn install_built_package_with_terminal(
             let Some(info) = group.pkginfo.as_ref() else {
                 continue;
             };
-            if let Err(error) = record_subscriptions(
-                &run.state_dir,
-                &recipe_id,
-                &info.version,
-                &group.candidate.archive,
-                &db,
-            ) {
+            let recorded = recorder
+                .get_or_insert_with(|| {
+                    SubscriptionRecorder::load_with_db(&run.state_dir, &db_root, settled.take())
+                })
+                .as_mut()
+                .map_err(|error| error.clone())
+                .and_then(|recorder| {
+                    recorder.record(&recipe_id, &info.version, &group.candidate.archive)
+                });
+            if let Err(error) = recorded {
                 gsa_model::diagnostic::note(&format!("subscription record failed for {recipe_id}: {error} (wave planning will fail toward whole-closure)"
                 ));
             }
@@ -1880,51 +1892,82 @@ fn info_name(group: &CandidatePlan) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// Record one freshly installed consumer's `:=` subscriptions into the
-/// state root (the installed-ABI record, plan §4.1/contract §J.1) — the ONE
-/// recording path both install families share. Provider identity and token
-/// come from the binpkg index when a built instance is recorded (its
-/// `abi_token` is `gsa-abi`'s one derivation), else from the provider's
-/// installed surface (derived; the recipe's `abi-rev=` is unknown at this
-/// seam, so a derived-only record can only ever OVER-fire a wave, never
-/// under — the fail-toward direction).
-pub fn record_subscriptions(
-    state_root: &Path,
-    consumer: &str,
-    version: &str,
-    consumer_archive: &Path,
-    db: &LocalDb,
-) -> Result<Vec<gsa_abi::Subscription>, String> {
-    let view = abi_view(db);
-    let state = gsa_state::StateRoot::open(state_root).map_err(|e| e.to_string())?;
-    let index = gsa_state::BinpkgIndex::load(&state).map_err(|e| e.to_string())?;
-    let resolve = |pkg: &gsa_abi::InstalledPkg| -> Option<(String, String)> {
-        // The NEWEST registered row for this output (the fold's rows are log
-        // order — oldest first; first-match would freeze the oldest token
-        // into every later install), and a `-` placeholder abi-token is no
-        // token truth: derive from the installed surface instead of writing
-        // a placeholder a later wave would misread as a move (2026-11-03).
-        let newest = index
-            .rows
-            .iter()
-            .filter(|row| row.pkgnames.iter().any(|n| n == &pkg.name))
-            .max_by_key(|row| row.instance);
-        if let Some(row) = newest {
-            if row.abi_token != gsa_abi::NO_TOKEN {
-                return Some((row.recipe_id.clone(), row.abi_token.clone()));
-            }
+/// Fresh installed-ABI evidence shared by the subscription records of one
+/// settled batch. Provider identity and token come from the newest registered
+/// binpkg row, or from the installed provider's surface when no token was
+/// registered (the fail-toward rule in plan §4.1 / contract §J.1).
+pub struct SubscriptionRecorder {
+    state_root: PathBuf,
+    db_root: PathBuf,
+    settled: Option<LocalDb>,
+    view: Option<Result<gsa_abi::InstalledView, String>>,
+    index: gsa_state::BinpkgIndex,
+}
+
+impl SubscriptionRecorder {
+    pub fn load(state_root: &Path, db_root: &Path) -> Result<Self, String> {
+        Self::load_with_db(state_root, db_root, None)
+    }
+
+    fn load_with_db(
+        state_root: &Path,
+        db_root: &Path,
+        settled: Option<LocalDb>,
+    ) -> Result<Self, String> {
+        let state = gsa_state::StateRoot::open(state_root).map_err(|e| e.to_string())?;
+        let index = gsa_state::BinpkgIndex::load(&state).map_err(|e| e.to_string())?;
+        Ok(Self {
+            state_root: state_root.to_path_buf(),
+            db_root: db_root.to_path_buf(),
+            settled,
+            view: None,
+            index,
+        })
+    }
+
+    /// Evidence is present when this batch needed an installed provider.
+    pub fn installed_view(&self) -> Option<&gsa_abi::InstalledView> {
+        self.view.as_ref()?.as_ref().ok()
+    }
+
+    pub fn record(
+        &mut self,
+        consumer: &str,
+        version: &str,
+        consumer_archive: &Path,
+    ) -> Result<Vec<gsa_abi::Subscription>, String> {
+        let needs = gsa_abi::subscription_needs(consumer_archive)?;
+        if needs.is_empty() {
+            return Ok(Vec::new());
         }
-        let token = gsa_abi::token_for_installed(pkg, &view, None);
-        Some((pkg.name.clone(), token.effective))
-    };
-    gsa_abi::record_install(
-        state_root,
-        consumer,
-        version,
-        consumer_archive,
-        &view,
-        &resolve,
-    )
+        let view = self
+            .view
+            .get_or_insert_with(|| {
+                self.settled
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| LocalDb::load_paths(&self.db_root))
+                    .map(LocalDb::into_abi_view)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let resolve = |pkg: &gsa_abi::InstalledPkg| -> Option<(String, String)> {
+            let newest = self
+                .index
+                .rows
+                .iter()
+                .filter(|row| row.pkgnames.iter().any(|n| n == &pkg.name))
+                .max_by_key(|row| row.instance);
+            if let Some(row) = newest {
+                if row.abi_token != gsa_abi::NO_TOKEN {
+                    return Some((row.recipe_id.clone(), row.abi_token.clone()));
+                }
+            }
+            let token = gsa_abi::token_for_installed(pkg, view, None);
+            Some((pkg.name.clone(), token.effective))
+        };
+        gsa_abi::record_install(&self.state_root, consumer, version, &needs, view, &resolve)
+    }
 }
 
 /// The transaction-side inputs of one `-S`/`-U` run (contract §B.4/§B.6).

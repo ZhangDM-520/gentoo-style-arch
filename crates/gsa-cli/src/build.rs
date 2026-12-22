@@ -148,29 +148,45 @@ fn run_build_with(
         ));
     }
     let allow_external = install.is_some() && inv.action.is_none() && inv.standalone_root.is_none();
-    let mut draft: Option<select::SelectionDraft> = None;
-    if catalog_url.is_none() {
-        let root = crate::resolve_workspace(inv)?;
-        let project =
-            gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?;
-        let graph = Graph::build(&project.topology.records)
-            .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))?;
-        let db = RecipeDb::load(&root, graph.records())
-            .map_err(|error| Exit::Usage(error.to_string()))?;
+    let local_root = catalog_url
+        .is_none()
+        .then(|| crate::resolve_workspace(inv))
+        .transpose()?;
+    let local_project = local_root
+        .as_ref()
+        .map(|root| gsa_topo::load_project(root).map_err(|error| Exit::Usage(error.to_string())))
+        .transpose()?;
+    let local_graph = local_project
+        .as_ref()
+        .map(|project| {
+            Graph::build(&project.topology.records)
+                .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))
+        })
+        .transpose()?;
+    let local_db = match (&local_root, &local_graph) {
+        (Some(root), Some(graph)) => Some(
+            RecipeDb::load(root, graph.records())
+                .map_err(|error| Exit::Usage(error.to_string()))?,
+        ),
+        _ => None,
+    };
+    let mut draft = None;
+    let mut local_sets = None;
+    if let (Some(project), Some(graph), Some(db)) = (&local_project, &local_graph, &local_db) {
         let ctx = Ctx {
-            project: &project,
-            graph: &graph,
-            db: &db,
+            project,
+            graph,
+            db,
             user_sets: select::load_user_sets(inv).map_err(select::user_sets_exit)?,
         };
-        // ── usage preflight: resolve the selection (§G.1 rc 2 class) ─
         if !allow_external || !crate::external::has_missing_targets(&ctx, inv) {
             let resolved = select::resolve_selection(&ctx, &inv.targets, &inv.ranges, inv.leaf)
                 .map_err(|error| error.into_exit())?;
             crate::write_notes(err, resolved.notes());
             draft = Some(resolved);
         }
-        let _ = resolve_budget(inv, &project, 0).map_err(Exit::Usage)?;
+        let _ = resolve_budget(inv, project, 0).map_err(Exit::Usage)?;
+        local_sets = Some(ctx.user_sets);
     }
     let prefetch_ahead = resolve_prefetch(inv).map_err(Exit::Usage)?;
     let mut cfg = prepare::pass_config(inv).map_err(Exit::Usage)?;
@@ -189,49 +205,87 @@ fn run_build_with(
         Some(catalog) => Some(catalog),
         None => catalog_url
             .as_deref()
-            .map(crate::catalog::load_for_build)
+            .map(|url| crate::catalog::resolve_for_build(url, err))
             .transpose()
             .map_err(Exit::Usage)?,
     };
-    if let Some(catalog) = &catalog {
-        cfg.catalog = catalog.policies();
-    }
-    let root = if catalog.is_some() {
-        std::path::PathBuf::new()
-    } else {
-        crate::resolve_workspace(inv)?
+    let root = local_root.unwrap_or_default();
+    let catalog_project = catalog
+        .as_ref()
+        .map(|catalog| {
+            cfg.catalog = catalog.policies();
+            catalog.project(&root).map_err(Exit::Usage)
+        })
+        .transpose()?;
+    let base_project = catalog_project
+        .as_ref()
+        .or(local_project.as_ref())
+        .expect("resolved workspace");
+    let catalog_graph = catalog_project
+        .as_ref()
+        .map(|project| {
+            Graph::build(&project.topology.records)
+                .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))
+        })
+        .transpose()?;
+    let base_graph = catalog_graph
+        .as_ref()
+        .or(local_graph.as_ref())
+        .expect("resolved graph");
+    let catalog_db = catalog
+        .as_ref()
+        .map(|catalog| {
+            catalog
+                .recipe_db(&root, base_graph.records())
+                .map_err(|error| Exit::Usage(error.to_string()))
+        })
+        .transpose()?;
+    let base_db = catalog_db
+        .as_ref()
+        .or(local_db.as_ref())
+        .expect("resolved recipes");
+    let base_ctx = Ctx {
+        project: base_project,
+        graph: base_graph,
+        db: base_db,
+        user_sets: match local_sets {
+            Some(sets) => sets,
+            None => select::load_user_sets(inv).map_err(select::user_sets_exit)?,
+        },
     };
-    let mut project = match &catalog {
-        Some(catalog) => catalog.project(&root).map_err(Exit::Usage)?,
-        None => gsa_topo::load_project(&root).map_err(|error| Exit::Usage(error.to_string()))?,
-    };
-    let user_sets = select::load_user_sets(inv).map_err(select::user_sets_exit)?;
     let mut external = if allow_external {
-        crate::external::plan_project(
-            &project,
-            &root,
-            catalog.as_ref(),
-            &user_sets,
-            inv,
-            updates,
-            err,
-        )
-        .map_err(|error| error.0)?
+        crate::external::plan_context(&base_ctx, inv, catalog.as_ref(), updates, err)
+            .map_err(|error| error.0)?
     } else {
         crate::external::ExternalPlan::default()
     };
-    external.topology(&mut project).map_err(Exit::Usage)?;
     cfg.external.extend(external.recipes.keys().cloned());
-    let graph = Graph::build(&project.topology.records)
-        .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))?;
-    let db = external
-        .recipe_db(&root, &graph, catalog.as_ref())
+    let overlay_project = external
+        .overlay_project(base_project)
         .map_err(Exit::Usage)?;
+    let overlay_graph = overlay_project
+        .as_ref()
+        .map(|project| {
+            Graph::build(&project.topology.records)
+                .map_err(|error| Exit::Usage(format!("recipe topology: {error}")))
+        })
+        .transpose()?;
+    let overlay_db = overlay_graph
+        .as_ref()
+        .map(|graph| {
+            external
+                .overlay_db(base_db, graph, base_graph.records().len())
+                .map_err(Exit::Usage)
+        })
+        .transpose()?;
+    let project = overlay_project.as_ref().unwrap_or(base_project);
+    let graph = overlay_graph.as_ref().unwrap_or(base_graph);
+    let db = overlay_db.as_ref().unwrap_or(base_db);
     let ctx = Ctx {
-        project: &project,
-        graph: &graph,
-        db: &db,
-        user_sets,
+        project,
+        graph,
+        db,
+        user_sets: base_ctx.user_sets,
     };
     // The draft resolved against the probe stands: the probe already reached
     // this root (a fetch only happens when the probe found none), so the
@@ -262,7 +316,7 @@ fn run_build_with(
     )?;
     // The refusal record also owes resolved budgets. Usage outranks refusal.
     let (budget, warnings) =
-        resolve_budget(inv, &project, selection.listed.len()).map_err(Exit::Usage)?;
+        resolve_budget(inv, project, selection.listed.len()).map_err(Exit::Usage)?;
     if !matches!(result, Err(RefusalClass::StartupRefused)) {
         for warning in &warnings {
             let _ = writeln!(err, "{warning}");
@@ -394,7 +448,7 @@ fn run_build_with(
         cfg.catalog = crate::catalog::local_policies(
             &root,
             &project.topology,
-            &db,
+            db,
             selection.listed.iter().map(|(_, id)| id.to_string()),
         )
         .map_err(Exit::Usage)?;
@@ -466,18 +520,23 @@ fn run_build_with(
             // .SRCINFO — the same truth the gate seeds from).
             let mut pkgbase: String = id.to_string();
             let mut outputs: Vec<String> = Vec::new();
-            let srcinfo = recipe_dir.join(".SRCINFO");
-            if let Ok(text) = std::fs::read_to_string(&srcinfo) {
-                if let Ok(info) = gsa_recipe::parse_srcinfo(&text, &srcinfo.display().to_string()) {
-                    if let Some(base) = info.pkgbase {
-                        pkgbase = base;
-                    }
-                    outputs = if info.pkgnames.is_empty() {
-                        vec![pkgbase.clone()]
-                    } else {
-                        info.pkgnames
-                    };
+            let info = if catalog.is_some() && !external.recipes.contains_key(id.as_str()) {
+                db.get(id.as_str()).and_then(|meta| meta.srcinfo.clone())
+            } else {
+                let srcinfo = recipe_dir.join(".SRCINFO");
+                std::fs::read_to_string(&srcinfo).ok().and_then(|text| {
+                    gsa_recipe::parse_srcinfo(&text, &srcinfo.display().to_string()).ok()
+                })
+            };
+            if let Some(info) = info {
+                if let Some(base) = info.pkgbase {
+                    pkgbase = base;
                 }
+                outputs = if info.pkgnames.is_empty() {
+                    vec![pkgbase.clone()]
+                } else {
+                    info.pkgnames
+                };
             }
             gsa_build::clean::clean_recipe(
                 &root,
@@ -542,7 +601,7 @@ fn run_build_with(
             output_line(Line::Step, "Checking recipe inputs...")
         );
     }
-    let prepared = prepare::prepare_all(&root, &state_dir, &graph, &selection, &cfg);
+    let prepared = prepare::prepare_all(&root, &state_dir, graph, &selection, &cfg);
     for prep in &prepared.packages {
         for line in &prep.log {
             let _ = writeln!(err, "{}", output_line(Line::Note, line));
@@ -587,7 +646,7 @@ fn run_build_with(
     //    absent compiler is named (§G.1 rc 3, the full record). No build means
     //    no prerequisite: a run whose every node is pre-settled (skip /
     //    defer) spawns no makepkg and must not refuse.
-    let mut nodes = build_nodes(&root, &graph, &selection, &pre, &latents, err);
+    let mut nodes = build_nodes(&root, graph, &selection, &pre, &latents, err);
     let runnable = supervisor::initial_builds(&nodes);
     if !runnable.is_empty() {
         let mut families = Vec::new();
@@ -651,7 +710,7 @@ fn run_build_with(
             node.dependencies = DependencyMode::Planned;
         }
     }
-    let batches = build_batches(&graph, &selection);
+    let batches = build_batches(graph, &selection);
 
     let _ = writeln!(out, "{}", render::parallelism_line(&budget));
     let exe = match std::env::current_exe() {
@@ -698,7 +757,7 @@ fn run_build_with(
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
         let outputs = external.outputs.clone();
-        let order = build_order_ids(&graph, &ids);
+        let order = build_order_ids(graph, &ids);
         // Settled-lane ledger for `later_after_settled`: the hook fires
         // per settled lane, so this is the run's landed set.
         let mut settled: Vec<String> = Vec::new();
@@ -706,10 +765,10 @@ fn run_build_with(
         // the run order names recipe ids, link truth names pkgnames —
         // this map is the ONE boundary that lets the ABI gate compare
         // them and stage markers the consume side can read back.
-        let recipe_of_name = crate::install::workspace_recipe_of_name(&db);
+        let recipe_of_name = crate::install::workspace_recipe_of_name(db);
         // An excluded split is neither a future ABI repair nor a
         // workspace pinner exemption, even if named like its base.
-        let workspace_names: Vec<String> = crate::install::workspace_output_names(&db)
+        let workspace_names: Vec<String> = crate::install::workspace_output_names(db)
             .into_iter()
             .filter(|name| {
                 let id = recipe_of_name.get(name).unwrap_or(name);
@@ -773,7 +832,7 @@ fn run_build_with(
     // (docs/build-guide.md): the VCS freshness baselines and the GCC
     // identity marker — never for a `--skip` claim (`built = false`), whose
     // existing manifest is the claim's evidence and must not be re-blessed.
-    let retention = gsa_state::Retention::from_graph(&graph);
+    let retention = gsa_state::Retention::from_graph(graph);
     // The declared `abi-rev=` override per recipe id (§J.4): the registration
     // hook passes it to the one shared token derivation — never re-derives.
     let abi_revs: std::collections::BTreeMap<String, Option<u64>> = graph
@@ -1062,7 +1121,7 @@ fn run_build_with(
     let run_order = outcome.order;
     let run_outcome =
         RunOutcome::compute(&rows, inv.fail_fast, outcome.interrupted, outcome.refused);
-    let parked_by = parked_by(&graph, &rows);
+    let parked_by = parked_by(graph, &rows);
     // The `prefetch-warnings` scalar (owner decision 5): the advisory count
     // of this run's fetch-ahead. `None` when the run had no fetch-ahead
     // participation (`--no-prefetch`) — never rows, never a format bump.
@@ -1099,7 +1158,7 @@ fn run_build_with(
     );
     record::pin_recipe_replay(&mut record, inv, catalog.as_ref(), &external);
     // Which compiler built this, under which identity, and when (§H.2).
-    let (toolchain, toolchain_identity) = record_toolchain(&graph, &record_root, &selection, true);
+    let (toolchain, toolchain_identity) = record_toolchain(graph, &record_root, &selection, true);
     record.stamp = gsa_model::RecordStamp {
         toolchain,
         toolchain_identity,
@@ -1113,7 +1172,7 @@ fn run_build_with(
     // install decisions, which the one decision seam made (rule 20).
     let qa = if is_install_run {
         let qa_targets: Vec<String> = ids.iter().map(|id| id.as_str().to_string()).collect();
-        let workspace = gsa_qa::input::selected_workspace(&project, &record_root, |row| {
+        let workspace = gsa_qa::input::selected_workspace(project, &record_root, |row| {
             let id = row.id.as_str();
             if qa_targets.iter().any(|target| target == id) {
                 // Use the staged metadata, including any version synchronization.
@@ -1274,13 +1333,21 @@ pub(crate) fn plan_only(
         selection,
         expansion_basis,
         result,
+        installed,
         ..
     } = planning::assess(ctx, None, inv, external, planning::Mode::Plan, out, err)?;
     if result.is_ok() {
         external.describe(&selection, err);
         let advisory_ids: Vec<RecipeId> =
             selection.listed.iter().map(|(_, id)| id.clone()).collect();
-        soname_advisory(root, ctx, inv, &advisory_ids, err);
+        soname_advisory(
+            root,
+            ctx,
+            inv,
+            installed.as_ref().map(|db| db.descriptors()),
+            &advisory_ids,
+            err,
+        );
     }
     // The plan validates the SAME argv the run does: a bad `--lanes`,
     // `--jobs`, `--intensity` or env twin is a usage error here too (the
@@ -1343,7 +1410,7 @@ pub(crate) fn load_installed_db_for_update(conf: Option<&Path>) -> Result<LocalD
             vec![format!("gsa: {message}")],
         ))
     })?;
-    LocalDb::load(&db_root).map_err(|message| {
+    LocalDb::load_descriptors(&db_root).map_err(|message| {
         Exit::Refuse(Refusal::noted(
             RefusalClass::StartupRefused,
             vec![format!("gsa: {message}")],
@@ -1960,7 +2027,7 @@ pub(crate) struct WaveGate<'a> {
     pub conf: Option<&'a std::path::Path>,
     pub recipe_of_name: &'a std::collections::BTreeMap<String, String>,
     pub world: Option<&'a crate::world::InstalledWorld>,
-    pub installed: Option<&'a LocalDb>,
+    pub installed: Option<&'a gsa_install::localdb::LocalCensus>,
 }
 
 fn wave_directory_exists(path: &Path) -> Result<bool, WaveStateError> {
@@ -2118,7 +2185,7 @@ pub(crate) fn wave_check(
     // A caller that already parsed the DB (every non-`--leaf` work verb,
     // for the §C.3 expansion filter) hands it over: one parse per run.
     let (loaded, db_readable) = match installed {
-        Some(_) => (None, true),
+        Some(census) => (Some(census.full_db()), true),
         None => {
             let db_root = pacman_db_root_for(conf)
                 .map_err(|message| WaveStateError(format!("ABI wave check refused: {message}")))?;
@@ -2134,7 +2201,7 @@ pub(crate) fn wave_check(
         }
     };
     let empty = LocalDb::default();
-    let db: &LocalDb = installed.or(loaded.as_ref()).unwrap_or(&empty);
+    let db = loaded.as_ref().unwrap_or(&empty);
     let view = gsa_install::abi_view(db);
     for (movement, inputs) in moves.iter_mut().zip(drift_inputs) {
         for (pkgname, provides) in inputs {
@@ -2268,19 +2335,26 @@ fn soname_advisory(
     root: &Path,
     ctx: &select::Ctx<'_>,
     inv: &Invocation,
+    installed: Option<&LocalDb>,
     ids: &[RecipeId],
     err: &mut dyn Write,
 ) {
-    let installed = match load_installed_db_for_update(inv.config.as_deref().map(Path::new)) {
-        Ok(db) => db,
-        Err(_) => {
-            let _ = writeln!(
+    let loaded;
+    let installed = match installed {
+        Some(db) => db,
+        None => {
+            let db = load_installed_db_for_update(inv.config.as_deref().map(Path::new));
+            let Ok(db) = db else {
+                let _ = writeln!(
                 err,
                 "{}", legacy(Line::Warning, "note: ", "soname advisory skipped — the installed database cannot be read, so the host's sonames are unknown"));
-            return;
+                return;
+            };
+            loaded = db;
+            &loaded
         }
     };
-    for row in prepare::stale_set(root, ctx.graph, ctx.db, &installed, ids) {
+    for row in prepare::stale_set(root, ctx.graph, ctx.db, installed, ids) {
         let Some(meta) = ctx.db.get(row.id.as_str()) else {
             continue;
         };

@@ -187,22 +187,11 @@ pub fn subscriptions_path(state_root: &Path) -> PathBuf {
     state_root.join("abi").join("subscriptions")
 }
 
-/// The `:=` subscription rows one installed consumer records (the
-/// installed-ABI record of plan §4.1): each `DT_NEEDED` of the consumer
-/// archive that resolves through an installed provider records
-/// `consumer|version|provider|<provider's current abi-token>`.
-/// `resolve` maps an installed provider package to `(provider id, token)` —
-/// the caller's one token computation (binpkg index row when a built
-/// instance is recorded, else the derived installed-surface token).
-/// `Err` = the archive could not be probed; the caller fails closed toward
-/// the wave planner's whole-closure fallback (records missing ⇒ rebuild).
-pub fn subscriptions_for_install(
-    consumer: &str,
-    version: &str,
-    consumer_archive: &std::path::Path,
-    view: &crate::view::InstalledView,
-    resolve: &dyn Fn(&crate::view::InstalledPkg) -> Option<(String, String)>,
-) -> Result<Vec<Subscription>, String> {
+/// The class-scoped, non-base needs of an installed archive, in first-seen
+/// order. If the archive cannot be read, the caller leaves records missing.
+pub fn subscription_needs(
+    consumer_archive: &Path,
+) -> Result<Vec<(String, gsa_model::abi::ElfClass)>, String> {
     use crate::provides::base_lib_ok;
     use crate::view::path_class;
     let members = gsa_recipe::pkginfo::members_with_needed(consumer_archive)?;
@@ -215,13 +204,23 @@ pub fn subscriptions_for_install(
             }
         }
     }
+    Ok(needed)
+}
+
+fn subscriptions_for_install(
+    consumer: &str,
+    version: &str,
+    needed: &[(String, gsa_model::abi::ElfClass)],
+    view: &crate::view::InstalledView,
+    resolve: &dyn Fn(&crate::view::InstalledPkg) -> Option<(String, String)>,
+) -> Vec<Subscription> {
     let mut rows = Vec::new();
     for (name, class) in needed {
         let provider = view
-            .providers_of_as(&name, class)
+            .providers_of_as(name, *class)
             .into_iter()
-            .chain(view.file_owners_as(&name, class))
-            .next();
+            .next()
+            .or_else(|| view.file_owners_as(name, *class).into_iter().next());
         let Some(provider) = provider else {
             continue; // nothing to subscribe to (an unresolved need is the
                       // revdep surface's finding, not a record)
@@ -238,7 +237,7 @@ pub fn subscriptions_for_install(
     }
     rows.sort_by(|a, b| a.provider.cmp(&b.provider));
     rows.dedup_by(|a, b| a.provider == b.provider);
-    Ok(rows)
+    rows
 }
 
 /// Record one freshly installed consumer's subscriptions into the state
@@ -250,11 +249,11 @@ pub fn record_install(
     state_root: &std::path::Path,
     consumer: &str,
     version: &str,
-    consumer_archive: &std::path::Path,
+    needed: &[(String, gsa_model::abi::ElfClass)],
     view: &crate::view::InstalledView,
     resolve: &dyn Fn(&crate::view::InstalledPkg) -> Option<(String, String)>,
 ) -> Result<Vec<Subscription>, String> {
-    let rows = subscriptions_for_install(consumer, version, consumer_archive, view, resolve)?;
+    let rows = subscriptions_for_install(consumer, version, needed, view, resolve);
     let path = subscriptions_path(state_root);
     for row in &rows {
         Subscriptions::append(&path, row)?;

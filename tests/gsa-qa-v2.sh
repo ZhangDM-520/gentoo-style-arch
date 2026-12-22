@@ -485,3 +485,61 @@ pkgname = clean"
     )
     echo "section d ok"
 fi
+
+if want report_link_evidence_reuse; then
+    (
+        ws="$fixture/report-links/ws"
+        db="$fixture/report-links/db"
+        make_workspace "$ws" 1 auto low
+        qa_ws "$ws" "$db"
+        add_package "$ws" consumer "$gsa_meta_any"
+        add_package "$ws" workspace-lib "$gsa_meta_any"
+        write_srcinfo "$ws" consumer "pkgbase = consumer
+        pkgver = 1.0.0
+        pkgrel = 1
+        arch = any
+        depends = workspace-lib
+pkgname = consumer
+pkgname = consumer-extra
+        depends = installed-lib"
+        write_srcinfo "$ws" workspace-lib "pkgbase = workspace-lib
+        pkgver = 1.0.0
+        pkgrel = 1
+        arch = any
+pkgname = workspace-lib
+        provides = libgsa-qa-repeated.so"
+        db_install "$db" installed-lib 1-1 libgsa-qa-repeated.so=1-64
+
+        stage="$fixture/report-links/stage"
+        mkdir -p "$stage"
+        printf 'int x(void) { return 1; }\n' >"$stage/lib.c"
+        printf 'extern int x(void); int call(void) { return x(); }\n' >"$stage/app.c"
+        cc -nostdlib -fPIC -shared -Wl,-soname,libgsa-qa-repeated.so.1 \
+            "$stage/lib.c" -o "$stage/lib.so"
+        cc -nostdlib -fPIC -shared "$stage/app.c" "$stage/lib.so" -o "$stage/app.so"
+        cp "$stage/app.so" "$stage/extra.so"
+        for output in consumer consumer-extra; do
+            printf 'pkgbase = consumer\npkgname = %s\npkgver = 1.0.0-1\narch = any\n' \
+                "$output" >"$stage/.PKGINFO"
+            tar --zstd -cf "$ws/packages/consumer/$output-1.0.0-1-any.pkg.tar.zst" \
+                -C "$stage" .PKGINFO app.so extra.so
+        done
+        run_engine "$ws" --qa-check declared-deps consumer
+        [ "$FIXTURE_RC" = 0 ] || fail "declared-deps report changed its exit status"
+        [ "$(vgrep "$FIXTURE_OUTPUT" -Fc 'undeclared-link: declare a depends entry that resolves to workspace-lib')" = 2 ] ||
+            fail "only the split output overriding the base depends must report a workspace provider for each member"
+        vgrep "$FIXTURE_OUTPUT" -Fxq 'qa-check declared-deps: 2 finding(s)' ||
+            fail "the installed provider must not mask the workspace provider"
+
+        # Once the workspace provider no longer explains the link, only
+        # the base output lacks a declaration reaching the installed one.
+        sed -i '/provides = libgsa-qa-repeated.so/d' "$ws/packages/workspace-lib/.SRCINFO"
+        run_engine "$ws" --qa-check declared-deps consumer
+        [ "$FIXTURE_RC" = 0 ] || fail "declared-deps report changed its exit status"
+        [ "$(vgrep "$FIXTURE_OUTPUT" -Fc 'undeclared-link: declare a depends entry that resolves to installed-lib')" = 2 ] ||
+            fail "the base output must report the installed fallback for each member"
+        vgrep "$FIXTURE_OUTPUT" -Fxq 'qa-check declared-deps: 2 finding(s)' ||
+            fail "the split output override must cover the installed provider"
+    )
+    echo "section report_link_evidence_reuse ok"
+fi

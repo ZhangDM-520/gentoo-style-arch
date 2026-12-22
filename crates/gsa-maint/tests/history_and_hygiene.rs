@@ -288,16 +288,49 @@ fn tail_lines_reads_the_tail() {
     let body: String = (1..=30).map(|n| format!("line-{n}\n")).collect();
     std::fs::write(&log, body).unwrap();
 
-    let tail = hygiene::tail_lines(&log).unwrap();
+    let mut output = Vec::new();
+    hygiene::LogTail::open(&log)
+        .unwrap()
+        .write_rows(&mut output, |_| "alpha tail".to_owned())
+        .unwrap();
     let expected: String = (11..=30)
-        .map(|n| format!("line-{n}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(tail, expected, "the last {} lines", hygiene::TAIL_LINES);
+        .map(|n| format!("alpha tail line-{n}\n"))
+        .collect();
+    assert_eq!(
+        output,
+        expected.as_bytes(),
+        "the last {} lines",
+        hygiene::TAIL_LINES
+    );
     assert_eq!(hygiene::LOG_KEEP_DEFAULT, 3);
 
-    let error = hygiene::tail_lines(&logs.join("absent.log")).expect_err("missing log");
+    let error = hygiene::LogTail::open(&logs.join("absent.log")).expect_err("missing log");
     assert!(error.contains("cannot read"), "{error}");
+}
+
+#[test]
+fn tail_lines_reports_truncation_after_validation() {
+    let fx = Fixture::new("hygiene-tail-truncated");
+    let log = fx.state_dir.join("alpha.log");
+    std::fs::write(&log, b"first\nsecond\n").unwrap();
+    let mut tail = hygiene::LogTail::open(&log).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(log)
+        .unwrap()
+        .set_len(6)
+        .unwrap();
+
+    let mut output = Vec::new();
+    let error = tail
+        .write_rows(&mut output, |_| "alpha tail".to_owned())
+        .expect_err("the second row was truncated");
+    assert!(matches!(
+        error,
+        hygiene::LogTailWriteError::Source(error)
+            if error.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+    assert_eq!(output, b"alpha tail first\n");
 }
 
 /// A run that never reached the history store is still answerable (contract

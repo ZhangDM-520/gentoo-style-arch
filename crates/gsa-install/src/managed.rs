@@ -327,10 +327,15 @@ fn complete_db(root: &Path, require_local: bool) -> Result<LocalDb, String> {
             .map_err(|error| format!("cannot read pacman local database: {error}"))?;
     }
     let db = LocalDb::load(root)?;
+    ensure_complete(&db)?;
+    Ok(db)
+}
+
+fn ensure_complete(db: &LocalDb) -> Result<(), String> {
     if let Some(entry) = db.unreadable.first() {
         return Err(format!("incomplete pacman database: {entry}"));
     }
-    Ok(db)
+    Ok(())
 }
 
 fn runtime_graph(db: &LocalDb, roots: impl Iterator<Item = String>) -> Result<Graph, String> {
@@ -408,6 +413,15 @@ fn current_owners(db: &LocalDb, snapshot: &Snapshot) -> Result<Vec<(String, Owne
 
 /// Caller holds the engine run lock for writes.
 pub fn refresh(state: &Path, root: &Path, apply: bool) -> Result<Vec<String>, String> {
+    refresh_with_db(state, root, apply, None)
+}
+
+fn refresh_with_db(
+    state: &Path,
+    root: &Path,
+    apply: bool,
+    settled: Option<&LocalDb>,
+) -> Result<Vec<String>, String> {
     let root = root
         .canonicalize()
         .map_err(|error| format!("{}: {error}", root.display()))?;
@@ -417,9 +431,21 @@ pub fn refresh(state: &Path, root: &Path, apply: bool) -> Result<Vec<String>, St
     let mut receipts = Database::load(&receipt_path)?;
     let replay = receipts.targets.remove(&root);
     let snapshot = database.targets.entry(root.clone()).or_default();
-    let db = complete_db(&root, !snapshot.owners.is_empty() || replay.is_some())?;
+    let require_local = !snapshot.owners.is_empty() || replay.is_some();
+    let loaded;
+    let db = if let Some(db) = settled {
+        if require_local {
+            fs::metadata(root.join("local"))
+                .map_err(|error| format!("cannot read pacman local database: {error}"))?;
+        }
+        ensure_complete(db)?;
+        db
+    } else {
+        loaded = complete_db(&root, require_local)?;
+        &loaded
+    };
     let mut rows = Vec::new();
-    for (name, status) in current_owners(&db, snapshot)? {
+    for (name, status) in current_owners(db, snapshot)? {
         if status != OwnerStatus::Current {
             snapshot.owners.remove(&name);
             rows.push(format!("retire {name} {status}"));
@@ -427,10 +453,10 @@ pub fn refresh(state: &Path, root: &Path, apply: bool) -> Result<Vec<String>, St
     }
     let had_receipts = replay.is_some();
     if let Some(replay) = replay {
-        rows.extend(replay_receipts(&db, snapshot, replay)?);
+        rows.extend(replay_receipts(db, snapshot, replay)?);
     }
 
-    let graph = runtime_graph(&db, snapshot.owners.keys().cloned())?;
+    let graph = runtime_graph(db, snapshot.owners.keys().cloned())?;
     rows.extend(graph_changes(&snapshot.graph, &graph));
     snapshot.graph = graph;
     if apply {
@@ -598,6 +624,7 @@ fn save_receipts(
     root: &Path,
     incoming: Vec<Incoming>,
     run_id: &str,
+    db: &LocalDb,
 ) -> Result<(), String> {
     if incoming.is_empty() {
         return Ok(());
@@ -608,7 +635,6 @@ fn save_receipts(
     let path = state.join("ownership-receipts.json");
     let mut receipts = Database::load(&path)?;
     let pending = receipts.targets.entry(root.clone()).or_default();
-    let db = LocalDb::load(&root)?;
     let mut failures = Vec::new();
     for item in incoming {
         let Some(identity) = db.entry_identity(&item.name).filter(|_| {
@@ -653,16 +679,21 @@ pub(crate) fn record_landed(
     incoming: Result<Vec<Incoming>, String>,
     run_id: &str,
     err: &mut dyn Write,
-) {
-    let result = incoming
-        .and_then(|incoming| save_receipts(state, root, incoming, run_id))
-        .and_then(|()| refresh(state, root, true));
+) -> Option<LocalDb> {
+    let mut settled = None;
+    let result = incoming.and_then(|incoming| {
+        let db = LocalDb::load_paths(root)?;
+        let db = settled.insert(db);
+        save_receipts(state, root, incoming, run_id, db)?;
+        refresh_with_db(state, root, true, Some(db))
+    });
     if let Err(error) = result {
         let _ = writeln!(
             err,
             "gsa: install landed; ownership bookkeeping incomplete: {error}"
         );
     }
+    settled
 }
 
 pub(crate) fn attach_origin(incoming: &mut [Incoming], origin: Option<&RecipeOrigin>) {

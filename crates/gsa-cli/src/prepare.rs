@@ -567,6 +567,7 @@ fn skip_decision(
     graph: &Graph<'_>,
     idx: usize,
     log: &mut Vec<String>,
+    final_sources: Option<&[String]>,
 ) -> (NodePlan, Option<Diagnosis>) {
     let build = |reason: &str| {
         (
@@ -607,8 +608,16 @@ fn skip_decision(
     ctx.absorb_wait = absorb_wait(graph, idx);
 
     if mode == SkipMode::Skip {
-        let entries = match recipe_sources(recipe_dir) {
-            Ok(entries) => entries,
+        let entries;
+        let evaluated = match final_sources {
+            Some(sources) => Ok(sources),
+            None => {
+                entries = recipe_sources(recipe_dir);
+                entries.as_deref()
+            }
+        };
+        let sources = match evaluated {
+            Ok(sources) => sources,
             Err(_) => {
                 log.push(format!(
                     "{id}: cannot evaluate the PKGBUILD source array — freshness is unverifiable; this run will not skip"
@@ -623,7 +632,7 @@ fn skip_decision(
         for archive in &ctx.discovery.archives {
             ctx.archives_probe.push(freshness::probe_archive(
                 archive,
-                &entries,
+                sources,
                 &opts,
                 &mut path_sleep,
             ));
@@ -767,6 +776,7 @@ fn prepare_one(
             };
         }
     };
+    // A compiler wrapper can change its effective identity without changing its file.
     let identities = match toolchain::build_identities(toolchain) {
         Ok(identity) => identity,
         Err(error) => {
@@ -821,6 +831,7 @@ fn prepare_one(
             graph,
             idx,
             &mut probe_log,
+            None,
         );
         if let NodePlan::Defer { reason } = probe {
             log.extend(probe_log);
@@ -907,16 +918,11 @@ fn prepare_one(
     }
 
     // ── 3. moved sources invalidate any claim too ──────────────────────────
-    if !cfg.no_sync {
-        if recipe_sources(recipe_dir).is_err() {
-            log.push(format!(
-                "{name}: cannot evaluate the rewritten PKGBUILD source array — freshness is unverifiable; this run will not skip"
-            ));
-            skip_allowed = false;
-        }
-    } else if recipe_sources(recipe_dir).is_err() {
+    let final_sources = recipe_sources(recipe_dir);
+    if final_sources.is_err() {
+        let rewritten = if cfg.no_sync { "" } else { "rewritten " };
         log.push(format!(
-            "{name}: cannot evaluate the PKGBUILD source array — freshness is unverifiable; this run will not skip"
+            "{name}: cannot evaluate the {rewritten}PKGBUILD source array — freshness is unverifiable; this run will not skip"
         ));
         skip_allowed = false;
     }
@@ -930,7 +936,15 @@ fn prepare_one(
         SkipPolicy::Allowed
     };
     let (plan, diagnosis) = skip_decision(
-        recipe_dir, name, state_dir, cfg, policy, graph, idx, &mut log,
+        recipe_dir,
+        name,
+        state_dir,
+        cfg,
+        policy,
+        graph,
+        idx,
+        &mut log,
+        final_sources.as_deref().ok(),
     );
     PackagePrep {
         plan,
@@ -1328,6 +1342,7 @@ mod tests {
             &graph,
             0,
             &mut log,
+            None,
         );
         assert_eq!(
             plan,

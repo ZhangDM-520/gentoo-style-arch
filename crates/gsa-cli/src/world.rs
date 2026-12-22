@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gsa_graph::Graph;
-use gsa_install::localdb::LocalDb;
+use gsa_install::localdb::{LocalCensus, LocalDb};
 use gsa_recipe::RecipeDb;
 
 use crate::args::Invocation;
@@ -59,17 +59,17 @@ impl InstalledWorld {
         inv: &Invocation,
         graph: &Graph<'_>,
         db: &RecipeDb,
-    ) -> Result<(Self, LocalDb), String> {
+    ) -> Result<(Self, LocalCensus), String> {
         let (db_root, local) = Self::load_local(inv)?;
-        let world = Self::from_local(inv, graph, db, &db_root, &local)?;
+        let world = Self::from_local(inv, graph, db, &db_root, local.descriptors())?;
         Ok((world, local))
     }
 
-    pub(crate) fn load_local(inv: &Invocation) -> Result<(PathBuf, LocalDb), String> {
+    pub(crate) fn load_local(inv: &Invocation) -> Result<(PathBuf, LocalCensus), String> {
         let conf = inv.config.as_deref().map(Path::new);
         let db_root = gsa_install::localdb::pacman_db_root_for(conf)?;
-        let local = LocalDb::load(&db_root)?;
-        if let Some(message) = completeness_error(&local) {
+        let local = LocalCensus::load(&db_root)?;
+        if let Some(message) = completeness_error(local.descriptors()) {
             return Err(message);
         }
         Ok((db_root, local))

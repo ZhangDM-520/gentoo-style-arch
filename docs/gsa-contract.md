@@ -2441,10 +2441,22 @@ Legacy topology workspaces retain their installed-name selection rule.
 `recipe_manifest_url` is configured, recipe target, output and group
 completion use the HTTPS catalog. Only those completion positions consult the
 catalog. The unprivileged invocation uses its own `$XDG_CACHE_HOME/gsa/catalogs`
-or `~/.cache/gsa/catalogs`. Entries are keyed by URL. A missing or hour-old
-entry gets a refresh attempt bounded to one second. An invalid or unavailable
-response or a catalog that fails publication validation leaves any previously validated cache usable. Completion still exits
-zero and emits no diagnostics on failure.
+or `~/.cache/gsa/catalogs`. Entries are keyed by URL.
+
+*Amendment (2026-12-22, asynchronous completion refresh).* The foreground
+returns validated cached candidates and performs no network operations.
+An absent or invalid cache contributes no recipe candidates. For missing,
+invalid or hour-old entries, an unprivileged invocation can start a detached
+`--refresh-completion-catalog <url>` worker with a one-second transport bound.
+The worker takes a per-URL nonblocking lock and rechecks freshness and retry
+eligibility under that lock. After a failed refresh it waits at least one
+minute before another attempt. Failed downloads and invalid publications
+leave the last good cache usable. Privileged invocations skip catalog
+completion. Completion still exits zero and emits no diagnostics on failure.
+Report refresh retains its separate policy.
+
+The Fish wrapper evaluates `--complete` once per request. It preserves tab
+separators for descriptions and hands `#mode files` to Fish's path completion.
 
 *Amendment (2026-11-30, pacman database refresh).* `-Sy [--config PATH]`
 requires root and runs `pacman -Sy` with the selected pacman configuration.
@@ -2473,6 +2485,22 @@ one catalog entry with a matching `source_tree` Git tree ID. Shared policy
 files must match the paths and blob contents at the same commit. The remote head
 must equal or descend from the last head accepted in this cache. Custom HTTPS URLs carry no Git origin
 and use manifest validation alone.
+
+*Amendment (2026-12-22, catalog and build evidence reuse).* The built-in
+catalog may reuse cached manifest bytes when the freshly confirmed remote
+head equals the accepted head and those bytes match its manifest blob.
+Tree and shared-policy validation still apply. An unpinned interactive build
+announces the publication check as it begins. Plain doctor reads cached
+catalog metadata for diagnostics even when invoked as root. Unpinned root
+metadata reports (`-Qt`, `-Sl`, `-Qg`, `-Qi`, `-Qa`, and recipe-backed
+`-Qb`) also use the cached catalog. Repair still verifies the publication
+before applying recipe repairs.
+
+Curated startup carries the parsed workspace through selection. The
+installed census establishes file-list readability before consumer
+expansion and derives owned paths when the ABI wave needs them. `-Q`,
+`-Qs` and `-Qi` read installed descriptors without reading file lists.
+Each recipe establishes its effective compiler identity before the drift gate.
 
 Staging checks the SHA-256 of cached and downloaded bundles, the parsed
 `gsa.toml` and split `.SRCINFO` against the selected entry and, for the

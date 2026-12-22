@@ -10,7 +10,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 mod archive;
+mod completion;
 mod publication;
+
+pub(crate) use completion::{for_completion, refresh_completion};
 
 use gsa_model::RecipeId;
 use gsa_topo::UpdateMode;
@@ -238,32 +241,26 @@ pub(crate) fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Completion is advisory. A failed refresh must never replace a good cache.
-pub(crate) fn for_completion(url: &str) -> Option<Catalog> {
-    advisory(url).map(|(catalog, _)| catalog)
-}
-
 pub(crate) fn for_report(url: &str, err: &mut dyn Write) -> Option<Catalog> {
     let (catalog, fresh) = advisory(url)?;
     if !fresh {
-        let _ = writeln!(
-            err,
-            "{}",
-            legacy(
-                Line::Warning,
-                "warning: ",
-                "refresh failed, using stale recipe catalog"
-            )
-        );
+        let message = if gsa_model::privilege::effective_uid() == 0 {
+            "using stale cached recipe catalog"
+        } else {
+            "refresh failed, using stale recipe catalog"
+        };
+        let _ = writeln!(err, "{}", legacy(Line::Warning, "warning: ", message));
     }
     Some(catalog)
 }
 
 fn advisory(url: &str) -> Option<(Catalog, bool)> {
-    // Completion normally runs in the invoking shell before sudo. Never
-    // write to a user cache (or follow its paths) from a privileged process.
-    if !https(url) || gsa_model::privilege::effective_uid() == 0 {
+    // Never write to a user cache from a privileged process.
+    if !https(url) {
         return None;
+    }
+    if gsa_model::privilege::effective_uid() == 0 {
+        return cached_for_report(url);
     }
     let path = cache_path(url)?;
     let cached = cached_for_report(url);
@@ -514,6 +511,18 @@ impl Drop for Staged {
             .arg(&self.0)
             .status();
     }
+}
+
+pub(crate) fn resolve_for_build(url: &str, err: &mut dyn Write) -> Result<Catalog, String> {
+    if crate::output::is_human() && std::env::var_os("GSA_RECIPE_CATALOG_SHA256").is_none() {
+        let _ = writeln!(
+            err,
+            "{}",
+            crate::output::line(Line::Step, "Checking recipe catalog publication")
+        );
+        let _ = err.flush();
+    }
+    load_for_build(url)
 }
 
 pub(crate) fn load_for_build(url: &str) -> Result<Catalog, String> {
@@ -1044,7 +1053,17 @@ impl Catalog {
             .map(|entry| (entry.metadata.id.as_str(), entry))
             .collect();
         let mut targets = BTreeSet::new();
-        let mut stock = StockVersions::default();
+        let stock_names = owners
+            .iter()
+            .filter(|owner| owner.origin.is_none() && allowed.contains(owner.recipe.as_str()))
+            .filter_map(|owner| {
+                let entry = entries.get(owner.recipe.as_str())?;
+                (entry.update_mode == UpdateMode::Stable
+                    && entry.metadata.srcinfo.outputs.contains_key(&owner.name))
+                .then(|| entry.stock.get(&owner.name).unwrap_or(&owner.name).clone())
+            })
+            .collect();
+        let stock = StockVersions::new(conf, &stock_names);
         let mut revisions = BTreeMap::new();
         let mut snapshots = BTreeMap::new();
         for owner in owners.into_iter().filter(|owner| owner.origin.is_none()) {
@@ -1084,7 +1103,7 @@ impl Catalog {
             let result = match entry.update_mode {
                 UpdateMode::Stable => {
                     let name = entry.stock.get(&owner.name).unwrap_or(&owner.name);
-                    stock.reason(name, &owner.version, conf)
+                    stock.reason(name, &owner.version)
                 }
                 UpdateMode::Devel => {
                     let mut sources = entry.metadata.srcinfo.vcs_sources().peekable();
@@ -1182,30 +1201,27 @@ fn snapshot_reason(
     ))
 }
 
-#[derive(Default)]
 struct StockVersions {
     versions:
-        BTreeMap<String, Result<gsa_recipe::sync::VersionAnswer, gsa_recipe::sync::ProviderError>>,
+        Result<BTreeMap<String, gsa_recipe::sync::VersionAnswer>, gsa_recipe::sync::ProviderError>,
 }
 
 impl StockVersions {
-    fn reason(
-        &mut self,
-        name: &str,
-        installed: &str,
-        conf: Option<&Path>,
-    ) -> Result<Option<String>, String> {
-        use gsa_recipe::sync::{arch_version, VersionAnswer};
-        let answer = self
-            .versions
-            .entry(name.to_owned())
-            .or_insert_with(|| arch_version(name, conf));
-        match answer {
-            Ok(VersionAnswer::Found(value)) => stock_update_reason(name, value, installed),
-            Ok(VersionAnswer::UnknownName) => Err(format!(
+    fn new(conf: Option<&Path>, names: &BTreeSet<String>) -> Self {
+        Self {
+            versions: gsa_install::gates::repo_versions(conf, names),
+        }
+    }
+
+    fn reason(&self, name: &str, installed: &str) -> Result<Option<String>, String> {
+        use gsa_recipe::sync::VersionAnswer;
+        match self.versions.as_ref().map(|versions| versions.get(name)) {
+            Ok(Some(VersionAnswer::Found(value))) => stock_update_reason(name, value, installed),
+            Ok(Some(VersionAnswer::UnknownName)) => Err(format!(
                 "stock package {name} is absent from the sync databases"
             )),
-            Ok(VersionAnswer::QueryFailed(error)) => Err(error.clone()),
+            Ok(Some(VersionAnswer::QueryFailed(error))) => Err(error.clone()),
+            Ok(None) => Err("pacman returned no readable Version field".into()),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -1243,9 +1259,11 @@ pub(crate) fn local_rebuild_targets(
 ) -> Result<Vec<String>, String> {
     use gsa_recipe::{freshness, sync};
     let mut targets = BTreeSet::new();
-    let mut stock = StockVersions::default();
     let mut revisions = BTreeMap::new();
     let mut snapshots = BTreeMap::new();
+    let mut selected = Vec::new();
+    let mut stock_names = BTreeSet::new();
+    let mut declaration_error = None;
     for owner in owners {
         if !allowed.contains(owner.recipe.as_str()) {
             continue;
@@ -1253,20 +1271,38 @@ pub(crate) fn local_rebuild_targets(
         let Some(row) = ctx.project.topology.get(&owner.recipe) else {
             continue;
         };
-        let meta = ctx.db.get(&owner.recipe);
-        let Some(info) = meta.as_ref().and_then(|meta| meta.srcinfo.as_ref()) else {
+        let Some(meta) = ctx.db.get(&owner.recipe) else {
             continue;
         };
-        if !info.pkgnames.contains(&owner.name) {
+        if !meta
+            .srcinfo
+            .as_ref()
+            .is_some_and(|info| info.pkgnames.contains(&owner.name))
+        {
             continue;
         }
         let dir = ctx.project.root.join(&row.path);
-        let policy = gsa_topo::read_recipe_declaration(&dir.join("gsa.toml"))
-            .map_err(|error| error.to_string())?;
+        let policy = match gsa_topo::read_recipe_declaration(&dir.join("gsa.toml")) {
+            Ok(policy) => policy,
+            Err(error) => {
+                declaration_error = Some(error.to_string());
+                break;
+            }
+        };
+        if policy.mode == Some(UpdateMode::Stable) {
+            stock_names.insert(policy.stock.get(&owner.name).unwrap_or(&owner.name).clone());
+        }
+        selected.push((owner, row, meta, policy));
+    }
+    let stock = StockVersions::new(conf, &stock_names);
+    for (owner, row, meta, policy) in selected {
+        let Some(info) = meta.srcinfo.as_ref() else {
+            continue;
+        };
         let reason = match policy.mode {
             Some(UpdateMode::Stable) => {
                 let name = policy.stock.get(&owner.name).unwrap_or(&owner.name);
-                stock.reason(name, &owner.version, conf)
+                stock.reason(name, &owner.version)
             }
             Some(UpdateMode::Devel) => vcs_update_reason(
                 info.source
@@ -1325,6 +1361,9 @@ pub(crate) fn local_rebuild_targets(
                 );
             }
         }
+    }
+    if let Some(error) = declaration_error {
+        return Err(error);
     }
     Ok(targets.into_iter().collect())
 }

@@ -30,6 +30,25 @@ echo call >>network
 echo '{"format":1,"recipes":[{"id":"demo","path":"packages/demo","groups":["stable"],"update_mode":"stable","stock":{},"srcinfo":{"base":{"pkgbase":["demo"],"pkgver":["1"],"pkgrel":["1"]},"outputs":{"demo":{}}},"bundle":{"url":"https://example.invalid/demo.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"shared":{"config/build-defaults.conf":""}}'
 CURL
 "$engine" -Qt >/dev/null
+if /usr/bin/sudo -n true 2>/dev/null; then
+    find "$XDG_CACHE_HOME" -name '*.json' -type f -exec touch -d '2 hours ago' {} +
+    cache_before=$(find "$XDG_CACHE_HOME" -type f -printf '%u %g %p %s %T@\n' | sort)
+    for verb in -Md -Qt; do
+        /usr/bin/sudo -n /usr/bin/env "PATH=$PATH" "XDG_CACHE_HOME=$XDG_CACHE_HOME" \
+            "GSA_CONF=$GSA_CONF" "GSA_STATE_DIR=$GSA_STATE_DIR" "GSA_BUILD_DIR=$GSA_BUILD_DIR" \
+            "$engine" "$verb" >"root-${verb#-}" 2>"root-${verb#-}.err"
+        [[ $(wc -l <network) == 1 ]] || {
+            printf 'warm %s under sudo contacted the remote\n' "$verb" >&2
+            exit 1
+        }
+        [[ $(find "$XDG_CACHE_HOME" -type f -printf '%u %g %p %s %T@\n' | sort) = "$cache_before" ]]
+    done
+    if grep -Fq 'metadata unavailable' root-Md; then exit 1; fi
+    grep -q '^demo|' root-Qt
+    grep -Fq 'using stale cached recipe catalog' root-Qt.err
+else
+    printf 'catalog-doctor: SKIP root warm-cache checks (sudo unavailable)\n'
+fi
 "$engine" -Md --fix --dry-run >plan
 [[ $(wc -l <network) == 2 ]]
 if grep -F 'metadata unavailable' plan; then exit 1; fi

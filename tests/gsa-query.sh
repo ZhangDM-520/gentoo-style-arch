@@ -147,6 +147,42 @@ write_index_row() {
     printf '%s\n' "$json" >>"$state/index/binpkg.jsonl"
 }
 
+# Descriptor queries keep their installed fields without reading owned paths.
+if [ -z "$only" ] || [ "$only" = query_desc_only ]; then
+    (
+        if ! command -v strace >/dev/null; then
+            printf 'query_desc_only: SKIP (strace unavailable)\n'
+            exit 0
+        fi
+        ws="$fixture/desc/ws"
+        db="$fixture/desc/db"
+        make_workspace "$ws" 1 1 low
+        add_package "$ws" foo "$gsa_meta_any"
+        make_local_db "$db"
+        make_pacman_stubs "$ws/bin" "$db"
+        export PATH="$ws/bin:$PATH" GSA_CONF="$conf" GSA_STATE_DIR="$fixture/desc/state"
+        gsa_bin=$(realpath "$(command -v "$engine")")
+        cd "$ws"
+        for action in -Q -Qs -Qi; do
+            args=("$action")
+            case $action in
+                -Q) expected='foo 0:1.0-1' ;;
+                -Qs) args+=(widget); expected='the foo widget' ;;
+                -Qi) args+=(foo loose); expected='libfoo.so=1-64' ;;
+            esac
+            strace -qq -e trace=openat -o "$fixture/desc/opens" "$gsa_bin" "${args[@]}" >"$fixture/desc/stdout"
+            grep -Fq "$expected" "$fixture/desc/stdout" || fail "$action lost installed descriptor fields"
+            if [ "$action" = -Qi ]; then
+                grep -Fq 'no recipe, no side-car row' "$fixture/desc/stdout" ||
+                    fail "$action lost the installed-only description"
+            fi
+            if grep -F "$db/local/" "$fixture/desc/opens" | grep -Fq '/files"'; then
+                fail "query_desc_only: $action opened an installed file list"
+            fi
+        done
+    )
+fi
+
 # ── a. -Q: installed rows + side-car columns exactly where rows exist ─────
 if [ -z "$only" ] || [ "$only" = a ]; then
     (
@@ -687,4 +723,52 @@ if [ -z "$only" ] || [ "$only" = l ]; then
     )
 fi
 
-printf 'gsa-query: PASS\n'
+
+# report_link_evidence_reuse: repeat SONAME and absolute NEEDED rows across
+# ELF members. The registry adds survivors without losing unresolved rows.
+if [ -z "$only" ] || [ "$only" = report_link_evidence_reuse ]; then
+    (
+        work="$fixture/revdep"
+        mkdir -p "$work/db/local/consumer-1-1" "$work/state"
+        cd "$work"
+        export GSA_CONF="$conf" GSA_STATE_DIR="$work/state"
+        unset _GSA_TEST_PROBE_ROOT
+        printf '#!/bin/sh\nprintf "%%s/db\\n" "$PWD"\n' >pacman-conf
+        chmod +x pacman-conf
+        export PATH="$work:$PATH"
+        printf 'int x(void) { return 1; }\n' >lib.c
+        printf 'extern int x(void); int call(void) { return x(); }\n' >app.c
+        cc -nostdlib -fPIC -shared -Wl,-soname,libgsa-live.so.1 lib.c -o libgsa-live.so.1
+        cc -nostdlib -fPIC -shared -Wl,-soname,libgsa-gone.so.1 lib.c -o libgsa-gone.so.1
+        cc -nostdlib -fPIC -shared lib.c -o libgsa-absolute.so
+        cc -nostdlib -fPIC -shared -Wl,--no-as-needed app.c \
+            "$work/libgsa-live.so.1" "$work/libgsa-gone.so.1" "$work/libgsa-absolute.so" -o a.so
+        cp a.so b.so
+        rm libgsa-gone.so.1
+        printf '%%NAME%%\nconsumer\n\n%%VERSION%%\n1-1\n' >db/local/consumer-1-1/desc
+        printf '%%FILES%%\n%s/%s\n' "${work#/}" a.so >db/local/consumer-1-1/files
+        printf '%s/%s\n' "${work#/}" b.so "${work#/}" libgsa-live.so.1 \
+            "${work#/}" libgsa-absolute.so >>db/local/consumer-1-1/files
+        printf 'unresolved consumer %s/%s libgsa-gone.so.1\n' "${work#/}" a.so \
+            "${work#/}" b.so >expected
+        "$engine" -Qr --machine >rows
+        cmp expected rows
+        mkdir -p state/abi
+        printf 'libgsa-gone.so.1|/preserved|old|1-1\n' >state/abi/preserved-libs
+        printf 'preserved libgsa-gone.so.1 /preserved old 1-1 consumer\n' >>expected
+        "$engine" -Qr --machine >rows
+        cmp expected rows
+        if command -v strace >/dev/null && strace -o probe.trace true; then
+            strace -e trace=statx,newfstatat -o report.trace "$engine" -Qr --machine >rows
+            cmp expected rows
+            for library in libgsa-live.so.1 libgsa-absolute.so; do
+                count=$(grep -Fc "\"$work/$library\"" report.trace)
+                [[ $count == 1 ]] || fail "revdep checked the live path for $library $count times"
+            done
+        else
+            echo "SKIP revdep liveness counts require strace"
+        fi
+    )
+fi
+
+echo "gsa-query: PASS"
