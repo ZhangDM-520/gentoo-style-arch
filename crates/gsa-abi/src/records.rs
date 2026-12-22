@@ -82,10 +82,8 @@ impl Subscriptions {
     /// has no installed-ABI records yet); malformed lines are reported in
     /// `corrupt` and never guessed.
     pub fn load(path: &Path) -> Result<Subscriptions, String> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Subscriptions::empty()),
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        let Some(text) = gsa_model::read::optional(path)? else {
+            return Ok(Subscriptions::empty());
         };
         let mut store = Subscriptions::empty();
         for (idx, line) in text.lines().enumerate() {

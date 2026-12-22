@@ -12,13 +12,8 @@ pub use gsa_model::abi::{
 /// this name (a package id, a soname, or its bare stem)? — fish
 /// `abi_excluded` / `gsa-install::gates::AbiExclusions::covers`.
 pub fn excluded(exclusions: &[String], name: &str) -> bool {
-    if exclusions.iter().any(|id| id == name) {
-        return true;
-    }
-    match soname_stem(name) {
-        Some(stem) => exclusions.iter().any(|id| id == stem),
-        None => false,
-    }
+    gsa_model::abi_exclusions::MatchContext::Engine
+        .covers(exclusions.iter().map(String::as_str), name)
 }
 
 /// The soname stems of a provide-entry list (versioned provides like

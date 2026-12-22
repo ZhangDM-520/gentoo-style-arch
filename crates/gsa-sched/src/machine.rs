@@ -367,17 +367,14 @@ impl Machine {
         }
         let mut requests = Vec::new();
         let Recorded { code, dur, reason } = recorded;
-        let (status, rc, reason) = match code {
-            LaneOutcome::Ok => (RowStatus::Succeeded, Some(0), reason),
-            LaneOutcome::Failed => (RowStatus::Failed, Some(1), reason),
-            LaneOutcome::Lost => (RowStatus::Failed, Some(125), reason),
-            LaneOutcome::Parked => (RowStatus::Parked, Some(98), reason),
-            LaneOutcome::Defer => (RowStatus::Deferred, Some(99), reason),
-            LaneOutcome::Hup => (RowStatus::Interrupted, Some(129), reason),
-            LaneOutcome::Int => (RowStatus::Interrupted, Some(130), reason),
-            LaneOutcome::Term => (RowStatus::Interrupted, Some(143), reason),
+        let status = match code {
+            LaneOutcome::Ok => RowStatus::Succeeded,
+            LaneOutcome::Failed | LaneOutcome::Lost => RowStatus::Failed,
+            LaneOutcome::Parked => RowStatus::Parked,
+            LaneOutcome::Defer => RowStatus::Deferred,
+            LaneOutcome::Hup | LaneOutcome::Int | LaneOutcome::Term => RowStatus::Interrupted,
         };
-        self.states[index] = State::Done(status, rc, dur, reason);
+        self.states[index] = State::Done(status, Some(code.code()), dur, reason);
         if apply_policy {
             self.apply_failure_policy(index, status, &mut requests);
         }
@@ -541,28 +538,31 @@ impl Machine {
     /// run actually carried (contract §H.2). A latent node that was never
     /// activated has no row.
     pub fn rows(&self) -> Vec<OutcomeRow> {
-        self.nodes
-            .iter()
-            .zip(&self.states)
-            .filter(|(_, state)| !matches!(state, State::Latent))
-            .map(|(node, state)| match state {
-                State::Done(status, rc, dur, reason) => OutcomeRow {
-                    pkg: node.id.clone(),
-                    status: *status,
-                    rc: *rc,
-                    dur: *dur,
-                    reason: reason.clone(),
-                },
-                State::Pending | State::Dispatched => OutcomeRow {
-                    pkg: node.id.clone(),
-                    status: RowStatus::NeverStarted,
-                    rc: None,
-                    dur: None,
-                    reason: "never-ready".to_string(),
-                },
-                State::Latent => unreachable!("filtered above"),
-            })
+        (0..self.nodes.len())
+            .filter_map(|index| self.row(index))
             .collect()
+    }
+
+    /// Project the same row into a live settlement event and the final record.
+    pub(crate) fn row(&self, index: usize) -> Option<OutcomeRow> {
+        let pkg = &self.nodes[index].id;
+        match &self.states[index] {
+            State::Done(status, rc, dur, reason) => Some(OutcomeRow {
+                pkg: pkg.clone(),
+                status: *status,
+                rc: *rc,
+                dur: *dur,
+                reason: reason.clone(),
+            }),
+            State::Pending | State::Dispatched => Some(OutcomeRow {
+                pkg: pkg.clone(),
+                status: RowStatus::NeverStarted,
+                rc: None,
+                dur: None,
+                reason: "never-ready".to_string(),
+            }),
+            State::Latent => None,
+        }
     }
 
     /// The run-record `order` (contract §H.2): the carried nodes' ids in

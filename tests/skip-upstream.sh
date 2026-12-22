@@ -1680,6 +1680,23 @@ src_rev=$(GIT_CONFIG_COUNT=0 git -C "$src_slash/workspace/prepared/p1/src/remote
     run_case "$sbi_ws" -B --skip-built -- p1
     expect_built p1 'skip-built rebuilds a partial split set'
     assert_makepkg_count "$sbi_ws" 1 'skip-built incomplete: a missing sibling output must rebuild'
+
+    # Both archives compare against the same authored commit, in one lookup.
+    ws_git_init "$sbi_ws"
+    stage_plain_set "$sbi_ws" p1 p1-extra
+    real_git=$(command -v git)
+    cat >"$sbi_ws/bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *" log -1 --format=%ct -- PKGBUILD" ]]; then
+    printf '%s\n' history >>"$sbi_ws/history.log"
+fi
+exec "$real_git" "\$@"
+EOF
+    chmod +x "$sbi_ws/bin/git"
+    run_case "$sbi_ws" -B --skip-built -- p1
+    expect_claim p1 'skip-built complete split set skips' skip-built
+    [[ $(wc -l <"$sbi_ws/history.log") -eq 1 ]] ||
+        fail 'skip-built must query authored history once for the complete split set'
 )
 
 (

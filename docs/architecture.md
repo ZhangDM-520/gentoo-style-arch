@@ -75,23 +75,26 @@ disagree, the contract wins.
 
 - `gsa-model` — core types: recipe identity, topology records, the run
   record (`format: 2`) and its machine rendering; also the checkout-roots and
-  build-layout lookup ("Where artifacts live" below).
+  build-layout lookup ("Where artifacts live" below), and the ABI exclusion
+  registry grammar and matching.
 - `gsa-topo` — strict loaders for `gsa.toml`,
-  `build-defaults.conf`, `abi-exclusions.conf` and user sets; the group
-  roster is stated here, once.
+  `build-defaults.conf` and user sets, and the published topology adapter
+  for the ABI exclusion registry. The group roster lives here.
 - `gsa-recipe` — committed `.SRCINFO` parsing plus a strict read-only
   `PKGBUILD` scan fallback (never shell evaluation); source classification,
-  version sync, VCS freshness, checksum anchoring, toolchain identity.
+  version sync, archive freshness evidence, checksum anchoring, build identity.
 - `gsa-graph` — consumer expansion (the reverse build-order closure), one
   canonical topological sort with cycle refusal, coupled-batch and
-  `app-cluster` grouping. The closure is pure reachability; the installed
-  world that bounds it (§C.3 amendment 2026-11-20) is applied at the two seams
-  that consume it — `gsa-cli`'s selection and `gsa-abi`'s wave — through the
-  one `gsa-cli::world::InstalledWorld` derivation.
+  `app-cluster` grouping. Managed selection filters the reverse closure by
+  current GSA ownership, while preserving explicit seeds (§C.3). The ABI
+  wave uses the broader live installed-package and link view (§E.3).
+  Both views derive from `gsa-cli::world::InstalledWorld`.
 - `gsa-sched` — the lane supervisor: intensity budgets
   (`docs/portability.md` formulas as data), the typed lane-result codec, the
   dispatch state machine (core-solo, the `build-tools` band, the failure
-  policy), signal handling, the run lock and orphan sweeps.
+  policy), signal handling, the run lock and orphan sweeps. Machine projects
+  one settled row for the supervisor event and final record. The supervisor
+  uses one acceptance sequence for cached and newly built archives.
 - `gsa-build` — makepkg orchestration: the lane child entry, the makepkg
   argv/env contract (checksums and PGP never weakened, `GSA_BUILD_JOBS`
   exported, `MAKEFLAGS`/`NINJAFLAGS` rewritten), the `PACMAN` shim that
@@ -115,7 +118,8 @@ disagree, the contract wins.
   waves, the installed-ELF view, and the install seam's ABI refusal rows.
 - `gsa-cli` — the `gsa` binary itself: the action-pass argv grammar
   (contract §B), selection semantics (§C), and the command surface and its
-  renderings. `world.rs` is the one installed-world predicate; `stock.rs` is
+  renderings. `build/planning.rs` sequences the shared startup decisions
+  for live and dry-run builds. `stock.rs` is
   the one repo-archive resolver behind `--with` (§E.3 amendment 2026-11-20):
   a stock consumer of a moved soname joins the provider's transaction or the
   refusal stands.
@@ -209,7 +213,7 @@ view of it — the drift class the house style exists to prevent.
 **Engine state** lives under the state root: FHS `/var/lib/gsa` by default —
 `index/` (the hash-bound binpkg index), `abi/` (ABI tokens and subscription
 records), `world` and `sets/`, `runs/` (run history), `logs/`, `locks/` (the
-pacman mutex and the run lock), `toolchains/` (per-recipe toolchain identity
+pacman mutex and the run lock), `toolchains/` (per-recipe build identity
 records; a missing or changed identity invalidates that recipe's incremental
 build tree before skip decisions), `abi-repair/` (forced-rebuild markers),
 and the managed ownership ledger. The

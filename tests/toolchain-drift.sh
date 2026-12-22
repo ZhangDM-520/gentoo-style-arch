@@ -308,6 +308,31 @@ assert_no_marker() { # $1 = marker path
 
 sidecar_p2="$GSA_BUILD_DIR/pkgs/p2-1.0.0-1-any.pkg.tar.zst.gsa-vcs-revisions"
 
+# Ambiguous family evidence must leave the staged cache and recorded identity
+# intact even when the identity would look stale under the GCC default.
+cp "$ws/packages/p1/PKGBUILD" "$fixture/p1-original"
+cat >>"$ws/packages/p1/PKGBUILD" <<'EOF'
+prepare() {
+    CC=gcc make
+    CC=clang make
+}
+EOF
+mkdir -p "$ws/packages/p1/src" "$ws/state/toolchains"
+printf 'old build\n' >"$ws/packages/p1/src/ambiguous-cache.o"
+printf 'old identity\n' >"$marker_p1"
+: >"$fixture/makepkg.count"
+run_case ambiguous "$VERSION_A" p1
+[ "$FIXTURE_RC" = 3 ] || fail "ambiguity did not refuse before dispatch" "$fixture/out-ambiguous.txt"
+assert_no_clean_message ambiguous
+assert_record ambiguous p1
+[ "$(rr2_outcome p1 reason <"$fixture/out-ambiguous.txt")" = toolchain-ambiguous ] ||
+    fail "ambiguity did not carry its reason" "$fixture/out-ambiguous.txt"
+[ "$(cat "$marker_p1")" = 'old identity' ] || fail "ambiguity rewrote the marker"
+[ -f "$ws/prepared/p1/src/ambiguous-cache.o" ] || fail "ambiguity removed the staged cache"
+[ "$(makepkg_runs)" = 0 ] || fail "ambiguity reached makepkg"
+cp "$fixture/p1-original" "$ws/packages/p1/PKGBUILD"
+/usr/bin/sudo -n rm -- "$marker_p1"
+
 # ─── 1. One-time clean of a MISSING marker, then the initial build ──────────
 # Seed every clean-target class the drift clean owns: the three trees, a stale
 # archive and a stale VCS baseline sidecar. The makepkg stale-LTO guard proves

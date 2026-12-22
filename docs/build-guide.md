@@ -150,6 +150,11 @@ gsa -S --dry-run @core
 gsa -B @git --intensity xhigh
 ```
 
+The dry run and the live build stop at the same failed planning decision
+and show the plan reached at that point. The dry run checks repository
+membership for `--with`. Archive downloads and validation, staged recipe
+checks and host preflight run only during the live build.
+
 A `--dry-run` plan that MOVES a library provider forward says so: for every
 stale provider whose installed record ships soname provides, the plan names
 them and the gate that decides (`abi-soname` refuses a solo install of a moved
@@ -274,7 +279,11 @@ configuration digest. Run `gsa --build-identity gcc` or
 `gsa --build-identity clang` to print the current identity. The engine-owned
 `PACKAGER` stamp stays in the archive metadata and is excluded from cache
 invalidation. Existing markers that match the current configuration with
-that stamp are accepted.
+that stamp are accepted. A recipe that names both compiler families without a
+selection refuses before its identity is probed or its cache cleaned. Pass
+`--toolchain gcc` or `--toolchain clang`, or set the recipe's topology tag.
+A dry run uses `toolchain: -` when any selected recipe has unresolved
+family evidence and always leaves `toolchain-identity: -`.
 
 A missing or changed identity requires removing the recipe's cached build
 trees, matching package archives, and VCS revision records before rebuilding,
@@ -316,7 +325,9 @@ sha256+size identity its revision baseline was recorded with. A missing
 sibling output, a truncated write, a pkgver change, a replaced archive, or an
 old-format baseline each forces a rebuild with a named diagnostic; anomaly
 diagnostics print even in quiet output. A partial output set never reaches
-install discovery at all.
+install discovery at all. Missing `.SRCINFO` facts can use static
+`PKGBUILD` metadata. Unreadable or malformed `.SRCINFO` declines the claim
+with the discovery error.
 
 Two flags reshape the skip decision (2026-10-06, retired to the maintainer's
 private warehouse):
@@ -324,10 +335,10 @@ private warehouse):
 - `--skip-built` claims "built remains built" with the freshness analysis
   **off**: the newest complete, payload-valid output set at **any** version is
   skipped (run-record row reason `skip-built`) — no upstream VCS probes (the
-  mode touches no network at all), no waivers. The claim dies only on a
-  recipe CHANGE: a `PKGBUILD` commit newer than the set rebuilds (its file
-  mtime when no git metadata exists — checkout/pull mtime churn never
-  rebuilds). An incomplete split set or an unreadable archive still rebuilds
+  mode touches no network at all), no waivers. The engine compares one
+  authored `PKGBUILD` commit timestamp against each archive in the set and
+  uses the file mtime when no Git metadata exists. A newer recipe, an
+  incomplete split set or an unreadable archive triggers a rebuild
   with the same named diagnostics as `--skip`. With `-S` the skipped
   package still installs — the claimed set, however its version drifts from
   the committed `pkgver`. The two are different claims and cannot be combined
@@ -672,6 +683,8 @@ pacman sync transaction, the ABI hook warns with `need-rebuild <package>
 upgrade can proceed so the affected package can be rebuilt against it. Use
 `gsa -Qr` to inspect remaining broken links on the installed system. A
 required link missing for an incoming package still blocks the transaction.
+If the hook reports invalid ABI exclusions, fix the named registry entry or
+read error. The hook applies zero exclusions in that case.
 
 The `-M` family is engine-state self-healing only — it never touches `/usr` or
 `/var/lib/pacman` (contract §B.7):
@@ -903,7 +916,7 @@ binary exists.
 EXTEND the shipped flags from `gsa.conf` (e.g.
 `extra_cflags = -fstack-clash-protection`): they emit `CFLAGS+=`,
 `CXXFLAGS+=` and `LDFLAGS+=`, so a site body's base survives, and the
-appended text is part of the toolchain identity — editing it forces the
+appended text is part of the build identity — editing it forces the
 one-time clean (rule 6). Each append carries a LEADING SPACE: a bare
 `VAR+='-fstack'` concatenates onto the previous value (`-O3-fstack`) and the
 same form is written into the composite, so a site body with no trailing

@@ -915,6 +915,15 @@ impl<'a> SupCtx<'a> {
             .next()
     }
 
+    fn emit_finished(&mut self, index: usize) {
+        debug_assert!(self.machine.is_settled(index));
+        let row = self
+            .machine
+            .row(index)
+            .expect("settled node has an outcome row");
+        self.emit(&SupEvent::Finished { index, row });
+    }
+
     fn install(&mut self, pkg: &str, recipe_dir: &Path, forced: bool) -> Option<InstallStep> {
         let hook = self.setup.install.as_mut()?;
         let events = &mut self.events;
@@ -1044,16 +1053,6 @@ impl<'a> SupCtx<'a> {
                     );
                     let _ = writeln!(self.err, "{message}");
                     self.emit(&SupEvent::Diagnostic(message));
-                    self.emit(&SupEvent::Finished {
-                        index: request.index,
-                        row: OutcomeRow {
-                            pkg: pkg.clone(),
-                            status: RowStatus::Failed,
-                            rc: Some(125),
-                            dur: None,
-                            reason: PARK_MARKER_UNWRITABLE.to_string(),
-                        },
-                    });
                     let more = self.machine.record(
                         request.index,
                         Recorded {
@@ -1062,10 +1061,51 @@ impl<'a> SupCtx<'a> {
                             reason: PARK_MARKER_UNWRITABLE.to_string(),
                         },
                     );
+                    self.emit_finished(request.index);
                     self.remediation_settle(request.index, gsa_model::LaneOutcome::Lost);
                     queue.extend(more);
                 }
             }
+        }
+    }
+
+    /// Accept an archive from a build or a cache claim before releasing consumers.
+    /// The caller preserves the settlement metadata for its archive origin.
+    fn accept_archive(
+        &mut self,
+        index: usize,
+        newly_built: bool,
+        forced: bool,
+    ) -> Result<Option<String>, String> {
+        let pkg = self.machine.node(index).id.as_str().to_string();
+        let recipe_dir = self.setup.nodes[index].recipe_dir.clone();
+        if let Some(hook) = self.setup.register.as_mut() {
+            let in_flight = (0..self.setup.nodes.len())
+                .filter(|&j| j != index && self.machine.node_phase(j) == NodePhase::Dispatched)
+                .map(|j| self.setup.nodes[j].id.as_str().to_string())
+                .collect();
+            for note in hook(&pkg, &recipe_dir, &in_flight, newly_built) {
+                self.emit(&SupEvent::Diagnostic(note));
+            }
+        }
+        match self.install(&pkg, &recipe_dir, forced) {
+            Some(InstallStep::Done {
+                reason,
+                announcements,
+            }) => {
+                for announcement in announcements {
+                    self.emit(&SupEvent::Archive(announcement));
+                }
+                Ok(Some(reason))
+            }
+            Some(InstallStep::Halt {
+                reason,
+                stop_dispatch,
+            }) => {
+                self.apply_install_halt(&reason, stop_dispatch);
+                Err(reason)
+            }
+            None => Ok(None),
         }
     }
 
@@ -1078,49 +1118,12 @@ impl<'a> SupCtx<'a> {
         let Some(PreSettle::Skip { reason, .. }) = self.setup.nodes[index].pre.clone() else {
             return;
         };
-        let pkg = self.machine.node(index).id.as_str().to_string();
-        let recipe_dir = self.setup.nodes[index].recipe_dir.clone();
-        if let Some(hook) = self.setup.register.as_mut() {
-            let in_flight: std::collections::BTreeSet<String> = (0..self.setup.nodes.len())
-                .filter(|&j| self.machine.node_phase(j) == NodePhase::Dispatched)
-                .map(|j| self.setup.nodes[j].id.as_str().to_string())
-                .collect();
-            for note in hook(&pkg, &recipe_dir, &in_flight, false) {
-                self.emit(&SupEvent::Diagnostic(note));
-            }
-        }
-        let mut status = RowStatus::Succeeded;
-        let mut rc = None;
-        let mut row_reason = reason;
-        if let Some(step) = self.install(&pkg, &recipe_dir, false) {
-            match step {
-                // A claimed build still installs, so its announcement is the
-                // same one a built package gets (rule 20: one seam).
-                InstallStep::Done { announcements, .. } => {
-                    for announcement in announcements {
-                        self.emit(&SupEvent::Archive(announcement));
-                    }
-                }
-                InstallStep::Halt {
-                    reason: halt_reason,
-                    stop_dispatch,
-                } => {
-                    status = RowStatus::Failed;
-                    rc = Some(1);
-                    row_reason = halt_reason;
-                    self.apply_install_halt(&row_reason, stop_dispatch);
-                }
-            }
-        }
-        let row = OutcomeRow {
-            pkg: self.machine.node(index).id.clone(),
-            status,
-            rc,
-            dur: None,
-            reason: row_reason.clone(),
+        let (status, rc, row_reason) = match self.accept_archive(index, false, false) {
+            Ok(_) => (RowStatus::Succeeded, None, reason),
+            Err(reason) => (RowStatus::Failed, Some(1), reason),
         };
-        self.emit(&SupEvent::Finished { index, row });
         let requests = self.machine.record_pre(index, status, rc, &row_reason);
+        self.emit_finished(index);
         self.write_park_markers(requests);
     }
 
@@ -1472,17 +1475,10 @@ pub fn run(
         let Some(PreSettle::Defer { reason }) = ctx.setup.nodes[index].pre.clone() else {
             continue;
         };
-        let row = OutcomeRow {
-            pkg: ctx.machine.node(index).id.clone(),
-            status: RowStatus::Deferred,
-            rc: Some(99),
-            dur: None,
-            reason: reason.clone(),
-        };
-        ctx.emit(&SupEvent::Finished { index, row });
         let requests = ctx
             .machine
             .record_pre(index, RowStatus::Deferred, Some(99), &reason);
+        ctx.emit_finished(index);
         ctx.write_park_markers(requests);
     }
 
@@ -1607,17 +1603,6 @@ pub fn run(
                 Err(error) => {
                     ctx.machine.dispatch(index);
                     let _ = writeln!(ctx.err, "gsa: {error}");
-                    let row = OutcomeRow {
-                        pkg: ctx.machine.node(index).id.clone(),
-                        status: RowStatus::Failed,
-                        rc: Some(1),
-                        dur: None,
-                        reason: "build-failed".to_string(),
-                    };
-                    ctx.emit(&SupEvent::Finished {
-                        index,
-                        row: row.clone(),
-                    });
                     let requests = ctx.machine.record(
                         index,
                         Recorded {
@@ -1626,6 +1611,7 @@ pub fn run(
                             reason: "build-failed".to_string(),
                         },
                     );
+                    ctx.emit_finished(index);
                     ctx.write_park_markers(requests);
                     ctx.remediation_settle(index, gsa_model::LaneOutcome::Failed);
                 }
@@ -1778,66 +1764,15 @@ pub fn run(
                             result.reason.clone()
                         };
                         if code == gsa_model::LaneOutcome::Ok {
-                            let pkg = ctx.machine.node(index).id.as_str().to_string();
-                            let recipe_dir = ctx.setup.nodes[index].recipe_dir.clone();
-                            if let Some(hook) = ctx.setup.register.as_mut() {
-                                let in_flight: std::collections::BTreeSet<String> =
-                                    (0..ctx.setup.nodes.len())
-                                        .filter(|&j| j != index)
-                                        .filter(|&j| {
-                                            ctx.machine.node_phase(j)
-                                                == crate::machine::NodePhase::Dispatched
-                                        })
-                                        .map(|j| ctx.setup.nodes[j].id.as_str().to_string())
-                                        .collect();
-                                let notes = hook(&pkg, &recipe_dir, &in_flight, true);
-                                for note in notes {
-                                    ctx.emit(&SupEvent::Diagnostic(note));
-                                }
-                            }
-                            if let Some(step) = ctx.install(&pkg, &recipe_dir, forced) {
-                                match step {
-                                    InstallStep::Done {
-                                        reason: step_reason,
-                                        announcements,
-                                    } => {
-                                        for announcement in announcements {
-                                            ctx.emit(&SupEvent::Archive(announcement));
-                                        }
-                                        reason = step_reason;
-                                    }
-                                    InstallStep::Halt {
-                                        reason: halt_reason,
-                                        stop_dispatch,
-                                    } => {
-                                        code = gsa_model::LaneOutcome::Failed;
-                                        reason = halt_reason;
-                                        ctx.apply_install_halt(&reason, stop_dispatch);
-                                    }
+                            match ctx.accept_archive(index, true, forced) {
+                                Ok(Some(step_reason)) => reason = step_reason,
+                                Ok(None) => {}
+                                Err(halt_reason) => {
+                                    code = gsa_model::LaneOutcome::Failed;
+                                    reason = halt_reason;
                                 }
                             }
                         }
-                        let row = OutcomeRow {
-                            pkg: ctx.machine.node(index).id.clone(),
-                            status: match code {
-                                gsa_model::LaneOutcome::Ok => RowStatus::Succeeded,
-                                gsa_model::LaneOutcome::Failed | gsa_model::LaneOutcome::Lost => {
-                                    RowStatus::Failed
-                                }
-                                gsa_model::LaneOutcome::Parked => RowStatus::Parked,
-                                gsa_model::LaneOutcome::Defer => RowStatus::Deferred,
-                                gsa_model::LaneOutcome::Hup
-                                | gsa_model::LaneOutcome::Int
-                                | gsa_model::LaneOutcome::Term => RowStatus::Interrupted,
-                            },
-                            rc: Some(code.code()),
-                            dur: Some(result.dur as i64),
-                            reason: reason.clone(),
-                        };
-                        ctx.emit(&SupEvent::Finished {
-                            index,
-                            row: row.clone(),
-                        });
                         settled_code = Some(code.clone());
                         let requests = ctx.machine.record(
                             index,
@@ -1847,6 +1782,7 @@ pub fn run(
                                 reason,
                             },
                         );
+                        ctx.emit_finished(index);
                         ctx.write_park_markers(requests);
                     }
                     None => {
@@ -1874,43 +1810,20 @@ pub fn run(
                         };
                         let _ = writeln!(ctx.err, "{message}");
                         ctx.emit(&SupEvent::Diagnostic(message));
-                        let row = OutcomeRow {
-                            pkg: ctx.machine.node(index).id.clone(),
-                            status: match code {
-                                gsa_model::LaneOutcome::Hup
-                                | gsa_model::LaneOutcome::Int
-                                | gsa_model::LaneOutcome::Term => RowStatus::Interrupted,
-                                _ => RowStatus::Failed,
-                            },
-                            rc: Some(code.code()),
-                            dur: None,
-                            reason: reason.clone(),
-                        };
-                        ctx.emit(&SupEvent::Finished {
-                            index,
-                            row: row.clone(),
-                        });
                         settled_code = Some(code.clone());
-                        if was_interrupted {
-                            ctx.machine.record_teardown(
-                                index,
-                                Recorded {
-                                    code,
-                                    dur: None,
-                                    reason,
-                                },
-                            );
+                        let recorded = Recorded {
+                            code,
+                            dur: None,
+                            reason,
+                        };
+                        let requests = if was_interrupted {
+                            ctx.machine.record_teardown(index, recorded);
+                            Vec::new()
                         } else {
-                            let requests = ctx.machine.record(
-                                index,
-                                Recorded {
-                                    code,
-                                    dur: None,
-                                    reason,
-                                },
-                            );
-                            ctx.write_park_markers(requests);
-                        }
+                            ctx.machine.record(index, recorded)
+                        };
+                        ctx.emit_finished(index);
+                        ctx.write_park_markers(requests);
                     }
                 }
                 if let Some(code) = settled_code {
@@ -2005,8 +1918,6 @@ pub fn run(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     #[test]
     fn run_id_is_epoch_and_pid() {
@@ -2193,25 +2104,30 @@ mod tests {
         let _guard = crate::signals::TEST_SIGNAL_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let finished = Arc::new(AtomicUsize::new(0));
-        let counter = finished.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut sink = move |event: &SupEvent| {
-                if matches!(event, SupEvent::Finished { .. }) {
-                    counter.fetch_add(1, Ordering::SeqCst);
+            let mut rows = Vec::new();
+            let mut sink = |event: &SupEvent| {
+                if let SupEvent::Finished { row, .. } = event {
+                    rows.push(row.clone());
                 }
             };
             let mut err: Vec<u8> = Vec::new();
             let outcome = run(setup, &mut sink, &mut err);
-            let count = finished.load(Ordering::SeqCst);
-            let _ = tx.send((outcome, count, String::from_utf8_lossy(&err).into_owned()));
+            let _ = tx.send((outcome, rows, String::from_utf8_lossy(&err).into_owned()));
         });
-        let (outcome, count, err) = rx.recv_timeout(Duration::from_secs(20)).expect(
+        let (outcome, rows, err) = rx.recv_timeout(Duration::from_secs(20)).expect(
             "the supervisor must terminate once its lane is gone — a teardown hang skips \
              machine.record and the run never settles (contract §K)",
         );
-        (outcome.expect("run must settle without error"), count, err)
+        let outcome = outcome.expect("run must settle without error");
+        for row in &rows {
+            assert!(
+                outcome.rows.contains(row),
+                "emitted settlement must match its recorded outcome: {row:?}",
+            );
+        }
+        (outcome, rows.len(), err)
     }
 
     /// §F.1: a lane that exits without publishing a result is the reap
@@ -2603,6 +2519,129 @@ mod tests {
             !started_victim.exists(),
             "write_started must refuse symlinked .started marker"
         );
+    }
+
+    #[test]
+    fn settlement_preserves_lane_codes_and_record_statuses() {
+        for (rc, status) in [
+            (0, RowStatus::Succeeded),
+            (1, RowStatus::Failed),
+            (125, RowStatus::Failed),
+            (98, RowStatus::Parked),
+            (99, RowStatus::Deferred),
+            (129, RowStatus::Interrupted),
+            (130, RowStatus::Interrupted),
+            (143, RowStatus::Interrupted),
+        ] {
+            let dir = scratch("settlement-code");
+            let stub = write_stub(
+                &dir,
+                "stub-lane",
+                &format!(
+                    "#!/usr/bin/env bash\nprintf 'v2 %s {rc} 4 test-result\\n' \"$2\" >\"$3\"\n"
+                ),
+            );
+            let (outcome, count, err) = run_watched(one_node_setup(&dir, &stub, "settlement-code"));
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(count, 1);
+            assert_eq!(
+                outcome.rows,
+                vec![OutcomeRow {
+                    pkg: RecipeId::new("p1").unwrap(),
+                    status,
+                    rc: Some(rc),
+                    dur: Some(4),
+                    reason: "test-result".into(),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn both_archive_origins_accept_before_releasing_consumers() {
+        for cached in [false, true] {
+            for halted in [false, true] {
+                let dir = scratch("archive-accept");
+                let stub = write_stub(
+                    &dir,
+                    "stub-lane",
+                    "#!/usr/bin/env bash\nprintf 'v2 %s 0 7 built\\n' \"$2\" >\"$3\"\n",
+                );
+                let mut setup = one_node_setup(&dir, &stub, "archive-accept");
+                if cached {
+                    setup.nodes[0].pre = Some(PreSettle::Skip {
+                        reason: "skip-built".into(),
+                        archives: Vec::new(),
+                    });
+                }
+                let mut consumer = setup.nodes[0].clone();
+                consumer.id = RecipeId::new("p2").unwrap();
+                consumer.pre = None;
+                consumer.prereqs = vec![0];
+                setup.nodes[0].consumers = vec![1];
+                setup.nodes.push(consumer);
+                setup.register = Some(Box::new(move |pkg, _, in_flight, newly_built| {
+                    if pkg == "p1" {
+                        assert_eq!(newly_built, !cached);
+                        assert!(in_flight.is_empty());
+                    }
+                    vec![format!("registered {pkg}")]
+                }));
+                setup.install = Some(Box::new(move |pkg, _, forced, terminal| {
+                    assert!(!forced);
+                    if pkg != "p1" {
+                        return InstallStep::done("ok");
+                    }
+                    terminal();
+                    if halted {
+                        return InstallStep::Halt {
+                            reason: "install-failed".into(),
+                            stop_dispatch: true,
+                        };
+                    }
+                    InstallStep::Done {
+                        reason: "ok".into(),
+                        announcements: vec![gsa_model::ArchiveAnnouncement {
+                            decision: gsa_model::Decision::Install,
+                            pkgname: pkg.into(),
+                            version: "1-1".into(),
+                            archive: "p1.pkg.tar.zst".into(),
+                            detail: String::new(),
+                        }],
+                    }
+                }));
+                let (outcome, events, err) = run_capturing(setup);
+                assert!(err.is_empty(), "{err}");
+                let observed: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SupEvent::Diagnostic(note) if note == "registered p1" => Some("registered"),
+                        SupEvent::InstallTerminal => Some("terminal"),
+                        SupEvent::Archive(row) if row.pkgname == "p1" => Some("archive"),
+                        SupEvent::Finished { index: 0, row } => {
+                            assert_eq!(row, &outcome.rows[0]);
+                            Some("settled")
+                        }
+                        SupEvent::Started { index: 1, .. } => Some("consumer"),
+                        _ => None,
+                    })
+                    .collect();
+                let row = &outcome.rows[0];
+                assert_eq!(row.dur, (!cached).then_some(7));
+                if halted {
+                    assert_eq!(observed, ["registered", "terminal", "settled"]);
+                    assert_eq!(row.rc, Some(1));
+                    assert_eq!(row.reason, "install-failed");
+                } else {
+                    assert_eq!(
+                        observed,
+                        ["registered", "terminal", "archive", "settled", "consumer"]
+                    );
+                    assert_eq!(row.rc, (!cached).then_some(0));
+                    assert_eq!(row.reason, if cached { "skip-built" } else { "ok" });
+                }
+            }
+        }
     }
 
     #[test]

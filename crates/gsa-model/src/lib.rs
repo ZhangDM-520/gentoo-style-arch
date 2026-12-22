@@ -33,6 +33,7 @@ pub const INTENSITY_LEVELS: [&str; INTENSITY_PROFILES.len()] = {
 };
 
 pub mod abi;
+pub mod abi_exclusions;
 pub mod bounded;
 pub mod config;
 pub mod diagnostic;

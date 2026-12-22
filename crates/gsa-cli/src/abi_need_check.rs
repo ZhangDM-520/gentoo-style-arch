@@ -5,9 +5,8 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use gsa_abi::need_check::{
-    file_install_txn, parse_exclusions_file, run_need_check, NeedCheckConfig,
-};
+use gsa_abi::need_check::{file_install_txn, run_need_check, NeedCheckConfig};
+use gsa_model::abi_exclusions::AbiExclusions;
 use gsa_model::config::{conf_layers_with, parse_layer, GsaConfig, GSA_CONF_NAME};
 
 const USAGE: &str = "\
@@ -54,27 +53,26 @@ fn resolve_project_from_config(home: &Path) -> Option<PathBuf> {
 
 /// Resolve `abi-exclusions.conf` in the exact order documented by
 /// `tools/abi-need-check.sh`.
-fn resolve_exclusions_path() -> Option<PathBuf> {
+fn resolve_exclusions() -> Result<AbiExclusions, String> {
     if let Some(explicit) = env_nonempty("GSA_ABI_NEED_CHECK_EXCLUSIONS") {
-        return Some(PathBuf::from(explicit));
+        return Ok(AbiExclusions::load_optional(Path::new(&explicit))?.unwrap_or_default());
     }
     let state_dir = env_nonempty("GSA_STATE_DIR").unwrap_or_else(|| "/var/lib/gsa".to_string());
     let state_excl = Path::new(&state_dir).join("abi/exclusions.conf");
-    if state_excl.is_file() {
-        return Some(state_excl);
+    if let Some(registry) = AbiExclusions::load_optional(&state_excl)? {
+        return Ok(registry);
     }
-    let home = build_user_home()?;
+    let Some(home) = build_user_home() else {
+        return Ok(AbiExclusions::default());
+    };
     if let Some(project) = resolve_project_from_config(&home) {
         let candidate = project.join("config/abi-exclusions.conf");
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(registry) = AbiExclusions::load_optional(&candidate)? {
+            return Ok(registry);
         }
     }
     let store_excl = home.join(".local/share/gsa/recipes/config/abi-exclusions.conf");
-    if store_excl.is_file() {
-        return Some(store_excl);
-    }
-    None
+    Ok(AbiExclusions::load_optional(&store_excl)?.unwrap_or_default())
 }
 
 pub fn run_abi_need_check(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -153,15 +151,24 @@ pub fn run_abi_need_check(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
     let abi_localdb = env_nonempty("GSA_ABI_NEED_CHECK_LOCALDB")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/pacman"));
-    let exclusions = resolve_exclusions_path()
-        .map(|p| parse_exclusions_file(&p))
-        .unwrap_or_default();
+    let file_install = from_names && file_install_txn();
+    let exclusions = if file_install {
+        AbiExclusions::default()
+    } else {
+        match resolve_exclusions() {
+            Ok(registry) => registry,
+            Err(reason) => {
+                let _ = writeln!(err, "abi-need-check: invalid ABI exclusions: {reason}");
+                AbiExclusions::default()
+            }
+        }
+    };
 
     let cfg = NeedCheckConfig {
         quiet,
         from_names,
         exempt_absent: from_names,
-        file_install: from_names && file_install_txn(),
+        file_install,
         cache_dir,
         factcache_dir,
         abi_root,

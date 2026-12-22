@@ -665,6 +665,21 @@ status=0
 GSA_ABI_NEED_CHECK_EXCLUSIONS="$tmp/does-not-exist.conf" run out err -- --quiet "$tmp/y" || status=$?
 [[ $status == 1 ]] || fail "a missing registry must degrade to empty (want fatal 1), got $status: $out"
 
+# Invalid registry input cannot exempt a required incoming link.
+for bad_row in 'pkg-excluded-id||2027-04-01' 'pkg-excluded-id|gap|' \
+    $'pkg-excluded-id|gap|2027-04-01\npkg-excluded-id|duplicate|2027-04-01'; do
+    printf '%s\n' "$bad_row" >"$tmp/invalid-exclusions.conf"
+    status=0
+    GSA_ABI_NEED_CHECK_EXCLUSIONS="$tmp/invalid-exclusions.conf" run out err -- "$tmp/y" || status=$?
+    [[ $status == 1 && $out == *'libother-fixture.so.9'* && $err == *'invalid-exclusions.conf'* ]] ||
+        fail "invalid exclusions hid a required link or lacked diagnosis: $status $out $err"
+done
+ln -s "$tmp/nonexistent" "$tmp/dangling-exclusions.conf"
+status=0
+GSA_ABI_NEED_CHECK_EXCLUSIONS="$tmp/dangling-exclusions.conf" run out err -- "$tmp/y" || status=$?
+[[ $status == 1 && $out == *'libother-fixture.so.9'* && $err == *'dangling-exclusions.conf'* ]] ||
+    fail "dangling exclusions lacked diagnosis or hid a required link: $status $out $err"
+
 # ── 17. a SONAME-less in-payload lib covers its own consumer ─────────────
 # `tx_sonames` is the transaction-internal cover set, and it was built from
 # the SONAME field alone. A payload lib that declares none is indexed by ld.so
@@ -1043,6 +1058,17 @@ out=$(printf 'sndio\n' |
     GSA_ABI_NEED_CHECK_EXCLUSIONS="$tmp/drop-exclusions.conf" \
     env "${drop_env[@]}" "$tool" --from-names 2>&1) || status=$?
 [[ $status == 0 ]] || fail "an excluded soname still refused (want 0), got $status: $out"
+[[ $out != *'need-rebuild'* ]] || fail "an excluded soname produced rebuild rows: $out"
+
+printf 'libsndio.so.7|documented gap|\n' >"$tmp/drop-exclusions.conf"
+status=0
+out=$(printf 'sndio\n' |
+    env "${drop_env[@]}" GSA_ABI_NEED_CHECK_EXCLUSIONS="$tmp/drop-exclusions.conf" \
+    "$tool" --from-names 2>&1) || status=$?
+[[ $status == 0 && $out == *'need-rebuild celluloid libsndio.so.7'* &&
+    $out == *'invalid ABI exclusions'* ]] ||
+    fail "invalid registry hid retained-consumer warnings or blocked the transaction: $status $out"
+
 
 # A fresh install (no installed entry) can only ADD sonames. The archive
 # must really exist, or the hook exits before phase 3 and the case proves
@@ -1290,11 +1316,13 @@ out=$(printf 'sndio\nregen-incoming\n' | env "${drop_env[@]}" \
 # The `-U` stand-down covers phase 3 as well: the engine gates its own
 # installs, and a local file install is not a sync transaction.
 status=0
-out=$(printf 'sndio\n' | env "${drop_env[@]}" "$tmp/pacman" -U \
+out=$(printf 'sndio\n' | env "${drop_env[@]}" \
+    GSA_ABI_NEED_CHECK_EXCLUSIONS="$tmp/drop-exclusions.conf" "$tmp/pacman" -U \
     "$drop_cache/sndio-1.11.0-2-any.pkg.tar.zst" 2>&1) || status=$?
 [[ $status == 0 ]] || fail "phase 3 ran under a -U install (want 0), got $status: $out"
 [[ $out == *'sndio: skipped (local file install'* ]] || fail "missing -U stand-down note: $out"
 [[ $out != *'need-rebuild'* ]] || fail "a -U install produced rebuild rows: $out"
+[[ $out != *'invalid ABI exclusions'* ]] || fail "a -U install read the hook registry: $out"
 
 # ── 23. hook mode: a DECLARED dependency is fatal, an undeclared one is not ─
 # The hook sees stock sync payloads whose binaries link an OPTIONAL feature's

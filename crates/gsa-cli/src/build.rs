@@ -34,9 +34,11 @@ use gsa_topo::ProjectConfig;
 
 use crate::args::Invocation;
 use crate::exit::{self, Exit, Refusal, RefusalClass};
-use crate::prepare;
+use crate::prepare::{self, CompilerFamily};
 use crate::select::{self, Ctx, Selection};
 use crate::{record, render};
+
+mod planning;
 
 /// The five build-run modifiers (§B.8): real on a `-B` build, deferred on
 /// every other spelling (the classifier consults this roster). The two
@@ -244,193 +246,36 @@ fn run_build_with(
         }
     };
 
-    // ── the installed world (§C.3 amendment 2026-11-20) ─────────────────
-    // Consumer expansion is intersected with it, so the DB must be READABLE
-    // here: an unreadable one is UNKNOWN world state, never an absent one
-    // (rule 71), and the refusal is rendered below once the plan the record
-    // owes exists. `--leaf` builds exactly what was named, so it needs no
-    // world.
-    let mut world_error: Option<String> = None;
-    let (world, installed) = if inv.leaf {
-        (None, gsa_install::LocalDb::default())
-    } else {
-        match external.installed_world(inv, &graph, &db) {
-            Ok((world, local)) => (Some(world), local),
-            Err(message) => {
-                world_error = Some(message);
-                (None, gsa_install::LocalDb::default())
-            }
-        }
-    };
-
-    // ── §C.4 prompt, AFTER the gate: an unprivileged run must refuse
-    //    (rc 3) before any interactive input is rendered or consumed ──────
-    let mut selection = if let Some(selection) = &external.catalog_selection {
-        selection.clone()
-    } else {
-        draft
-            .finish_for_build(
-                &ctx,
-                err,
-                crate::prompt::interactive(inv.machine_requested()),
-                world.as_ref(),
-            )
-            .map_err(|error| error.into_exit())?
-    };
-
-    // ── build-cache root (§J.2): asked AFTER the selection prompt, before
-    //    anything resolves the layout ─────────────────────────────────────
-    crate::builddir::resolve(inv, err)?;
-
-    // ── state root (contract §J.3): --state-dir > GSA_STATE_DIR > the
-    //    gsa.conf layers (user > system) > /var/lib/gsa ─────────────────
-    let state_dir =
-        gsa_model::config::resolve_state_dir(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
-
-    if let Some(message) = world_error {
-        let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-        return Err(refuse_startup(
-            inv,
-            &selection,
-            &state_dir,
-            out,
-            err,
-            RefusalClass::StartupRefused,
-            || resolve_budget(inv, &project, selection.listed.len()).map(|(b, _)| b),
-        ));
-    }
-
-    // ── `--with` repo archives (§L.1, §E.3 2026-11-20 amendment) ────────
-    // A stock consumer of a moved soname has no coverage but membership of
-    // the provider's own transaction, so the archives the operator named
-    // resolve BEFORE anything builds: a name that resolves to nothing is a
-    // startup refusal (rc 3), never a run that builds and then cannot
-    // transact.
-    let with_archives = match crate::stock::resolve(inv.config.as_deref(), &inv.with) {
-        Ok(archives) => archives,
-        Err(message) => {
-            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-            return Err(refuse_startup(
-                inv,
-                &selection,
-                &state_dir,
-                out,
-                err,
-                RefusalClass::StartupRefused,
-                || resolve_budget(inv, &project, selection.listed.len()).map(|(b, _)| b),
-            ));
-        }
-    };
-    for archive in &with_archives {
-        // Epoch 0 is the default: the note names the version the way
-        // `pacman -Q` shows it, never the canonical `0:` prefix.
-        let version = archive
-            .pkginfo
-            .version
-            .strip_prefix("0:")
-            .unwrap_or(&archive.pkginfo.version);
-        let _ = writeln!(
-            err,
-            "{}",
-            output_line(
-                Line::Note,
-                format!(
-                    "with {} {} {} — joins the transaction only where the ABI gate needs it",
-                    archive.pkginfo.pkgname,
-                    version,
-                    archive.archive.display()
-                )
-            )
-        );
-    }
-
-    // ── missing build-order prerequisites (owner decision 2026-11-11) ────
-    // `-S app` planned `ok` and then died in makepkg's "Missing dependencies"
-    // for a prerequisite nobody selected. The prerequisites the SYSTEM lacks
-    // now join the selection; an installed one is never added and never
-    // rebuilt, and `--leaf` builds exactly what was named.
-    match prepare::apply_missing_prerequisites(&mut selection, &ctx, &installed, inv, err) {
-        Ok(()) => {}
-        Err(message) => {
-            // The additions decide what the run builds, so an unreadable
-            // installed DB is a refusal, never "nothing is missing" (which
-            // would rebuild, or plan a prerequisite-less run).
-            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-            return Err(refuse_startup(
-                inv,
-                &selection,
-                &state_dir,
-                out,
-                err,
-                RefusalClass::StartupRefused,
-                || resolve_budget(inv, &project, selection.listed.len()).map(|(b, _)| b),
-            ));
-        }
-    }
-
-    external.add_prerequisites(&mut selection, &graph);
-
-    // ── the pre-dispatch ABI wave check (docs/plans/plan-native-pm.md §4.3, §E.3) ──
-    // A provider whose registered token already moved (newest binpkg index
-    // row ≠ what its consumers recorded at install) drags its consumer
-    // wave into the plan: wave members outside the selection are added,
-    // and an uncovered member refuses the run (rc 3) before anything runs.
-    let recipe_of_name = crate::install::workspace_recipe_of_name(&db);
-    let wave = match wave_check(
+    let planning::Planning {
+        selection,
+        state_dir,
+        result,
+        ..
+    } = planning::assess(
+        &ctx,
+        Some(draft),
+        inv,
+        &mut external,
+        planning::Mode::Live,
         out,
         err,
-        &graph,
-        &selection,
-        &WaveGate {
-            state_dir: &state_dir,
-            conf: inv.config.as_deref().map(std::path::Path::new),
-            recipe_of_name: &recipe_of_name,
-            world: world.as_ref(),
-            installed: world.as_ref().map(|_| &installed),
-        },
-    ) {
-        Ok(wave) => wave,
-        Err(WaveStateError(message)) => {
-            // Fail closed (§G.1 rc 3): the wave gate has no "unknown" state —
-            // it reads unreadable state as a refusal, never as an empty wave,
-            // and the refusal owes the full record (§H.1) like every other
-            // startup gate.
-            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-            return Err(refuse_startup(
-                inv,
-                &selection,
-                &state_dir,
-                out,
-                err,
-                RefusalClass::StartupRefused,
-                || resolve_budget(inv, &project, selection.listed.len()).map(|(b, _)| b),
+    )?;
+    // The refusal record also owes resolved budgets. Usage outranks refusal.
+    let (budget, warnings) =
+        resolve_budget(inv, &project, selection.listed.len()).map_err(Exit::Usage)?;
+    if !matches!(result, Err(RefusalClass::StartupRefused)) {
+        for warning in &warnings {
+            let _ = writeln!(err, "{warning}");
+        }
+    }
+    let with_archives = match result {
+        Ok(archives) => archives,
+        Err(class) => {
+            return Err(refuse_before_dispatch(
+                inv, &selection, &budget, &state_dir, out, err, class,
             ));
         }
     };
-    extend_selection(&mut selection, &wave.additions);
-
-    // ── resource budget (host-derived; the parallelism line is the truth) ─
-    let (budget, warnings) =
-        resolve_budget(inv, &project, selection.listed.len()).map_err(Exit::Usage)?;
-    for warning in &warnings {
-        let _ = writeln!(err, "{warning}");
-    }
-
-    // ── startup refusals (§G.1 rc 3) ─────────────────────────────────────
-    // Under-coverage (§E.3): a wave member the topology cannot build —
-    // the refusal rows are already printed; nothing transacts, nothing
-    // builds.
-    if wave.uncovered {
-        return Err(refuse_before_dispatch(
-            inv,
-            &selection,
-            &budget,
-            &state_dir,
-            out,
-            err,
-            RefusalClass::AbiConsumerUncovered,
-        ));
-    }
     external.describe(&selection, err);
     if let Err(message) = external.authorize(&selection, inv, err) {
         let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
@@ -751,13 +596,14 @@ fn run_build_with(
             let idx = graph
                 .index_of(node.id.as_str())
                 .expect("selection ids resolve");
-            let family = match prepare::selected_toolchain(
+            let family = match prepare::resolve_toolchain(
                 node.id.as_str(),
-                graph.record(idx),
+                graph.record(idx).toolchain(),
                 &node.recipe_dir,
             ) {
-                Ok(family) => family,
-                Err(error) => {
+                CompilerFamily::Resolved(family) => family,
+                unresolved => {
+                    let (_, error) = unresolved.refusal().expect("unresolved family");
                     let _ = writeln!(
                         err,
                         "{}",
@@ -1016,25 +862,10 @@ fn run_build_with(
                             }
                         }
                         if baselines_ok {
-                            let pkgbuild = recipe_dir.join("PKGBUILD");
                             let declared = toolchains.get(pkg).copied().flatten();
-                            let selected = std::fs::read_to_string(&pkgbuild)
-                                .map_err(|error| {
-                                    format!("cannot read {}: {error}", pkgbuild.display())
-                                })
-                                .and_then(|source| {
-                                    gsa_recipe::toolchain::select(
-                                        pkg,
-                                        gsa_model::toolchain::override_value(),
-                                        declared,
-                                        &source,
-                                    )
-                                    .map(|selected| selected.toolchain)
-                                    .map_err(|error| error.to_string())
-                                });
-                            match selected {
-                                Ok(selected) => match gsa_recipe::toolchain::build_identity(selected)
-                                {
+                            match prepare::resolve_toolchain(pkg, declared, recipe_dir) {
+                                CompilerFamily::Resolved(selected) => {
+                                    match toolchain::build_identity(selected) {
                                     Ok(identity) => {
                                         if let Err(error) = gsa_recipe::toolchain::write_marker(
                                             &state_dir, pkg, &identity,
@@ -1045,9 +876,11 @@ fn run_build_with(
                                     Err(error) => notes.push(format!(
                                         "toolchain marker: {pkg}: cannot determine the {selected} build identity ({error})"
                                     )),
-                                },
-                                Err(error) => {
-                                    notes.push(format!("toolchain marker: {pkg}: {error}"))
+                                    }
+                                }
+                                unresolved => {
+                                    let (_, error) = unresolved.refusal().expect("unresolved family");
+                                    notes.push(format!("toolchain marker: {pkg}: {error}"));
                                 }
                             }
                         }
@@ -1350,8 +1183,8 @@ fn probe_scratch() -> std::path::PathBuf {
 
 /// The record's compiler truth (§H.2 amendment): the family the WHOLE
 /// selection resolved to — `mixed` when recipes disagree — and that family's
-/// build identity when it is uniform. A selection with no resolvable recipe
-/// names no compiler. The identity probe runs once per record, never per row.
+/// build identity when it is uniform. An empty selection or any unresolved recipe
+/// leaves the compiler family unset. The identity probe runs once per record, never per row.
 fn record_toolchain(
     graph: &Graph<'_>,
     root: &std::path::Path,
@@ -1361,12 +1194,23 @@ fn record_toolchain(
     let mut families = std::collections::BTreeSet::new();
     for (_, id) in &selection.listed {
         let Some(idx) = graph.index_of(id.as_str()) else {
-            continue;
+            return (None, None);
         };
-        let dir = root.join(&graph.record(idx).path);
-        if let Ok(family) = prepare::selected_toolchain(id.as_str(), graph.record(idx), &dir) {
-            families.insert(family);
-        }
+        let record = graph.record(idx);
+        let family = if root.as_os_str().is_empty() {
+            // Catalog plans have published metadata, with no staged PKGBUILD.
+            gsa_model::toolchain::override_value().or_else(|| record.toolchain())
+        } else {
+            let dir = root.join(&record.path);
+            match prepare::resolve_toolchain(id.as_str(), record.toolchain(), &dir) {
+                CompilerFamily::Resolved(family) => Some(family),
+                CompilerFamily::Ambiguous(_) | CompilerFamily::Unreadable(_) => None,
+            }
+        };
+        let Some(family) = family else {
+            return (None, None);
+        };
+        families.insert(family);
     }
     match families.len() {
         0 => (None, None),
@@ -1425,119 +1269,19 @@ pub(crate) fn plan_only(
     // so its continuation restates the chosen root (§J.2/§H.2).
     let mut owned = inv.clone();
     let inv = &mut owned;
-    // The installed world (§C.3 amendment 2026-11-20): the expansion is
-    // intersected with it, and an unreadable DB is the run's refusal. The
-    // plan still renders (nothing mutates) with `rc` reporting the predicted
-    // class, exactly as the prerequisite seam's own unreadable case does.
-    let mut world_error: Option<String> = None;
-    let (world, installed) = if inv.leaf {
-        (None, gsa_install::LocalDb::default())
-    } else {
-        match external.installed_world(inv, ctx.graph, ctx.db) {
-            Ok((world, local)) => (Some(world), local),
-            Err(message) => {
-                world_error = Some(message);
-                (None, gsa_install::LocalDb::default())
-            }
-        }
-    };
-    let mut selection = if let Some(selection) = &external.catalog_selection {
-        selection.clone()
-    } else {
-        select::build_selection_for_build(
-            ctx,
-            &inv.targets,
-            &inv.ranges,
-            inv.leaf,
-            err,
-            crate::prompt::interactive(inv.machine_requested()),
-            world.as_ref(),
-        )
-        .map_err(|error| error.into_exit())?
-    };
-    crate::write_notes(err, &selection.notes);
-    // The expansion rows describe THIS selection, so both halves are read
-    // from it before prerequisites and the ABI wave extend the plan: those
-    // additions are not consumer expansion, and the note's denominator is
-    // the selection the expansion was measured on (§C.3).
-    let expansion_basis = selection.listed.len();
-    // resolve() owns its typed usage exit; the plan's rc is the run's (§H.2).
-    if let Err(exit) = crate::builddir::resolve(inv, err) {
-        return Ok(exit.render(err));
+    preflight_budget_syntax(inv)?;
+    let planning::Planning {
+        selection,
+        expansion_basis,
+        result,
+        ..
+    } = planning::assess(ctx, None, inv, external, planning::Mode::Plan, out, err)?;
+    if result.is_ok() {
+        external.describe(&selection, err);
+        let advisory_ids: Vec<RecipeId> =
+            selection.listed.iter().map(|(_, id)| id.clone()).collect();
+        soname_advisory(root, ctx, inv, &advisory_ids, err);
     }
-    // The same pre-dispatch ABI wave check the build pipeline runs (§E.3):
-    // the dry-run shows the wave it would build — additions join the plan,
-    // and an under-covered member refuses (rc 3).
-    let state_dir = gsa_state::resolve_state_root(inv.state_dir.as_deref()).map_err(Exit::Usage)?;
-    // `--with` in a plan: what the run WOULD transact — resolved against
-    // the repos, never downloaded (`--dry-run` mutates nothing). A name that
-    // resolves to no repo package is still the run's refusal, so the plan's
-    // rc reports that predicted class.
-    let mut with_refused = false;
-    match crate::stock::describe(inv.config.as_deref(), &inv.with) {
-        Ok(lines) => {
-            for line in lines {
-                let _ = writeln!(err, "{}", output_line(Line::Note, format!("with {line}")));
-            }
-        }
-        Err(message) => {
-            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-            with_refused = true;
-        }
-    }
-    // The same prerequisite expansion the run performs (owner decision
-    // 2026-11-11): a dry run must show the additions it would build. An
-    // unreadable installed DB is the run's refusal, so the plan reports that
-    // predicted class rather than a false 0.
-    let mut prereq_refused = false;
-    match &world_error {
-        Some(message) => {
-            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", message));
-            prereq_refused = true;
-        }
-        None => {
-            match prepare::apply_missing_prerequisites(&mut selection, ctx, &installed, inv, err) {
-                Ok(()) => {}
-                Err(message) => {
-                    let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-                    prereq_refused = true;
-                }
-            }
-        }
-    }
-    // A dry run still plans: nothing mutates, so the plan is rendered, but an
-    // unreadable wave input makes the real run refuse (rc 3), and the plan's
-    // `rc` scalar reports that predicted class rather than a false 0.
-    let mut wave_refused = false;
-    external.add_prerequisites(&mut selection, ctx.graph);
-    external.describe(&selection, err);
-    let recipe_of_name = crate::install::workspace_recipe_of_name(ctx.db);
-    let wave = match wave_check(
-        out,
-        err,
-        ctx.graph,
-        &selection,
-        &WaveGate {
-            state_dir: &state_dir,
-            conf: inv.config.as_deref().map(std::path::Path::new),
-            recipe_of_name: &recipe_of_name,
-            world: world.as_ref(),
-            installed: world.as_ref().map(|_| &installed),
-        },
-    ) {
-        Ok(wave) => wave,
-        Err(WaveStateError(message)) => {
-            let _ = writeln!(err, "{}", legacy(Line::Error, "gsa: ", &message));
-            wave_refused = true;
-            WaveCheck::default()
-        }
-    };
-    extend_selection(&mut selection, &wave.additions);
-    // The soname advisory (R2-maya-3): the plan SAYS what a moved library
-    // provider means, instead of leaving the reader to remember that 3.x → 4.x
-    // is a C-ABI event.
-    let advisory_ids: Vec<RecipeId> = selection.listed.iter().map(|(_, id)| id.clone()).collect();
-    soname_advisory(root, ctx, inv, &advisory_ids, err);
     // The plan validates the SAME argv the run does: a bad `--lanes`,
     // `--jobs`, `--intensity` or env twin is a usage error here too (the
     // plan used to accept it and then the real run refused it), and the
@@ -1547,7 +1291,6 @@ pub(crate) fn plan_only(
     for warning in &warnings {
         let _ = writeln!(err, "{warning}");
     }
-    let _intensity = budget.intensity;
     // The note counts the rows the selection CARRIES: the §C.4 prompt filters
     // it before the ordinary pipeline runs and a §C.3 range slices the
     // expanded listing, so neither drop is consumer expansion and both leave
@@ -1566,7 +1309,7 @@ pub(crate) fn plan_only(
     );
     // §H.2: the record's `rc` scalar is the run's exit code — a refusing
     // plan reports its refusal, never a success.
-    let rc = if wave.uncovered || wave_refused || prereq_refused || with_refused {
+    let rc = if result.is_err() {
         crate::RC_REFUSED
     } else {
         crate::RC_OK
@@ -1586,27 +1329,6 @@ pub(crate) fn plan_only(
     };
     record::render_live_record(out, &rec);
     Ok(rc)
-}
-
-/// A fail-closed startup refusal raised after the plan exists but before the
-/// budget does: the refusal record owes its plan scalars, so the budget is
-/// resolved here — and a spelling error in it is a usage error that outranks
-/// the refusal (§G.1 precedence: usage 2 > refusal 3).
-fn refuse_startup(
-    inv: &Invocation,
-    selection: &Selection,
-    state_dir: &std::path::Path,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    class: RefusalClass,
-    budget: impl FnOnce() -> Result<Budget, String>,
-) -> Exit {
-    // A budget spelling error outranks the refusal with the usage class
-    // (§G.1 precedence: usage 2 > refusal 3) — decided BEFORE any record.
-    match budget() {
-        Ok(budget) => refuse_before_dispatch(inv, selection, &budget, state_dir, out, err, class),
-        Err(message) => Exit::Usage(message),
-    }
 }
 
 /// Select owned outputs against sync databases and upstream snapshots.
@@ -2015,9 +1737,12 @@ fn history_key(
     if !gsa_sched::resources::History::enabled() {
         return None;
     }
-    match prepare::resolve_toolchain(id, record, &root.join(&record.path)) {
-        Ok(family) => family.map(|family| gsa_sched::resources::Key::new(id, family.as_str())),
-        Err(error) => {
+    match prepare::resolve_toolchain(id, record.toolchain(), &root.join(&record.path)) {
+        CompilerFamily::Resolved(family) => {
+            Some(gsa_sched::resources::Key::new(id, family.as_str()))
+        }
+        CompilerFamily::Ambiguous(_) => None,
+        CompilerFamily::Unreadable(error) => {
             let _ = writeln!(
                 err,
                 "{}",
@@ -2238,6 +1963,29 @@ pub(crate) struct WaveGate<'a> {
     pub installed: Option<&'a LocalDb>,
 }
 
+fn wave_directory_exists(path: &Path) -> Result<bool, WaveStateError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(WaveStateError(format!(
+            "ABI wave check refused: {} is not a directory",
+            path.display()
+        ))),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(
+                    std::fs::symlink_metadata(path),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(WaveStateError(format!(
+            "ABI wave check refused: cannot read {} ({error})",
+            path.display()
+        ))),
+    }
+}
+
 pub(crate) fn wave_check(
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -2252,22 +2000,17 @@ pub(crate) fn wave_check(
         world,
         installed,
     } = *gate;
-    // A state root that does not exist is a clean checkout, not unreadable
-    // state: nothing was ever recorded, so no OBSERVABLE token move exists
-    // and there is nothing to read. A root that EXISTS but cannot be read is
-    // the refusal below (§J.1: the startup paths own creation).
-    if !state_dir.is_dir() {
+    // Planning only reads existing state. Non-directories and dangling
+    // paths cannot establish a consumer wave, even without a store file.
+    if !wave_directory_exists(state_dir)? {
         return Ok(WaveCheck::default());
     }
-    let state = match gsa_state::StateRoot::open(state_dir) {
-        Ok(state) => state,
-        Err(error) => {
-            return Err(WaveStateError(format!(
-                "ABI wave check refused: cannot open the state root {} ({error}) — the consumer wave is unknown, and a provider must never build past its consumers",
-                state_dir.display()
-            )));
-        }
-    };
+    wave_directory_exists(&state_dir.join("index"))?;
+    let subscriptions = gsa_abi::subscriptions_path(state_dir);
+    if let Some(parent) = subscriptions.parent() {
+        wave_directory_exists(parent)?;
+    }
+    let state = gsa_state::StateRoot::open_readonly(state_dir);
     let index = match gsa_state::BinpkgIndex::load(&state) {
         Ok(index) => index,
         Err(error) => {
@@ -2289,7 +2032,7 @@ pub(crate) fn wave_check(
             )
         );
     }
-    let subs = match Subscriptions::load(&gsa_abi::subscriptions_path(state_dir)) {
+    let subs = match Subscriptions::load(&subscriptions) {
         Ok(subs) => subs,
         Err(error) => {
             return Err(WaveStateError(format!(

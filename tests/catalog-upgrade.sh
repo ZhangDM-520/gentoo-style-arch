@@ -36,3 +36,27 @@ plan -Ua >out
 [[ $(sed '/^--- run record begin ---/,$d' out | grep -c '^demo install ok$') == 2 ]]
 plan -Uf --leaf build/pkgs/demo-1-1-any.pkg.tar.zst >out
 grep -q '^demo install ok$' out
+
+# A metadata-only catalog plan may use an explicit family, never a
+# matching relative checkout that happens to exist in the caller's cwd.
+mkdir -p packages/demo
+printf 'build() { CC=clang make; }\n' >packages/demo/PKGBUILD
+"$engine" -B --dry-run --leaf --build-dir "$work/build" --state-dir "$work/state" demo >out
+grep -Fxq 'toolchain: -' out
+"$engine" -B --dry-run --leaf --toolchain gcc --build-dir "$work/build" --state-dir "$work/state" demo >out
+grep -Fxq 'toolchain: gcc' out
+grep -Fxq 'toolchain-identity: -' out
+
+mkdir -p db/local/demo-0-1
+printf '%%NAME%%\ndemo\n\n%%VERSION%%\n0-1\n\n%%PROVIDES%%\nlibdemo.so=1-64\n' >db/local/demo-0-1/desc
+touch db/local/demo-0-1/files
+cat >pacman-conf <<'STUB'
+#!/bin/sh
+[ "$1" = DBPath ] || exit 1
+printf '%s/db\n' "$PWD"
+STUB
+chmod +x pacman-conf
+printf 'pkgbase = demo\npkgver = 999\npkgrel = 1\npkgname = demo\n' >packages/demo/.SRCINFO
+"$engine" -B --dry-run --leaf --build-dir "$work/build" --state-dir "$work/state" demo >out 2>err
+grep -Fq 'this plan builds 1-1 ' err
+if grep -q '999' err; then cat err >&2; exit 1; fi

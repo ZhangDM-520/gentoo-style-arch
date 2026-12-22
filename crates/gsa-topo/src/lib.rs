@@ -555,85 +555,11 @@ pub fn parse_build_defaults(content: &str, file: &str) -> Result<BuildDefaults, 
     Ok(defaults)
 }
 
-/// One documented ABI-guard exception (`config/abi-exclusions.conf`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AbiExclusion {
-    pub id: String,
-    pub reason: String,
-    pub review_by: String,
-    pub line: usize,
-}
+pub use gsa_model::abi_exclusions::AbiExclusion;
 
-/// Parse `config/abi-exclusions.conf` content: `id|reason|review-by` per
-/// line, strict; the loader validates the shape but does not enforce the
-/// review date (the file's own header is the normative format doc).
 pub fn parse_abi_exclusions(content: &str, file: &str) -> Result<Vec<AbiExclusion>, TopologyError> {
-    let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('|').collect();
-        if fields.len() != 3 {
-            return Err(TopologyError::at(
-                file,
-                line_no,
-                "invalid abi-exclusions entry (expected 'id|reason|review-by')",
-            ));
-        }
-        let id = fields[0].trim();
-        let reason = fields[1].trim();
-        let review_by = fields[2].trim();
-        if RecipeId::new(id).is_err() {
-            return Err(TopologyError::at(
-                file,
-                line_no,
-                format!("invalid abi-exclusions id '{id}' (allowed: A-Za-z0-9._+-)"),
-            ));
-        }
-        if reason.is_empty() {
-            return Err(TopologyError::at(
-                file,
-                line_no,
-                format!("abi-exclusions entry {id} has no reason"),
-            ));
-        }
-        let iso = {
-            let parts: Vec<&str> = review_by.split('-').collect();
-            parts.len() == 3
-                && parts[0].len() == 4
-                && parts[1].len() == 2
-                && parts[2].len() == 2
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-        };
-        if !iso {
-            return Err(TopologyError::at(
-                file,
-                line_no,
-                format!("abi-exclusions entry {id} has no ISO review-by date"),
-            ));
-        }
-        if seen.iter().any(|s| s == id) {
-            return Err(TopologyError::at(
-                file,
-                line_no,
-                format!("duplicate abi-exclusions id: {id}"),
-            ));
-        }
-        seen.push(id.to_string());
-        out.push(AbiExclusion {
-            id: id.to_string(),
-            reason: reason.to_string(),
-            review_by: review_by.to_string(),
-            line: line_no,
-        });
-    }
-    Ok(out)
+    gsa_model::abi_exclusions::parse_abi_exclusions(content, file)
+        .map_err(|err| TopologyError::at(&err.file, err.line, err.message))
 }
 
 /// A user set (`config/sets/<name>`): a named selection sharing the `@`

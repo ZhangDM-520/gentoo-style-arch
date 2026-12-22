@@ -57,7 +57,7 @@ Rule numbers are preserved forever: ~190 code comments and contract §L.3 cite t
 | 73 | Single `config::resolve` ladder | Build root, state root, store and `SRCDEST` resolve with provenance labels |
 | 74 | Typed `Exit` renderer | `Err(Exit::...)` via `gsa_cli::exit`; `RecordOwed::Yes` prints nothing extra |
 | 75 | Single `gsa-cli::style` seam | Resolve colour/width once; paint after `truncate_{middle,end}` |
-| 76 | Installed world bounds expansion | A consumer joins only when one of its outputs is installed (∪ the seeds/planned set); the wave obeys the same rule |
+| 76 | Installed world bounds expansion | Managed expansion keeps explicit seeds and admits consumers with current GSA ownership; the ABI wave uses the wider installed package and link view (§C.3, §E.3) |
 | 77 | One transaction carries the stock consumer | `--with` archives join the provider's single `pacman -U` and the gate's ONE membership class (`tx_names` ∪ provenance-labelled `with_names`, never a second coverage predicate); their own links are verified (`with-unresolved`), and a refusal standing on out-of-tree names advertises the exact repair it can actually transact |
 | 78 | A transaction does not silently drop a soname | The pre-transaction hook checks removed links by ELF class and warns with `need-rebuild` for stranded installed consumers. An incoming package's missing required link still fails the hook. Standing `first`-reason record rows never carry the repair |
 

@@ -32,7 +32,9 @@ _Avoid_: makepkg.conf (that is the host file the engine stopped reading), shim
 The per-recipe marker `<family>|<compiler version line>|<composite digest>`
 that decides whether a cached build tree may be reused. The digest excludes
 the generated packager stamp. A compiler upgrade or a flag edit changes the
-identity and requires cleanup before the next build.
+identity and requires cleanup before the next build. The run record carries
+it in `toolchain-identity` when the run establishes a uniform family and
+probes its identity.
 _Avoid_: toolchain marker (informal), version stamp
 
 ### Topology
@@ -74,11 +76,13 @@ The fact "this package must build after that one". Not a package dependency.
 _Avoid_: dependency (pacman dependencies are a different concept)
 
 **Consumer expansion**:
-Selecting a package also selects everything that must rebuild after it — its
-transitive consumers, reached by reversing build-order edges (if A lists B in
-its `edges`, A consumes B). Prerequisites are never expanded: they are assumed
-installed and current.
-_Avoid_: dependency chain, downstream deps
+The transitive consumers reachable by reversing build-order edges. Explicit
+seeds stay selected. Managed selection admits reached consumers with current
+GSA ownership. Legacy installed-name checks use installed outputs when the
+contract calls for them. The ABI wave also reads live package names and links,
+including those of stock packages. Missing build-order prerequisites are
+assessed separately.
+_Avoid_: dependency chain, reverse-dependency sweep
 
 **Coupled batch**:
 A set of packages whose ABIs must move in the same rebuild pass, declared as
@@ -104,14 +108,6 @@ the named recipes — the ABI wave included: its `abi-wave` rows still render,
 its members join no plan and refuse nothing.
 _Avoid_: no-deps mode, dependency pruning ("dependency" is pacman's)
 
-**Consumer expansion**:
-A selection grows by its transitive build-order consumers (the reverse
-closure), intersected with the installed world: a recipe installed nowhere
-links through nothing, so it is neither broken by a change nor built for it
-(contract §C.3 amendment 2026-11-20). An explicitly named consumer is always
-in scope.
-_Avoid_: dependency closure, reverse-dependency sweep
-
 **With-set** (`--with PKG`):
 The repo archives an operator admits to a `-S` run's ONE install transaction,
 resolved from the repos (cached, else downloaded) and verified link-by-link.
@@ -121,10 +117,11 @@ has no other coverage class, because only its own upgrade clears it
 _Avoid_: extra packages, add-on installs (it is the same transaction)
 
 **Rebuild set**:
-The installed consumers a transaction strands by removing a soname they link
-— reported by the pre-transaction hook as `need-rebuild <package> <soname>`
-and by the engine's ABI gate as `abi-consumer` rows. Coverage is transaction
-membership: a consumer whose own package rides the transaction is not in it.
+Installed consumers left in place when the corresponding transaction view
+loses a soname they link. The pacman hook warns with `need-rebuild <package>
+<soname>` and lets the provider move. The engine's install gate may refuse
+with `abi-consumer` rows. A consumer carried by the same transaction has
+coverage. Required incoming links are checked separately.
 _Avoid_: broken packages, revdeps
 
 **Pruning strengths**:
@@ -153,9 +150,9 @@ from the run record and one flag-rule table.
 _Avoid_: resume command (one rendering of a continuation)
 
 **Deferral**:
-A lane outcome that parks a package (e.g. anchor sums unavailable) without
-being a failure: dependents wait, dispatch continues, the run still exits
-non-zero.
+A lane outcome (code `99`, e.g. anchor sums unavailable) recorded as
+`deferred`. Dependent rows park, dispatch continues elsewhere, and a
+deferral-only run exits `5`.
 _Avoid_: failure, skip
 
 **Intensity profile**:

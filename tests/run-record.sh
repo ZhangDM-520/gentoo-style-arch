@@ -629,6 +629,34 @@ EOF
         fail "a dry run must not execute the compiler: $(cat "$GSA_FAKE_GCC_LOG")"
     grep -Eq '^toolchain-identity: -$' <<<"$FIXTURE_OUTPUT" ||
         fail "the probe-free plan lost its identity marker:"$'\n'"$FIXTURE_OUTPUT"
+    # A recipe naming both drivers cannot supply a record family.
+    cat >>"$ws/packages/p2/PKGBUILD" <<'EOF'
+build() {
+    CC=gcc make
+    CC=clang make
+}
+EOF
+    cat >>"$ws/packages/p3/PKGBUILD" <<'EOF'
+build() {
+    CC=clang make
+}
+EOF
+    assert_family() {
+        local expected=$1
+        shift
+        run_engine "$ws" -B --dry-run --leaf "$@"
+        [ "$FIXTURE_RC" = 0 ] || fail "family plan failed: $FIXTURE_OUTPUT"
+        [ "$(rr2_scalar toolchain <<<"$FIXTURE_OUTPUT")" = "$expected" ] ||
+            fail "expected family $expected for $*: $FIXTURE_OUTPUT"
+        [ "$(rr2_scalar toolchain-identity <<<"$FIXTURE_OUTPUT")" = - ] ||
+            fail "family plan stamped a build identity: $FIXTURE_OUTPUT"
+    }
+    assert_family clang p3
+    assert_family mixed p1 p3
+    assert_family - p2
+    assert_family - p1 p2 p3
+    assert_family clang --toolchain clang p2
+    [ ! -s "$GSA_FAKE_GCC_LOG" ] || fail "a family plan invoked gcc"
     [[ $(rr2_scalar started <"$fixture/s7.out") =~ ^[0-9]+$ ]] ||
         fail "a plan record still carries started: $(rr2_scalar started <"$fixture/s7.out")" "$fixture/s7.out"
     # The continuation carries the resolved budget: a resumed real run must

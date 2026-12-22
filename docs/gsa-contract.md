@@ -851,6 +851,13 @@ the build user (`own_to_build_user`, §B.10) so build-side commands may write
 there. Staging failures (unreadable target, `curl` failure, unusable name) are
 usage errors naming the target.
 
+*Amendment (2026-12-22, compiler evidence before cache reuse).* Preparation
+refuses an ambiguous staged recipe with `toolchain-ambiguous` and names
+the markers and override choices before any identity probe or cache clean
+for that recipe (rule 6). A lane that encounters ambiguity independently
+retains the same reason. Dry runs report only established family evidence
+(§H.2), with no compiler identity probe.
+
 ## C. Selection semantics
 
 Vocabulary is `CONTEXT.md`'s and is normative: **recipe**, **topology record**,
@@ -1032,6 +1039,16 @@ package, a cached archive or an IgnorePkg entry alone cannot qualify a consumer.
 Explicit seeds remain selectable. Missing build prerequisites follow §H.2.
 The installed system remains visible for ABI checks. `-Sl` reports consumers
 skipped for lack of current ownership. The run omits them silently.
+*Amendment (2026-12-22, shared build planning).* Live builds and dry runs
+share the ordered startup decisions for installed-world evidence, selection,
+build root, `--with` repository membership, missing prerequisites, external
+prerequisites and the ABI wave. A shared refusal preserves the plan at the
+first failed phase and exits 3 (§G.1). Archive acquisition and validation,
+review consent, staging and host or build checks are live effects. A dry
+run describes the repository and cache evidence without downloading. The
+ABI wave reads existing state without creating directories and refuses
+broken state paths (rule 71).
+
 ### C.4 The `app` prompt and `app-cluster` rows
 
 An `@app` build or `--dry-run` on a TTY prompts to multi-select before the
@@ -1340,6 +1357,16 @@ time. It reports missing or unreadable archives as incomplete coverage and
 identifies the selected archive when multiple candidates exist. ALPM supplies
 no authoritative transaction version.
 
+*Amendment (2026-12-22, ABI exclusion evidence).* Topology, install, audit
+and the native hook share the strict `id|reason|review-by` registry parser.
+In the hook, an absent optional registry is empty. An unreadable or invalid
+registry emits a diagnostic and grants zero exclusions. Incoming-link failure
+and retained-consumer warnings keep their transaction dispositions (rule 78).
+The hook matches path-style links by basename and allows numeric tails on
+unversioned targets. Engine and QA matching uses literal targets and the
+existing SONAME stem rule. Dependency lookup for an absolute link still uses
+its exact path.
+
 ### E.5 rc contract (decision seam)
 
 - **0** — a plan was produced and contains no `refuse` row (`install`, `skip`,
@@ -1521,6 +1548,14 @@ family it would use and probes no compiler, so its identity is `-`),
 persisted before this amendment deserialize with all four absent and render
 `-`; nothing else in the block moved, so these are additive (§L.2). Pinned by
 `tests/run-record.sh`.
+
+*Amendment (2026-12-22, unresolved compiler evidence).* The build selection's
+`toolchain:` is `gcc` or `clang` when every recipe resolves to that family,
+`mixed` when all resolve and both families are present, and `-` for an
+empty selection or one with unresolved evidence. A live startup refusal
+that built nothing leaves both fields unset. Only a live run with a uniform,
+established family may populate the build identity in `toolchain-identity:`.
+The wire fields and format are unchanged.
 
 *Amendment (2026-10-14, cutover gap G2 + budget conformance).* Three
 tightenings of this grammar, all code truth (`gsa-model::RunRecord::

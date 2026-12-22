@@ -65,7 +65,8 @@ if [ -n "${GSA_FAKE_REAL_ARCHIVE:-}" ]; then
         printf 'pkgver = 1.0.0-1\n'
         printf 'arch = any\n'
     } >"$stage/.PKGINFO"
-    tar --zstd -cf "$PWD/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
+    mkdir -p "$GSA_BUILD_DIR/pkgs"
+    tar --zstd -cf "$GSA_BUILD_DIR/pkgs/$id-1.0.0-1-any.pkg.tar.zst" -C "$stage" .PKGINFO
     rm -rf "$stage"
 else
     : >"$PWD/$id-1.0.0-1-any.pkg.tar.zst"
@@ -302,7 +303,9 @@ grep -q 'pacman ' "$fixture/pacman.log" \
 
 [ -f "$fixture/pacman-live" ] \
     || fail "pacman progress and hook warning did not arrive before exit:" "$out"
-python3 - "$out" <<'PYTHON' || fail "pacman handoff did not preserve terminal ordering:" "$out"
+assert_handoff() {
+    local out=$1
+    python3 - "$out" <<'PYTHON' || fail "pacman handoff did not preserve terminal ordering:" "$out"
 import pathlib
 import re
 import sys
@@ -317,6 +320,24 @@ assert after.index(b"warning: fixture pacman hook") < repaint, "dashboard redrew
 assert b"Progress:" in after[repaint:], "no fresh frame after pacman"
 assert stream.count(b"\x1b[?25l") == stream.count(b"\x1b[?25h"), "cursor visibility unbalanced"
 PYTHON
+}
+assert_handoff "$out"
+
+# A warm skip claim installs the existing archive without a lane. Exercise
+# the same foreground handoff and confirm the machine record keeps its
+# cache-claim reason and absent lane rc and duration.
+out=$fixture/cached-install.out
+run_install_pty "$fixture/state-latent" "$out" --skip-built \
+    || fail "the cached install failed (rc=$RC):" "$out"
+assert_handoff "$out"
+out=$fixture/cached-machine-install.out
+run_install_pty "$fixture/state-latent" "$out" --skip-built --machine \
+    || fail "the cached machine install failed (rc=$RC):" "$out"
+tr -d '\r' <"$out" | grep -Fxq 'p1 succeeded - - skip-built' \
+    || fail "the cached record lost its skip settlement:" "$out"
+if grep -Eq $'fixture pacman|\033\[' "$out"; then
+    fail "the cached machine install gained pacman text or cursor sequences:" "$out"
+fi
 
 out=$fixture/failed-install.out
 : >"$fixture/pacman-fail"

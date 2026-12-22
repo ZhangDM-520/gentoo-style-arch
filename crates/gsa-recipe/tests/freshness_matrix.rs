@@ -1480,3 +1480,38 @@ fn remote_revision_svn_hg_and_bzr_resolve_through_path_stubs() {
         "rev-123"
     );
 }
+
+#[test]
+fn dangling_srcinfo_never_grants_an_archive_claim() {
+    let fx = Fixture::new("dangling_srcinfo");
+    fs::write(
+        fx.recipe.join("PKGBUILD"),
+        "pkgname=demo\npkgver=1\npkgrel=1\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("missing", fx.recipe.join(".SRCINFO")).unwrap();
+    assert!(discover_current_set_checked(&fx.recipe).is_err());
+    assert!(discover_newest_complete_set_checked(&fx.recipe).is_err());
+}
+
+#[test]
+fn discovery_combines_published_metadata_with_static_fallback() {
+    let fx = Fixture::new("discovery_metadata_fallback");
+    fs::write(fx.recipe.join(".SRCINFO"), "pkgbase = demo\npkgver = 1\n").unwrap();
+    fs::write(
+        fx.recipe.join("PKGBUILD"),
+        "pkgname=(demo demo-extra)\npkgver=ignored\npkgrel=3\nepoch=2\n",
+    )
+    .unwrap();
+    for name in ["demo", "demo-extra"] {
+        fs::write(fx.recipe.join(format!("{name}-2:1-3-any.pkg.tar.zst")), "").unwrap();
+    }
+    let set = discover_current_set_checked(&fx.recipe).unwrap();
+    assert_eq!(set.status(), DiscoveryStatus::Complete);
+    assert_eq!(set.version_key.as_deref(), Some("2:1-3"));
+    assert_eq!(set.archives.len(), 2);
+
+    fs::write(fx.recipe.join(".SRCINFO"), "broken row\n").unwrap();
+    assert!(discover_current_set_checked(&fx.recipe).is_err());
+    assert!(discover_newest_complete_set_checked(&fx.recipe).is_err());
+}

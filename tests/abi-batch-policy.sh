@@ -541,14 +541,20 @@ $FIXTURE_OUTPUT"
         fail "B1: llvm-git did not succeed:
 $FIXTURE_OUTPUT"
 
-    # The control: the SAME state without --leaf. Consumer expansion brings
-    # rust-git and q1 in (§C.3) and the coupled-must row keeps binding; the
-    # anchor still builds first.
+    # Paired plan/live check on the same moved token. The stock installed
+    # consumers have no GSA ownership, so only the ABI wave adds them.
     : >"$GSA_FAKE_MAKEPKG_LOG"
+    run_engine "$dir" -B --dry-run --no-prefetch llvm-git
+    [ "$FIXTURE_RC" -eq 0 ] || fail "B1: non-leaf plan failed: $FIXTURE_OUTPUT"
+    [ ! -s "$GSA_FAKE_MAKEPKG_LOG" ] || fail "B1: plan reached makepkg"
+    wave_plan=$FIXTURE_OUTPUT
     run_engine "$dir" -B --no-prefetch llvm-git
     [ "$FIXTURE_RC" -eq 0 ] ||
         fail "B1 control: the non-leaf run must build (rc=$FIXTURE_RC):
 $FIXTURE_OUTPUT"
+    [ "$(rr2_scalar order <<<"$wave_plan")" = "$(record_scalar order)" ] ||
+        fail "B1: live and dry-run wave orders differ"
+    diff -u <(rr2_plan_rows <<<"$wave_plan") <(rr2_plan_rows <<<"$FIXTURE_OUTPUT")
     for id in llvm-git rust-git q1; do
         grep -Fqx "BUILD $id" "$GSA_FAKE_MAKEPKG_LOG" ||
             fail "B1 control: $id never reached the stub makepkg: $(cat "$GSA_FAKE_MAKEPKG_LOG")"
@@ -613,6 +619,7 @@ $FIXTURE_OUTPUT"
     [ ! -s "$GSA_FAKE_PACMAN_LOG" ] ||
         fail "B2: a refused plan reached pacman: $(cat "$GSA_FAKE_PACMAN_LOG")"
 
+    refused_plan=$FIXTURE_OUTPUT
     # B3: the dry-run on the SAME refusal state still renders its plan and
     # record and builds nothing — but the gate is selection-level on the
     # engine, so the dry-run refuses with the same class (DEVIATION 7).
@@ -632,6 +639,10 @@ $FIXTURE_OUTPUT"
 $FIXTURE_OUTPUT"
     [ ! -s "$GSA_FAKE_MAKEPKG_LOG" ] ||
         fail "B3: the dry-run dispatched builds: $(cat "$GSA_FAKE_MAKEPKG_LOG")"
+
+    [ "$(rr2_scalar order <<<"$refused_plan")" = "$(record_scalar order)" ] ||
+        fail "B3: live and dry-run refusal orders differ"
+    diff -u <(rr2_plan_rows <<<"$refused_plan") <(rr2_plan_rows <<<"$FIXTURE_OUTPUT")
 
     # B4: the listing is untouched (read-only), rc 0.
     run_engine "$dir" -Bl --leaf llvm-git

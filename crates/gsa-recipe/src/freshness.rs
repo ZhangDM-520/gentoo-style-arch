@@ -322,6 +322,78 @@ impl FreshnessContext {
     }
 }
 
+/// Collect the local evidence common to freshness assessments. The caller
+/// supplies the authored path for history, and separately owns VCS probes
+/// and scheduling policy.
+pub fn collect_archive_evidence(
+    id: &str,
+    mode: SkipMode,
+    recipe_dir: &Path,
+    history: &Path,
+) -> Result<FreshnessContext, String> {
+    let mut ctx = FreshnessContext::new(id, mode);
+    ctx.discovery = match mode {
+        SkipMode::Skip => discover_current_set_checked(recipe_dir),
+        SkipMode::SkipBuilt => discover_newest_complete_set_checked(recipe_dir),
+    }?;
+    ctx.abi_provider = recipe_dir.join(".gsa-abi-provider").is_file();
+    for archive in &ctx.discovery.archives {
+        ctx.payload_ok
+            .insert(archive.clone(), archive_payload_ok(archive));
+    }
+    if ctx.discovery.archives.is_empty() {
+        return Ok(ctx);
+    }
+    match mode {
+        SkipMode::Skip => {
+            // The recipe gate is CONTENT first (blind review 2026-11-11, F): the
+            // archive records the PKGBUILD hash it was built from (`.BUILDINFO`
+            // `pkgbuild_sha256sum`), so a restored or copied recipe with an older
+            // mtime no longer skips a genuine change, and a content-identical
+            // rewrite no longer forces a rebuild. Only an archive with no record
+            // (older makepkg, a foreign archive) falls back to the mtime compare
+            // `test PKGBUILD -nt archive` (nanosecond mtimes).
+            let current_hash = pkgbuild_content_hash(recipe_dir)
+                .ok_or_else(|| format!("cannot read {}", recipe_dir.join("PKGBUILD").display()))?;
+            let recipe_time =
+                std::fs::metadata(recipe_dir.join("PKGBUILD")).and_then(|m| m.modified());
+            for archive in &ctx.discovery.archives {
+                let recorded = crate::pkginfo::buildinfo_field(archive, "pkgbuild_sha256sum");
+                if let Some(built) = recorded {
+                    if current_hash != built {
+                        ctx.recipe_changed_since.push(archive.clone());
+                    }
+                    continue;
+                }
+                match recipe_time {
+                    Ok(recipe_time) => {
+                        if let Ok(archive_time) =
+                            std::fs::metadata(archive).and_then(|m| m.modified())
+                        {
+                            if recipe_time > archive_time {
+                                ctx.pkgbuild_newer_than.push(archive.clone());
+                            }
+                        }
+                    }
+                    // An unreadable PKGBUILD is not evidence for a claim.
+                    Err(_) => ctx.pkgbuild_newer_than.push(archive.clone()),
+                }
+            }
+        }
+        SkipMode::SkipBuilt => {
+            let history = RecipeHistory::read(history);
+            ctx.recipe_changed_since.extend(
+                ctx.discovery
+                    .archives
+                    .iter()
+                    .filter(|archive| history.changed_since(archive))
+                    .cloned(),
+            );
+        }
+    }
+    Ok(ctx)
+}
+
 /// The verdict of the freshness gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -1471,88 +1543,101 @@ fn dedup_keep_order(names: Vec<String>) -> Vec<String> {
     out
 }
 
-/// The outputs a complete build must produce (fish `expected_output_names`):
-/// the committed `.SRCINFO` is the recipe's published claim (deduped, order
-/// preserved); without one the strict scan answers from the `pkgname` array.
-/// An expected set that cannot be established is an error — never a blessing.
-pub fn expected_output_names(recipe_dir: &Path) -> Result<Vec<String>, FreshnessError> {
-    let srcinfo_path = recipe_dir.join(".SRCINFO");
-    if srcinfo_path.is_file() {
-        let content = fs::read_to_string(&srcinfo_path).map_err(|e| {
-            FreshnessError::Unestablished(format!("cannot read committed .SRCINFO: {e}"))
-        })?;
-        let info = parse_srcinfo(&content, &srcinfo_path.display().to_string()).map_err(|e| {
-            FreshnessError::Unestablished(format!("cannot parse committed .SRCINFO: {e}"))
-        })?;
-        let names = dedup_keep_order(info.pkgnames);
-        if !names.is_empty() {
-            return Ok(names);
-        }
-        // An .SRCINFO that names nothing falls through to the scan claim,
-        // exactly like fish's sed-empty fallback.
-    }
-    let scan = scan_recipe(recipe_dir)?;
-    let names = match scan_literal(&scan, "pkgname")? {
-        Some(v) => vec![v],
-        None => match scan.vars.get("pkgname") {
-            Some(ScanValue::Array(items)) => dedup_keep_order(items.clone()),
-            _ => Vec::new(),
-        },
-    };
-    if names.is_empty() {
-        return Err(FreshnessError::Unestablished(
-            "could not establish the expected output set for archive discovery".to_string(),
-        ));
-    }
-    Ok(names)
+/// Acquire the published metadata once and scan the authored shell only when
+/// some required fact is absent. This evidence never evaluates recipe code.
+struct DiscoveryEvidence<'a> {
+    recipe_dir: &'a Path,
+    srcinfo: Option<crate::Srcinfo>,
+    scan: std::cell::OnceCell<Result<crate::PkgbuildScan, FreshnessError>>,
 }
 
-/// The `(PV, PR)` discovery key of the recipe: PV carries the `epoch:` prefix
-/// exactly like fish's `pkgbuild_version` output. From the committed
-/// `.SRCINFO` (the evaluated claim) with a strict-scan fallback for the facts
-/// `.SRCINFO` does not carry (the crate's established read order); a computed
-/// or absent value is unestablished — never broaden discovery to every
-/// archive when the version-specific pattern is unknown.
+impl<'a> DiscoveryEvidence<'a> {
+    fn load(recipe_dir: &'a Path) -> Result<Self, FreshnessError> {
+        let path = recipe_dir.join(".SRCINFO");
+        let srcinfo = gsa_model::read::optional(&path)
+            .map_err(FreshnessError::Unestablished)?
+            .map(|content| {
+                parse_srcinfo(&content, &path.display().to_string()).map_err(|e| {
+                    FreshnessError::Unestablished(format!("cannot parse committed .SRCINFO: {e}"))
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            recipe_dir,
+            srcinfo,
+            scan: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn scan(&self) -> Result<&crate::PkgbuildScan, FreshnessError> {
+        self.scan
+            .get_or_init(|| scan_recipe(self.recipe_dir))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn output_names(&self) -> Result<Vec<String>, FreshnessError> {
+        if let Some(info) = &self.srcinfo {
+            if !info.pkgnames.is_empty() {
+                return Ok(dedup_keep_order(info.pkgnames.clone()));
+            }
+        }
+        let scan = self.scan()?;
+        let names = match scan_literal(scan, "pkgname")? {
+            Some(v) => vec![v],
+            None => match scan.vars.get("pkgname") {
+                Some(ScanValue::Array(items)) => dedup_keep_order(items.clone()),
+                _ => Vec::new(),
+            },
+        };
+        if names.is_empty() {
+            return Err(FreshnessError::Unestablished(
+                "could not establish the expected output set for archive discovery".to_string(),
+            ));
+        }
+        Ok(names)
+    }
+
+    fn version_key(&self) -> Result<(String, String), FreshnessError> {
+        let (mut pkgver, mut pkgrel, mut epoch) =
+            self.srcinfo.as_ref().map_or((None, None, None), |info| {
+                (info.pkgver.clone(), info.pkgrel.clone(), info.epoch.clone())
+            });
+        if pkgver.is_none() || pkgrel.is_none() {
+            let scan = self.scan()?;
+            if pkgver.is_none() {
+                pkgver = scan_literal(scan, "pkgver")?;
+            }
+            if pkgrel.is_none() {
+                pkgrel = scan_literal(scan, "pkgrel")?;
+            }
+            if epoch.is_none() {
+                epoch = scan_literal(scan, "epoch")?;
+            }
+        }
+        let (Some(pkgver), Some(pkgrel)) = (pkgver, pkgrel) else {
+            return Err(FreshnessError::Unestablished(
+                "could not evaluate pkgver/pkgrel for archive discovery".to_string(),
+            ));
+        };
+        let pv = crate::format_epoch_pkgver(epoch.as_deref(), &pkgver);
+        if pv.is_empty() || pkgrel.is_empty() {
+            return Err(FreshnessError::Unestablished(
+                "could not evaluate pkgver/pkgrel for archive discovery".to_string(),
+            ));
+        }
+        Ok((pv, pkgrel))
+    }
+}
+
+/// Expected outputs in published order, with a static PKGBUILD fallback.
+pub fn expected_output_names(recipe_dir: &Path) -> Result<Vec<String>, FreshnessError> {
+    DiscoveryEvidence::load(recipe_dir)?.output_names()
+}
+
+/// Current discovery version and release. The version includes any nonzero epoch.
 pub fn current_version_key(recipe_dir: &Path) -> Result<(String, String), FreshnessError> {
-    let mut pkgver: Option<String> = None;
-    let mut pkgrel: Option<String> = None;
-    let mut epoch: Option<String> = None;
-    let srcinfo_path = recipe_dir.join(".SRCINFO");
-    if srcinfo_path.is_file() {
-        let content = fs::read_to_string(&srcinfo_path).map_err(|e| {
-            FreshnessError::Unestablished(format!("cannot read committed .SRCINFO: {e}"))
-        })?;
-        let info = parse_srcinfo(&content, &srcinfo_path.display().to_string()).map_err(|e| {
-            FreshnessError::Unestablished(format!("cannot parse committed .SRCINFO: {e}"))
-        })?;
-        pkgver = info.pkgver;
-        pkgrel = info.pkgrel;
-        epoch = info.epoch;
-    }
-    if pkgver.is_none() || pkgrel.is_none() {
-        let scan = scan_recipe(recipe_dir)?;
-        if pkgver.is_none() {
-            pkgver = scan_literal(&scan, "pkgver")?;
-        }
-        if pkgrel.is_none() {
-            pkgrel = scan_literal(&scan, "pkgrel")?;
-        }
-        if epoch.is_none() {
-            epoch = scan_literal(&scan, "epoch")?;
-        }
-    }
-    let (Some(pkgver), Some(pkgrel)) = (pkgver, pkgrel) else {
-        return Err(FreshnessError::Unestablished(
-            "could not evaluate pkgver/pkgrel for archive discovery".to_string(),
-        ));
-    };
-    let pv = crate::format_epoch_pkgver(epoch.as_deref(), &pkgver);
-    if pv.is_empty() || pkgrel.is_empty() {
-        return Err(FreshnessError::Unestablished(
-            "could not evaluate pkgver/pkgrel for archive discovery".to_string(),
-        ));
-    }
-    Ok((pv, pkgrel))
+    DiscoveryEvidence::load(recipe_dir)?.version_key()
 }
 
 /// One built archive row for discovery: nanosecond mtime + path.
@@ -1630,14 +1715,9 @@ pub fn archive_matches_output(archive: &Path, name: &str, pv: &str, pr: &str) ->
 /// to exactly one output name; a same-version ARCH-flavour leftover rides
 /// along with the build's own archive instead of displacing it.
 pub fn discover_current_set_checked(recipe_dir: &Path) -> Result<Discovery, String> {
-    let (pv, pr) = match current_version_key(recipe_dir) {
-        Ok(v) => v,
-        Err(_) => return Ok(Discovery::default()),
-    };
-    let names = match expected_output_names(recipe_dir) {
-        Ok(n) => n,
-        Err(_) => return Ok(Discovery::default()),
-    };
+    let evidence = DiscoveryEvidence::load(recipe_dir).map_err(|e| e.to_string())?;
+    let (pv, pr) = evidence.version_key().map_err(|e| e.to_string())?;
+    let names = evidence.output_names().map_err(|e| e.to_string())?;
     let rows = list_archives_checked(recipe_dir).map_err(|e| e.to_string())?;
     let mut chosen: Vec<PathBuf> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
@@ -1681,10 +1761,7 @@ pub fn discover_current_set(recipe_dir: &Path) -> Discovery {
 /// complete set must never cover for a split set cut apart by a
 /// mid-packaging SIGKILL.
 pub fn discover_newest_complete_set_checked(recipe_dir: &Path) -> Result<Discovery, String> {
-    let names = match expected_output_names(recipe_dir) {
-        Ok(n) => n,
-        Err(_) => return Ok(Discovery::default()),
-    };
+    let names = expected_output_names(recipe_dir).map_err(|e| e.to_string())?;
     let rows = list_archives_checked(recipe_dir).map_err(|e| e.to_string())?;
     let mut entries: Vec<(String, String, PathBuf)> = Vec::new(); // (key, owner, path)
     for row in &rows {
@@ -1890,44 +1967,45 @@ pub fn archive_payload_ok(archive: &Path) -> bool {
 /// doubt rebuilds, never skips. Without git metadata the file's mtime is the
 /// only evidence left (conservative direction: doubt rebuilds).
 pub fn recipe_changed_since_build(recipe_dir: &Path, archive: &Path) -> bool {
-    let commit = gsa_model::privilege::build_command("git")
-        .env("GIT_CONFIG_COUNT", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(recipe_dir)
-        .args(["log", "-1", "--format=%ct", "--", "PKGBUILD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-    if let Some(commit) = commit {
-        let modified = match fs::metadata(archive).and_then(|m| m.modified()) {
-            Ok(t) => t,
-            // The archive vanished under us — doubt rebuilds.
-            Err(_) => return true,
-        };
-        let Ok(since) = modified.duration_since(UNIX_EPOCH) else {
-            return true;
-        };
-        // Second-ceil: any fractional part pushes the boundary one second up.
-        let ceil = if since.subsec_nanos() > 0 {
-            since.as_secs() + 1
-        } else {
-            since.as_secs()
-        };
-        let Ok(commit) = commit.parse::<u64>() else {
-            return true;
-        };
-        return commit >= ceil;
+    RecipeHistory::read(recipe_dir).changed_since(archive)
+}
+
+enum RecipeHistory {
+    Commit(u64),
+    Mtime((u64, u32)),
+    Unestablished,
+}
+
+impl RecipeHistory {
+    fn read(recipe_dir: &Path) -> Self {
+        let commit = gsa_model::privilege::build_command("git")
+            .env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(recipe_dir)
+            .args(["log", "-1", "--format=%ct", "--", "PKGBUILD"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        match commit {
+            Some(commit) => commit.parse().map_or(Self::Unestablished, Self::Commit),
+            None => mtime_of(&recipe_dir.join("PKGBUILD")).map_or(Self::Unestablished, Self::Mtime),
+        }
     }
-    // No git metadata: `test PKGBUILD -nt archive` (strictly newer; a
-    // PKGBUILD that exists while the archive does not is "newer" too).
-    match (mtime_of(&recipe_dir.join("PKGBUILD")), mtime_of(archive)) {
-        (Some(pkgbuild), Some(arch)) => pkgbuild > arch,
-        (Some(_), None) => true,
-        (None, _) => false,
+
+    fn changed_since(&self, archive: &Path) -> bool {
+        let Some((seconds, nanos)) = mtime_of(archive) else {
+            return true;
+        };
+        match self {
+            // Commits have whole-second precision. Doubt rebuilds.
+            Self::Commit(commit) => *commit >= seconds + u64::from(nanos > 0),
+            Self::Mtime(pkgbuild) => *pkgbuild > (seconds, nanos),
+            Self::Unestablished => true,
+        }
     }
 }
 

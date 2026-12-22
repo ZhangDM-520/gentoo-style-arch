@@ -105,15 +105,12 @@ add_package "$ws" p5 'prepare() {
   CXX=g++ make
 }'
 run_engine "$ws" -B --leaf p5
-[ "$FIXTURE_RC" -ne 0 ] || fail 'E: an ambiguous recipe built anyway'
-# The lane owns the refusal prose (the supervisor reports the typed reason):
-# read the per-package log, not the run's stdout.
-p5_log=$(lane_log p5)
-grep -Fq 'names both compilers' "$p5_log" ||
-    fail 'E: the refusal does not name the ambiguity' "$p5_log"
-grep -Fq 'CC=clang' "$p5_log" && grep -Fq 'CXX=g++' "$p5_log" ||
-    fail 'E: the refusal does not name both markers' "$p5_log"
-grep -Eq '^p5 failed [0-9]+ [0-9]+ toolchain-ambiguous$' <<<"$FIXTURE_OUTPUT" ||
+[ "$FIXTURE_RC" -eq 3 ] || fail 'E: ambiguity must refuse before dispatch'
+grep -Fq 'names both compilers' <<<"$FIXTURE_OUTPUT" ||
+    fail 'E: the refusal does not name the ambiguity'
+grep -Fq 'CC=clang' <<<"$FIXTURE_OUTPUT" && grep -Fq 'CXX=g++' <<<"$FIXTURE_OUTPUT" ||
+    fail 'E: the refusal does not name both markers'
+grep -Eq '^p5 failed 1 - toolchain-ambiguous$' <<<"$FIXTURE_OUTPUT" ||
     fail 'E: the outcome row does not carry toolchain-ambiguous'$'\n'"$FIXTURE_OUTPUT"
 # A decision still wins: the same recipe under --toolchain builds.
 run_engine "$ws" -B --leaf --toolchain clang p5

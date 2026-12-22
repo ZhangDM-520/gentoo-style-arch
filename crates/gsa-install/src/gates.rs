@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use gsa_recipe::pkginfo::{member_names, members_with_needed};
 
-use crate::localdb::{provide_covers_as, soname_stem, LocalDb};
+use crate::localdb::{provide_covers_as, LocalDb};
 use gsa_abi::view::{path_class, ElfClass};
 
 // The base-system soname roster and its predicate are SHARED with the ABI
@@ -35,99 +35,7 @@ use gsa_abi::view::{path_class, ElfClass};
 // keeps one home for the rule-25(b) roster.
 pub use gsa_abi::provides::{base_lib_ok, BASE_LIBS};
 
-/// Tier-2 ABI exclusions (`config/abi-exclusions.conf`, rule 25(f)): a
-/// strict-loader `id|reason|review-by` registry — entries match a package id
-/// or a soname name/stem. Tier-1 exposure is never excludable.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AbiExclusions {
-    pub ids: Vec<String>,
-}
-
-impl AbiExclusions {
-    pub fn empty() -> AbiExclusions {
-        AbiExclusions::default()
-    }
-
-    /// Strict loader: every non-comment, non-blank line is exactly
-    /// `id|reason|review-by`; `id` matches `[A-Za-z0-9._+-]+`, `reason` is
-    /// non-empty, `review-by` is an ISO date, ids are unique. A malformed
-    /// line is `Err` naming the file and line — silent gaps are exactly what
-    /// the guard exists to prevent.
-    pub fn load(path: &Path) -> Result<AbiExclusions, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read abi-exclusions {}: {e}", path.display()))?;
-        let mut ids: Vec<String> = Vec::new();
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let fields: Vec<&str> = line.split('|').collect();
-            if fields.len() != 3 {
-                return Err(format!(
-                    "invalid abi-exclusions entry (expected 'id|reason|review-by'): {} line {line_no}",
-                    path.display()
-                ));
-            }
-            let id = fields[0].trim();
-            let reason = fields[1].trim();
-            let review_by = fields[2].trim();
-            if id.is_empty()
-                || !id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-            {
-                return Err(format!(
-                    "invalid abi-exclusions id '{id}' (allowed: A-Za-z0-9._+-): {} line {line_no}",
-                    path.display()
-                ));
-            }
-            if reason.is_empty() {
-                return Err(format!(
-                    "abi-exclusions entry {id} has no reason: {} line {line_no}",
-                    path.display()
-                ));
-            }
-            if !is_iso_date(review_by) {
-                return Err(format!(
-                    "abi-exclusions entry {id} has no ISO review-by date: {} line {line_no}",
-                    path.display()
-                ));
-            }
-            if ids.iter().any(|existing| existing == id) {
-                return Err(format!(
-                    "duplicate abi-exclusions id: {id} ({} line {line_no})",
-                    path.display()
-                ));
-            }
-            ids.push(id.to_string());
-        }
-        Ok(AbiExclusions { ids })
-    }
-
-    /// Does the registry cover this name (package id, soname, or its bare
-    /// stem)? — fish `abi_excluded`.
-    pub fn covers(&self, name: &str) -> bool {
-        if self.ids.iter().any(|id| id == name) {
-            return true;
-        }
-        match soname_stem(name) {
-            Some(stem) => self.ids.iter().any(|id| id == stem),
-            None => false,
-        }
-    }
-}
-
-fn is_iso_date(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 10
-        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[4] == b'-'
-        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        && bytes[7] == b'-'
-        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
-}
+pub use gsa_model::abi_exclusions::AbiExclusions;
 
 /// Does this recipe declare PGO instrumentation? A strict read-only content
 /// scan of the `PKGBUILD` for the C (`-fprofile-generate`) or rustc
@@ -695,9 +603,8 @@ fn archive_fits(
 pub fn find_repo_exclusions(start: Option<&Path>) -> Option<PathBuf> {
     let mut dir = start?;
     loop {
-        let candidate = dir.join("config").join("abi-exclusions.conf");
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(path) = crate::workspace_exclusions(dir) {
+            return Some(path);
         }
         dir = dir.parent()?;
     }

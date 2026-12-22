@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use gsa_graph::Graph;
 use gsa_model::{PlanAction, PlanRow, RecipeId, Tag};
-use gsa_recipe::freshness::{self, Discovery, FreshnessContext, ProbeOptions, SkipMode, Verdict};
+use gsa_recipe::freshness::{self, ProbeOptions, SkipMode, Verdict};
 use gsa_recipe::sync::{
     self, AnchorOutcome, NvcheckerRunner, ProviderError, ProviderFamily, SyncOutcome, SyncPolicy,
     SyncReport, VersionProvider,
@@ -589,66 +589,23 @@ fn skip_decision(
     if policy == SkipPolicy::Ineligible {
         return build("ok");
     }
-    let mut ctx = FreshnessContext::new(id.to_string(), mode);
-    ctx.discovery = match mode {
-        SkipMode::Skip => freshness::discover_current_set(recipe_dir),
-        SkipMode::SkipBuilt => freshness::discover_newest_complete_set(recipe_dir),
+    // Staging preserves file times but deliberately omits the workspace's .git.
+    let source = cfg
+        .workspace
+        .as_ref()
+        .filter(|_| !cfg.external.contains(id))
+        .map(|root| root.join(&graph.record(idx).path));
+    let history = source.as_deref().unwrap_or(recipe_dir);
+    let mut ctx = match freshness::collect_archive_evidence(id, mode, recipe_dir, history) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            log.push(format!("{id}: cannot establish archive discovery: {error}"));
+            return build("discovery-unestablished");
+        }
     };
     ctx.tolerance = cfg.tolerance;
-    ctx.abi_provider = recipe_dir.join(".gsa-abi-provider").is_file();
     ctx.absorb_wait = absorb_wait(graph, idx);
 
-    let discovery: Discovery = ctx.discovery.clone();
-    for archive in &discovery.archives {
-        ctx.payload_ok
-            .insert(archive.clone(), freshness::archive_payload_ok(archive));
-    }
-    if mode == SkipMode::Skip {
-        // The recipe gate is CONTENT first (blind review 2026-11-11, F): the
-        // archive records the PKGBUILD hash it was built from (`.BUILDINFO`
-        // `pkgbuild_sha256sum`), so a restored or copied recipe with an older
-        // mtime no longer skips a genuine change, and a content-identical
-        // rewrite no longer forces a rebuild. Only an archive with no record
-        // (older makepkg, a foreign archive) falls back to the mtime compare
-        // `test PKGBUILD -nt archive` (nanosecond mtimes).
-        let current_hash = freshness::pkgbuild_content_hash(recipe_dir);
-        let recipe_time = std::fs::metadata(recipe_dir.join("PKGBUILD")).and_then(|m| m.modified());
-        for archive in &discovery.archives {
-            let recorded = gsa_recipe::pkginfo::buildinfo_field(archive, "pkgbuild_sha256sum");
-            if let (Some(current), Some(built)) = (current_hash.as_deref(), recorded.as_deref()) {
-                if current != built {
-                    ctx.recipe_changed_since.push(archive.clone());
-                }
-                continue;
-            }
-            match recipe_time {
-                Ok(recipe_time) => {
-                    if let Ok(archive_time) = std::fs::metadata(archive).and_then(|m| m.modified())
-                    {
-                        if recipe_time > archive_time {
-                            ctx.pkgbuild_newer_than.push(archive.clone());
-                        }
-                    }
-                }
-                // An unreadable PKGBUILD is not evidence for a claim.
-                Err(_) => ctx.pkgbuild_newer_than.push(archive.clone()),
-            }
-        }
-    } else {
-        // `--skip-built`'s recipe-change gate replaces the mtime compare.
-        // Staging preserves file times but deliberately omits the workspace's .git.
-        let source = cfg
-            .workspace
-            .as_ref()
-            .filter(|_| !cfg.external.contains(id))
-            .map(|root| root.join(&graph.record(idx).path));
-        let history = source.as_deref().unwrap_or(recipe_dir);
-        for archive in &discovery.archives {
-            if freshness::recipe_changed_since_build(history, archive) {
-                ctx.recipe_changed_since.push(archive.clone());
-            }
-        }
-    }
     if mode == SkipMode::Skip {
         let entries = match recipe_sources(recipe_dir) {
             Ok(entries) => entries,
@@ -663,7 +620,7 @@ fn skip_decision(
             tolerance: cfg.tolerance,
             abi_provider: ctx.abi_provider,
         };
-        for archive in &discovery.archives {
+        for archive in &ctx.discovery.archives {
             ctx.archives_probe.push(freshness::probe_archive(
                 archive,
                 &entries,
@@ -797,12 +754,13 @@ fn prepare_one(
 
     // ── 1. compiler toolchain drift gate (docs/build-guide.md "Skip and
     //       resume"; the identity folds in the engine's config bytes, rule 6) ─
-    let toolchain = match selected_toolchain(id.as_str(), graph.record(idx), recipe_dir) {
-        Ok(toolchain) => toolchain,
-        Err(error) => {
+    let toolchain = match resolve_toolchain(name, graph.record(idx).toolchain(), recipe_dir) {
+        CompilerFamily::Resolved(toolchain) => toolchain,
+        unresolved => {
+            let (reason, error) = unresolved.refusal().expect("unresolved family");
             return PackagePrep {
                 plan: NodePlan::Refuse {
-                    reason: "toolchain-identity".to_string(),
+                    reason: reason.to_string(),
                 },
                 diagnosis: None,
                 log: vec![format!("{name}: {error}")],
@@ -1117,17 +1075,28 @@ pub fn stale_set(
             Some(idx) => idx,
             None => continue,
         };
-        // The tracked version is read from the recipe AT CALL TIME, never
-        // from a `RecipeDb` loaded before the `-Syu` sync phase — that pass
-        // rewrites `pkgver` in place, and a pre-sync view would measure the
-        // stale set against the version that was just replaced.
-        let recipe_dir = root.join(&graph.record(idx).path);
-        let Ok((pv, pr)) = freshness::current_version_key(&recipe_dir) else {
-            continue;
-        };
-        let tracked = format!("{pv}-{pr}");
         let Some(meta) = db.get(id.as_str()) else {
             continue;
+        };
+        let (tracked, built) = if root.as_os_str().is_empty() {
+            // Catalog reports have published metadata and no staged recipe.
+            let Some(tracked) = meta.srcinfo.as_ref().and_then(|info| info.full_version()) else {
+                continue;
+            };
+            (tracked, None)
+        } else {
+            // A live sync may rewrite pkgver after RecipeDb was loaded.
+            let recipe_dir = root.join(&graph.record(idx).path);
+            let Ok((pv, pr)) = freshness::current_version_key(&recipe_dir) else {
+                continue;
+            };
+            let discovery = freshness::discover_newest_complete_set(&recipe_dir);
+            let built = if discovery.status() == freshness::DiscoveryStatus::Complete {
+                discovery.version_key
+            } else {
+                None
+            };
+            (format!("{pv}-{pr}"), built)
         };
         let mut installed_version: Option<String> = None;
         for pkgname in meta.pkgnames() {
@@ -1147,12 +1116,6 @@ pub fn stale_set(
                 installed_version = Some(pkg.version.clone());
             }
         }
-        let discovery = freshness::discover_newest_complete_set(&recipe_dir);
-        let built = if discovery.status() == freshness::DiscoveryStatus::Complete {
-            discovery.version_key
-        } else {
-            None
-        };
         let is_stale = match &installed_version {
             Some(installed) => {
                 matches!(sync::vercmp(&tracked, installed), Some(n) if n > 0)
@@ -1176,41 +1139,41 @@ pub fn stale_set(
     stale
 }
 
-/// The recipe's compiler family at planning time (§B.11): the run's
-/// `--toolchain`, else the record's tag, else the PKGBUILD scan, else the
-/// default — the same ladder the lane child walks, so the identity the
-/// planner compares is the one the build will produce. An ambiguous recipe
-/// resolves to the default here; the LANE refuses it with the named message,
-/// which is the surface that can stop a build.
-pub(crate) fn selected_toolchain(
-    pkg: &str,
-    record: &gsa_model::TopologyRecord,
-    recipe_dir: &Path,
-) -> Result<gsa_model::toolchain::Toolchain, String> {
-    Ok(
-        resolve_toolchain(pkg, record, recipe_dir)?.unwrap_or_else(|| {
-            gsa_model::toolchain::override_value()
-                .or_else(|| record.toolchain())
-                .unwrap_or(gsa_model::toolchain::Toolchain::DEFAULT)
-        }),
-    )
+/// Evidence from the same compiler-family ladder the lane uses (§B.11).
+pub(crate) enum CompilerFamily {
+    Resolved(gsa_model::toolchain::Toolchain),
+    Ambiguous(String),
+    Unreadable(String),
 }
 
-/// An ambiguous recipe has no resolved family until an override is supplied.
+impl CompilerFamily {
+    pub(crate) fn refusal(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Resolved(_) => None,
+            Self::Ambiguous(detail) => Some(("toolchain-ambiguous", detail)),
+            Self::Unreadable(detail) => Some(("toolchain-identity", detail)),
+        }
+    }
+}
+
 pub(crate) fn resolve_toolchain(
     pkg: &str,
-    record: &gsa_model::TopologyRecord,
+    declared: Option<gsa_model::toolchain::Toolchain>,
     recipe_dir: &Path,
-) -> Result<Option<gsa_model::toolchain::Toolchain>, String> {
-    let source = gsa_model::read::required(&recipe_dir.join("PKGBUILD"))?;
-    Ok(gsa_recipe::toolchain::select(
+) -> CompilerFamily {
+    let source = match gsa_model::read::required(&recipe_dir.join("PKGBUILD")) {
+        Ok(source) => source,
+        Err(error) => return CompilerFamily::Unreadable(error),
+    };
+    match toolchain::select(
         pkg,
         gsa_model::toolchain::override_value(),
-        record.toolchain(),
+        declared,
         &source,
-    )
-    .ok()
-    .map(|selected| selected.toolchain))
+    ) {
+        Ok(selected) => CompilerFamily::Resolved(selected.toolchain),
+        Err(error) => CompilerFamily::Ambiguous(error),
+    }
 }
 
 #[cfg(test)]
@@ -1374,19 +1337,10 @@ mod tests {
             "a recipe-id-keyed pending marker outranks every freshness claim: {log:?}"
         );
         assert!(
-            selected_toolchain(
-                "missing-pkg",
-                &TopologyRecord {
-                    id: RecipeId::new("missing-pkg").unwrap(),
-                    path: "packages/missing-pkg".to_string(),
-                    groups: Vec::new(),
-                    edges: Vec::new(),
-                    tags: Vec::new(),
-                    source_line: 1,
-                },
-                &dir,
-            )
-            .is_err(),
+            matches!(
+                resolve_toolchain("missing-pkg", None, &dir),
+                CompilerFamily::Unreadable(_)
+            ),
             "missing/unreadable PKGBUILD must not silently collapse to gcc"
         );
         let _ = std::fs::remove_dir_all(&dir);

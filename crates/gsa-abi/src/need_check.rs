@@ -34,7 +34,7 @@ pub struct NeedCheckConfig {
     pub factcache_dir: Option<PathBuf>,
     pub abi_root: PathBuf,
     pub abi_localdb: PathBuf,
-    pub exclusions: Vec<String>,
+    pub exclusions: AbiExclusions,
     pub binpkg_index: PathBuf,
 }
 
@@ -49,7 +49,7 @@ impl Default for NeedCheckConfig {
             factcache_dir: Some(PathBuf::from("/var/cache/gsa-abi-need-check")),
             abi_root: PathBuf::new(),
             abi_localdb: PathBuf::from("/var/lib/pacman"),
-            exclusions: Vec::new(),
+            exclusions: AbiExclusions::default(),
             binpkg_index: PathBuf::from("/var/lib/gsa/index/binpkg.jsonl"),
         }
     }
@@ -172,59 +172,7 @@ pub fn kernel_class(name: &str) -> bool {
     name.ends_with("-firmware")
 }
 
-/// Strip trailing `.<digits>` components (`libfoo.so.1.2` -> `libfoo.so`).
-pub fn soname_stem_trim(name: &str) -> &str {
-    let mut s = name;
-    while let Some(dot) = s.rfind('.') {
-        let tail = &s[dot + 1..];
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            s = &s[..dot];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-/// Same matcher as `AbiExclusions::covers` / `tools/abi-need-check.sh`:
-/// basename for path-style names, exact match first, then trimmed stem.
-pub fn abi_excluded(exclusions: &[String], name: &str) -> bool {
-    let target = if name.starts_with('/') {
-        basename(name)
-    } else {
-        name
-    };
-    if exclusions.iter().any(|id| id == target) {
-        return true;
-    }
-    let stem = soname_stem_trim(target);
-    if stem == target {
-        return false;
-    }
-    exclusions.iter().any(|id| id == stem)
-}
-
-/// Parse an `exclusions.conf` file (`id | ...` lines, ignoring comments/blanks).
-pub fn parse_exclusions_file(path: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((id, _)) = trimmed.split_once('|') else {
-            continue;
-        };
-        let id = id.trim_end();
-        if !id.is_empty() {
-            ids.push(id.to_string());
-        }
-    }
-    ids
-}
+use gsa_model::abi_exclusions::{soname_stem_trim, AbiExclusions};
 
 /// Detect whether the transaction behind this hook invocation is a local file
 /// install (`pacman -U` or `pacman --upgrade`) by walking `/proc/<pid>/cmdline`.
@@ -1583,7 +1531,7 @@ fn check_payload(
     host_memo: &Mutex<HashMap<(String, ElfClass), bool>>,
     world: Option<&TransactionWorld<'_>>,
 ) -> PayloadCheckResult {
-    if abi_excluded(&config.exclusions, &facts.pkgname) {
+    if config.exclusions.covers_hook(&facts.pkgname) {
         return PayloadCheckResult {
             fatal_lines: Vec::new(),
             optional_lines: Vec::new(),
@@ -1651,7 +1599,7 @@ fn check_payload(
                     false,
                 )
             };
-            if !covered && abi_excluded(&config.exclusions, needed) {
+            if !covered && config.exclusions.covers_hook(needed) {
                 continue;
             }
             if !covered {
@@ -2153,7 +2101,7 @@ fn run_drop_scan(
         let origin = rel.parent().and_then(Path::to_str).unwrap_or("");
         let mut out = Vec::new();
         for needed in info.needed {
-            if abi_excluded(&config.exclusions, &needed) {
+            if config.exclusions.covers_hook(&needed) {
                 continue;
             }
             let paths = world.search_paths(&needed, info.class, origin, info.runpath.as_deref());
@@ -2214,7 +2162,7 @@ fn run_drop_scan(
                 if surface.pkgnames.contains(&o) {
                     continue;
                 }
-                if abi_excluded(&config.exclusions, &o) {
+                if config.exclusions.covers_hook(&o) {
                     continue;
                 }
                 o
@@ -2408,11 +2356,15 @@ mod tests {
         assert_eq!(soname_stem_trim("libfoo.so.1.2"), "libfoo.so");
         assert_eq!(soname_stem_trim("libfoo.so"), "libfoo.so");
         assert_eq!(soname_stem_trim("pkg-name"), "pkg-name");
-        let excl = vec!["libcuda.so".to_string(), "special-pkg".to_string()];
-        assert!(abi_excluded(&excl, "libcuda.so.1"));
-        assert!(abi_excluded(&excl, "/usr/lib/libcuda.so.1"));
-        assert!(abi_excluded(&excl, "special-pkg"));
-        assert!(!abi_excluded(&excl, "libfoo.so.1"));
+        let excl = AbiExclusions::parse(
+            Path::new("exclusions.conf"),
+            "libcuda.so|driver library|2027-01-01\nspecial-pkg|documented gap|2027-01-01",
+        )
+        .unwrap();
+        assert!(excl.covers_hook("libcuda.so.1"));
+        assert!(excl.covers_hook("/usr/lib/libcuda.so.1"));
+        assert!(excl.covers_hook("special-pkg"));
+        assert!(!excl.covers_hook("libfoo.so.1"));
     }
 
     #[test]

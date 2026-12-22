@@ -32,79 +32,108 @@ fn unique(names: &[String]) -> Vec<&str> {
     out
 }
 
-/// Resolve `--with` names to their archives and read each one's
-/// `.PKGINFO`. A missing archive is downloaded (the run is mutating); an
-/// unreadable or absent one is a refusal, never a dropped member.
-pub fn resolve(conf: Option<&str>, names: &[String]) -> Result<Vec<WithArchive>, String> {
+/// Repository membership and the cache evidence gathered before dispatch.
+pub(crate) struct Members {
+    cache: PathBuf,
+    rows: Vec<(RepoRow, Option<PathBuf>)>,
+}
+
+pub(crate) fn lookup(conf: Option<&str>, names: &[String]) -> Result<Members, String> {
     let names = unique(names);
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Members {
+            cache: PathBuf::new(),
+            rows: Vec::new(),
+        });
     }
-    let rows = repo_rows(conf, &names)?;
+    let mut rows = repo_rows(conf, &names)?;
     let cache = cache_dir(conf);
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut missing: Vec<&RepoRow> = Vec::new();
-    for name in &names {
-        let row = rows
+    let mut members = Vec::new();
+    for name in names {
+        let index = rows
             .iter()
-            .find(|row| &row.name == name)
+            .position(|row| row.name == name)
             .ok_or_else(|| format!("'--with {name}' names no repo package"))?;
-        match find_archive(&cache, row) {
-            Some(path) => paths.push(path),
-            None => missing.push(row),
-        }
+        let row = rows.swap_remove(index);
+        let cached = find_archive(&cache, &row);
+        members.push((row, cached));
     }
-    if !missing.is_empty() {
-        let targets: Vec<String> = missing.iter().map(|row| row.name.clone()).collect();
-        download(conf, &targets)?;
-        for row in missing {
-            match find_archive(&cache, row) {
+    Ok(Members {
+        cache,
+        rows: members,
+    })
+}
+
+impl Members {
+    /// A plan only describes the lookup. A cache miss is not a plan refusal.
+    pub(crate) fn describe(&self) -> impl Iterator<Item = String> + '_ {
+        self.rows.iter().map(|(row, cached)| {
+            let state = match cached {
+                Some(path) => path.display().to_string(),
+                None => "not cached (the run downloads it)".to_string(),
+            };
+            format!(
+                "{} {} {} {state} — joins the transaction only where the ABI gate needs it",
+                row.name, row.version, row.arch
+            )
+        })
+    }
+
+    /// Only the live run downloads archives and reads their .PKGINFO.
+    fn materialize(self, conf: Option<&str>) -> Result<Vec<WithArchive>, String> {
+        let mut paths = Vec::new();
+        let mut missing = Vec::new();
+        for (row, cached) in self.rows {
+            match cached {
                 Some(path) => paths.push(path),
-                None => {
-                    return Err(format!(
+                None => missing.push(row),
+            }
+        }
+        if !missing.is_empty() {
+            let targets: Vec<String> = missing.iter().map(|row| row.name.clone()).collect();
+            download(conf, &targets)?;
+            for row in missing {
+                let path = find_archive(&self.cache, &row).ok_or_else(|| {
+                    format!(
                         "'--with {}' resolved to {} ({}) but no archive is cached under {}",
                         row.name,
                         row.version,
                         row.arch,
-                        cache.display()
-                    ))
-                }
+                        self.cache.display()
+                    )
+                })?;
+                paths.push(path);
             }
         }
+        paths.iter().map(|path| WithArchive::load(path)).collect()
     }
-    let mut archives = Vec::new();
-    for path in paths {
-        archives.push(WithArchive::load(&path)?);
-    }
-    Ok(archives)
 }
 
-/// The plan-mode answer: what each name would resolve to, NEVER downloading
-/// (`--dry-run` mutates nothing). A name that resolves to no repo package is
-/// still an error — the plan must not promise a member that does not exist.
-pub fn describe(conf: Option<&str>, names: &[String]) -> Result<Vec<String>, String> {
-    let names = unique(names);
-    if names.is_empty() {
-        return Ok(Vec::new());
+pub(crate) fn materialize_and_announce(
+    members: Members,
+    conf: Option<&str>,
+    err: &mut dyn std::io::Write,
+) -> Result<Vec<WithArchive>, String> {
+    use crate::output::{line, Line};
+
+    let archives = members.materialize(conf)?;
+    for archive in &archives {
+        let info = &archive.pkginfo;
+        let version = info.version.strip_prefix("0:").unwrap_or(&info.version);
+        let _ = writeln!(
+            err,
+            "{}",
+            line(
+                Line::Note,
+                format!(
+                    "with {} {version} {} — joins the transaction only where the ABI gate needs it",
+                    info.pkgname,
+                    archive.archive.display()
+                )
+            )
+        );
     }
-    let rows = repo_rows(conf, &names)?;
-    let cache = cache_dir(conf);
-    let mut out = Vec::new();
-    for name in &names {
-        let row = rows
-            .iter()
-            .find(|row| &row.name == name)
-            .ok_or_else(|| format!("'--with {name}' names no repo package"))?;
-        let state = match find_archive(&cache, row) {
-            Some(path) => path.display().to_string(),
-            None => "not cached (the run downloads it)".to_string(),
-        };
-        out.push(format!(
-            "{} {} {} {state} — joins the transaction only where the ABI gate needs it",
-            row.name, row.version, row.arch
-        ));
-    }
-    Ok(out)
+    Ok(archives)
 }
 
 /// The repo rows of `names` — `gsa-install`'s ONE `pacman -Si` reader, with

@@ -254,7 +254,15 @@ pub(crate) fn read_json<T: DeserializeOwned>(
         // user-sets read (`select::load_user_sets_at`), so the state-root
         // gate keeps owning that record-bearing refusal (run-record §3).
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(
+                    std::fs::symlink_metadata(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ) =>
+        {
+            return Ok(out);
+        }
         Err(e) => {
             return Err(StateError::Io(format!(
                 "cannot read state file {} ({e})",
