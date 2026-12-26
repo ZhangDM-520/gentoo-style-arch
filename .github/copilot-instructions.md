@@ -53,8 +53,5 @@ One-way crate DAG, `gsa-model` base → domain crates → `gsa-cli` root:
 Never commit or push unprompted: a green battery is evidence, not consent. PRs use `.github/pull_request_template.md` through `gh` (never the GitHub MCP service, whose checks table can be stale). Each commit carries a descriptive body — what changed, why, how validated — and ends with exactly:
 
 ```
-Assisted-by: LLM (human-reviewed)
 Signed-off-by: <the committer's configured git identity>
 ```
-
-No `Co-authored-by: Copilot`: `Assisted-by` already discloses the assistant.
