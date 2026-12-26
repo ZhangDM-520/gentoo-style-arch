@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/gsa-fetch-v2.sh — Phase-4 fetch-ahead of the NATIVE engine (`gsa`,
-# docs/gsa-contract.md §B.4 `-Sw`, §B.8 `--prefetch-ahead`/`--no-prefetch`,
+# docs/design/gsa-contract.md §B.4 `-Sw`, §B.8 `--prefetch-ahead`/`--no-prefetch`,
 # §D.1 `--fetch-job`, docs/adr/0004-prefetch-advisory.md). Everything here
 # is synthetic: `$TMPDIR` workspaces, a stub `makepkg` on PATH whose
 # `--verifysource` half is the fetch oracle and whose other half is the

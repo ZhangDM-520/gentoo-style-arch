@@ -1,7 +1,7 @@
 //! `gsa-sched` — the lane supervisor half of the native engine
-//! (`docs/gsa-contract.md` §F, §I, §K; docs/plans/plan-native-pm.md §3.1).
+//! (`docs/design/gsa-contract.md` §F, §I, §K; docs/plans/plan-native-pm.md §3.1).
 //!
-//! - [`budget`]: the `docs/portability.md` intensity formulas as data.
+//! - [`budget`]: the `docs/design/portability.md` intensity formulas as data.
 //! - [`codec`]: the typed lane-result wire (`v2 …`) with atomic publication.
 //! - [`machine`]: the dispatch state machine — build-order readiness,
 //!   core-solo / build-tools band invariants, and the failure policy

@@ -56,7 +56,7 @@ pub(crate) const ENV_INPUTS: &[(&str, &str)] = &[
 const SECTIONS: &[Section] = &[
     Section {
         head: "\
-gsa builds and installs packages from recipes. See docs/gsa-contract.md.
+gsa builds and installs packages from recipes. See docs/design/gsa-contract.md.
 
 Usage: gsa <FAMILY>[cluster] [long-modifiers] [targets…] [ranges…] [-- <pacman args…>]
 

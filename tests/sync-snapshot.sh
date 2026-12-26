@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/sync-snapshot.sh — the W5 SNAPSHOT-PIN provider of `gsa -Syu`
-# (docs/gsa-contract.md §B.4, the 2026-11-12 amendment; rule 18's
+# (docs/design/gsa-contract.md §B.4, the 2026-11-12 amendment; rule 18's
 # "never observed apart" applied to a pin and its version).
 #
 # A snapshot recipe is one whose source carries `#commit=<sha>`. The pass

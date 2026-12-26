@@ -1,5 +1,5 @@
 //! `gsa` — the native build-and-install orchestrator for the curated recipe
-//! set (`docs/gsa-contract.md`). Phase 2 executes build-only runs: it parses
+//! set (`docs/design/gsa-contract.md`). Phase 2 executes build-only runs: it parses
 //! the recipe repository natively (committed `.SRCINFO` + strict topology
 //! loading, never bash evaluation) and dispatches makepkg through the lane
 //! supervisor (`gsa-sched` + `gsa-build`).

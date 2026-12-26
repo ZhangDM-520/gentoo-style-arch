@@ -1,5 +1,8 @@
 # Build guide
 
+This guide documents operational details and implementation seams. For a
+first build, start with the [user guides](../README.md).
+
 ## Build an Arch or AUR package from source
 
 `gsa -S` looks up an explicit package in the GSA catalog or workspace,
@@ -70,8 +73,8 @@ sections — never to build. A working compiler, enough disk space, and the
 package dependencies named by the selected recipes are also required.
 
 `gsa --help` is the authoritative flag roster (contract §L: a flag absent from
-it does not exist), and `docs/gsa-contract.md` is normative where the two
-overlap. Contract §B.9 maps every retired `build-all.fish` spelling onto its
+it does not exist). The [engine contract](gsa-contract.md) defines the
+behavior of each flag. Contract §B.9 maps every retired `build-all.fish` spelling onto its
 `gsa` one — check, never remember.
 
 ## Families and selection
@@ -147,7 +150,7 @@ gsa --help
 gsa -Ma
 gsa -Sl
 gsa -S --dry-run @core
-gsa -B @git --intensity xhigh
+sudo gsa -B @git --intensity xhigh
 ```
 
 The dry run and the live build stop at the same failed planning decision
@@ -215,6 +218,13 @@ On a terminal, `gsa -S` clears its live build dashboard while pacman runs.
 Pacman's transaction output stays in terminal history, and the dashboard
 resumes below it. With `--machine` or redirected stdout, GSA captures
 pacman's output and emits its structured install events.
+
+The ABI transaction hook warns with `need-rebuild` when removal of a
+provided soname would strand an already-installed consumer. A message
+about such a consumer still allows the transaction so it can be followed
+by a rebuild against the new provider. Missing ABI requirements of an
+incoming package still block installation. See the transaction-hook
+rules in [contract §E.4](gsa-contract.md#e4-qa-gate-line).
 
 Every archive the seam decides on is ANNOUNCED, so a run always answers "did
 this touch `/usr`?" — one line per archive, naming the decision, the package,
@@ -655,8 +665,8 @@ credential" distinct from "installs are impossible":
   remaining and exits non-zero. A stopped dispatch is never reported as a
   successful build. Rerun under `sudo gsa …` or prime `sudo -v` first.
 
-`gsa -Ua` behaves the same way — it never prompts either. `sudo gsa …` is the
-option-free way to avoid credential expiry altogether.
+Run `sudo gsa -Ua` from the build user's shell. GSA uses non-interactive
+privilege escalation for this command as well.
 
 Outside a checkout, `-U` loads verified catalog metadata for split outputs and
 ABI checks, even for an explicit path. Use a pinned replay when offline.
@@ -733,7 +743,7 @@ given, the run fails early naming `--state-dir` as the remedy; there is never
 a silent fallback to a home or workspace-local directory:
 
 ```sh
-gsa -S @git --state-dir "$HOME/.local/state/gentoo-style-arch"
+sudo gsa -S @git --state-dir "$HOME/.local/state/gentoo-style-arch"
 ```
 
 Every state write passes a write-time ownership gate (contract §J.5): the
@@ -789,7 +799,7 @@ makepkg's working state is the **build user's cache**, never the recipe tree
 
 | makepkg variable | Lands at | Content |
 | --- | --- | --- |
-| `BUILDDIR` | `<build_dir>/build` | build trees (the live source tree is `<build_dir>/<pkgbase>/src`) |
+| `BUILDDIR` | `<build_dir>/build` | build trees (the live source tree is `<build_dir>/build/<pkgbase>/src`) |
 | `PKGDIR` | `<build_dir>/pkg` | staging |
 | `PKGDEST` | `<build_dir>/pkgs` | finished `.pkg.tar.zst` archives |
 
@@ -823,10 +833,9 @@ the payload minus `.BUILDINFO`; and an archive published from this engine
 advertises the build user's cache and store paths in that file. Verified by
 building one recipe under two roots and diffing the member.
 
-Sources are a separate story: `SRCDEST` stays governed by `makepkg.conf` —
-the environment `SRCDEST`, then the build user's `~/.makepkg.conf`, then
-`/etc/makepkg.conf` — and the engine resolves through that chain rather than
-re-inventing it.
+Set the source cache with `srcdest` in `gsa.conf`. It defaults to the build
+user's `~/.gsa-src`. GSA sets makepkg's `SRCDEST` to the resolved path for both
+build and source-verification runs.
 
 ## Shell completion
 
@@ -873,15 +882,15 @@ reads, the `GSA_*` inputs it reads, the inherited environment that silently
 changes its behaviour, and what it exports. `gsa --help` is the authoritative
 input roster — check it (or grep `crates/` for a variable name) rather than
 counting names. Planning defaults and the intensity formulas live in
-`docs/portability.md`.
+[portability](portability.md#parallelism).
 
 **Configuration directories** (contract §B.11): the engine auto-reads
 `/etc/gsa/` (baseline, shipped by `gsa-pm`) then `~/.config/gsa/` (user
 clone) — user wins, per file. Each holds `gsa.conf` (the engine's keys) and
 the per-compiler makepkg bodies `gcc-makepkg.conf` / `clang-makepkg.conf`.
-The keys are `project`, `build_dir`, `state_dir`,
-`srcdest`, `extra_cflags`, `extra_ldflags`; `~` expands to the build user's home (`SUDO_UID`'s home under
-`sudo`). An unknown key or malformed line is an error naming file:line and
+The keys are `project`, `recipe_manifest_url`, `build_dir`, `state_dir`,
+`srcdest`, `extra_cflags` and `extra_ldflags`. `~` expands to the build user's
+home (`SUDO_UID`'s home under `sudo`). An unknown key or malformed line is an error naming file:line and
 key — never a silent default. `GSA_CONF` replaces the `gsa.conf` layers with
 one file; `GSA_CONF_DIR` replaces the whole directory resolution with one
 directory. Missing files are legal at every rung: the engine's built-in
@@ -967,9 +976,8 @@ the three planning defaults):
   engine owns the source cache through the `srcdest` gsa.conf key (built-in
   `~/.gsa-src`), and no environment rung exists since the config rework.
 - `GSA_TARGET_CPU` — the engine does **not** consume it: it reaches recipes
-  through the inherited environment (CPU tuning; the host `makepkg.conf`
-  applies when unset), and a continuation warns about it via `env-required:`
-  rather than mirroring it (contract §H.2).
+  through the inherited environment for recipe-specific CPU tuning. A
+  continuation lists it under `env-required:` (contract §H.2).
 - `GSA_VCS_SKIP_TOLERANCE` — how many upstream commits a recorded baseline may
   trail a moving Git ref before `--skip` refuses to waive the rebuild. The
   `--vcs-skip-tolerance` flag overrides this value and rejects
@@ -983,8 +991,6 @@ configuration:
   neither the build-dir question nor the `@app` menu is asked, even when the
   runner allocated a pty (`docker -t`, `ssh -t`, GitLab's `script`). Without
   it such a runner blocked forever on a question nothing could answer.
-- `SRCDEST` — makepkg's source-mirror root; the version-sync path consults it
-  when locating declared sources.
 - `TMPDIR` — scratch root for version-sync and toolchain-probe work; version
   sync refuses a `TMPDIR` inside the repository.
 - `MAKEFLAGS` / `NINJAFLAGS` — forwarded into build lanes; the engine strips
@@ -1025,7 +1031,7 @@ plan and the run summary — paints its states through one seam
 ```sh
 gsa -Q                    # a TTY: colour, and one aligned table
 gsa -Q | less             # a pipe: the machine rows, byte-identical, no escapes
-gsa -Q --color=never      # a TTY, plain: byte-identical to the piped text
+gsa -Q --color=never      # a TTY: the aligned table without colour
 gsa -Q --color=always     # ask for the human rendering and colour, even into a pager
 NO_COLOR=1 gsa -Q         # the standard opt-out, same as --color=never
 ```
@@ -1036,13 +1042,13 @@ floor 8) so a value shares the label's line, and the dashboard re-probes the
 width on every redraw — a mid-run resize is followed, not frozen at run
 start.
 
-The ladder, first match wins: `--machine` → the machine vocabulary, no
-colour, ever; `--color=never` → the terminal's own choice, plain; `always`
-→ the human rendering WITH colour, even through a pipe (`gsa -Q
---color=always | less -R`); `auto` (the default) → human on a terminal whose
-`TERM` is not `dumb`, with `NO_COLOR` unset or empty, machine everywhere
-else. `--color` is presentation only: it never appears in a continuation's
-`command:` (it is named in `not-mirrored:`) and it changes no decision.
+`--machine` always uses machine rows without colour. Otherwise, GSA defaults
+to human output on a terminal and machine output through a pipe.
+`--color=never` suppresses colours in the selected mode. `--color=always`
+selects human output with colour, including through a pipe
+(`gsa -Q --color=always | less -R`). With `--color=auto`, colour needs
+a capable `TERM` and an unset or empty `NO_COLOR`. Continuations report
+`--color` under `not-mirrored:`.
 
 GSA uses `::` for steps, `==>` when it needs input, and `-->` for
 informational notes and recovery hints. Warnings are bold yellow and errors
@@ -1178,7 +1184,7 @@ post-mortem forensics (a long build, a machine that stalls), put them
 somewhere durable first:
 
 ```sh
-gsa -S @core --state-dir "$HOME/.local/state/gentoo-style-arch"
+sudo gsa -S @core --state-dir "$HOME/.local/state/gentoo-style-arch"
 ```
 
 ### `another gsa run holds …/run.lock` — the run lock is busy
@@ -1188,7 +1194,7 @@ gsa -S @core --state-dir "$HOME/.local/state/gentoo-style-arch"
 it, and — when nothing live does — the exact command that clears it:
 
 ```
-gsa: another gsa run holds /var/lib/gsa/locks/run.lock (a second run over the
+error: another gsa run holds /var/lib/gsa/locks/run.lock (a second run over the
 same state root is refused); holder pid 1234 is a live gsa run; to clear it:
 let the run holding it finish; if pid 1234 is wedged, stop it and re-run
 ```
@@ -1285,7 +1291,7 @@ hooks still try to add that glob literally. The project carries a patched
 `mkinitcpio` recipe that skips absent optional definitions:
 
 ```sh
-gsa -S --leaf mkinitcpio
+sudo gsa -S --leaf mkinitcpio
 sudo mkinitcpio -P
 ```
 
@@ -1300,8 +1306,8 @@ package must not contain that instrumentation. If an older `glib2-git` or
 before removing the residual tree:
 
 ```sh
-gsa -S --leaf glib2-git
-gsa -S --leaf cairo-git
+sudo gsa -S --leaf glib2-git
+sudo gsa -S --leaf cairo-git
 readelf -sW /usr/lib/libglib-2.0.so.0 | grep -E '__gcov_|__llvm_profile'
 strings -a /usr/lib/libglib-2.0.so.0 | grep -cE '/[^[:space:]]*\.gcda'
 ```

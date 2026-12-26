@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/toolchain-remediation.sh — the 2026-10-02 owner rule on the NATIVE
-# engine (`gsa`, docs/gsa-contract.md §G.1/§H/§I): a failing toolchain sanity
+# engine (`gsa`, docs/design/gsa-contract.md §G.1/§H/§I): a failing toolchain sanity
 # probe (the llvm-snapshot ABI-skew guard, 2026-09-25 incident) no longer
 # aborts the dispatch — the engine FORCE-BUILDS the at-risk chain to
 # reconcile it and refuses only if that remediation build fails too. The

@@ -1,14 +1,12 @@
 # Contributing to the engine
 
-This repository holds `gsa`, the build engine. The recipe set it builds —
-`PKGBUILD` files, topology, recipe policy and the recipe battery — lives in
-[`ZhangDM-520/gsa-recipe`](https://github.com/ZhangDM-520/gsa-recipe); its
-`CONTRIBUTING.md` is the checklist for recipe changes, and nothing about
-`packages/` or `config/` is authoritative here.
+This repository holds the `gsa` engine. See [Scope](SCOPE.md) for the
+engine and recipe boundaries, and follow the [Code of conduct](CODE_OF_CONDUCT.md)
+when participating in the project.
 
 ## What an engine change looks like
 
-- **Start from the contract.** `docs/gsa-contract.md` is authoritative: the
+- **Start from the [engine contract](docs/design/gsa-contract.md).** It defines the
   action-pass grammar (§B), selection (§C), the hidden seams (§D), the decision
   rows and rc contract (§E), outcome vocabularies (§F), exit codes (§G), the
   `format: 2` run record (§H), failure policy (§I), state layout (§J),
@@ -37,7 +35,10 @@ This repository holds `gsa`, the build engine. The recipe set it builds —
 
 ## Validation
 
-Before submitting an engine change:
+Run the relevant checks below before submitting. For documentation changes,
+check links and anchors and verify command examples against the owning CLI
+or implementation. Before submitting an engine behavior change, use the
+full local validation block.
 
 ```sh
 tools/fmt.sh                                 # rustfmt check
@@ -49,10 +50,9 @@ GSA_RECIPE_CHECKOUT=~/Projects/gsa-recipe \
 gsa -Ma                                      # audit lints are report-only; read the report
 ```
 
-- **There is no CI: this block is the gate, and the maintainer runs it.** A
-  submission that has not run it locally has not been validated — say which
-  items you ran, and report any deviation (a `GSA_TEST_GSA_BIN` run, a missing
-  recipe checkout) rather than presenting it as a full pass.
+- **The maintainer runs this block locally as the engine gate.** Report which
+  checks ran and any deviations, including a `GSA_TEST_GSA_BIN` run or a missing
+  recipe checkout.
 - **Formatting is gated.** Use `tools/fmt.sh` (`--write` to apply): `cargo fmt`
   shells out to `cargo-fmt`. The script calls `rustfmt` directly so the check
   also works on nightly toolchains where the wrapper fails at startup.
@@ -93,25 +93,14 @@ tools/perf/stub-run.sh --packages 32         # scheduler wall time, no compiler
 
 ## Committing
 
-Never commit or push unprompted: a green battery is evidence, not consent.
-PR comments go through `gh` only (never the GitHub MCP service, whose checks
-table can be stale) and never before the validation block above is green on
-the maintainer's machine.
-Each commit carries a descriptive body — what changed, why, and how it was
-validated — and ends with exactly these two trailers, in this order:
+Describe what changed, why it changed, and how you validated it. Sign off
+the commit with `git commit -s` and your configured Git identity.
 
 ```
-Assisted-by: LLM (human-reviewed)
-Signed-off-by: <the committer's configured git identity>
+Signed-off-by: <the committer's configured Git identity>
 ```
 
-`Assisted-by` discloses that an LLM drafted the change and that a human
-reviewed it before it landed; it is not a claim about who is responsible.
-`Signed-off-by` names the person who takes that responsibility, and must match
-`git config user.name` / `user.email` for the commit rather than a hardcoded
-value, so the policy holds for any contributor. Do not add a
-`Co-authored-by: Copilot` line: the assistant is disclosed by `Assisted-by`,
-and a second assistant trailer duplicates one fact.
+Use the repository's pull request template when submitting changes.
 
 ## Trust and privilege
 
@@ -122,9 +111,9 @@ or a filesystem write.
 
 ## Documentation
 
-The action history lives in the maintainer's private warehouse: one dense dated
-line per action, with the detail in the action export, not in the line.
-`AGENTS.md` holds the rules and pitfalls — update it when an operational
-contract changes, and record the incident that justified a new rule in the same
-warehouse entry. `docs/gsa-contract.md` changes are amendments: they are dated,
-and the rule they encode is named.
+Place operator instructions in the [user guide](docs/README.md) and
+engine design and development notes under [`docs/design/`](docs/design/README.md).
+Update the guide that teaches a changed command alongside the code. Changes
+to the [engine contract](docs/design/gsa-contract.md) are dated amendments
+that name the rule they encode. Keep the rule and pitfall index in
+[`AGENTS.md`](AGENTS.md) aligned with changes to the operational contract.

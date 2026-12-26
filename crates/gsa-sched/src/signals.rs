@@ -9,7 +9,7 @@
 //!
 //! The grace window is the fish engine's `_LANE_STOP_GRACE_S` seam carried
 //! over unchanged: an unadvertised, non-roster override (`_GSA_STOP_GRACE_S`)
-//! with a 30 s default — `docs/gsa-contract.md` §K.3 states the window but
+//! with a 30 s default — `docs/design/gsa-contract.md` §K.3 states the window but
 //! names no knob (fixture gap G5), and fixtures must be able to tune it
 //! without inventing an engine-side `GSA_*` input.
 

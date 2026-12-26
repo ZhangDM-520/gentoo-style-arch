@@ -84,7 +84,7 @@ VCSCLIENTS=('bzr::breezy'
 ///
 /// `-march=native`/`-mtune=native` rather than a pinned `znver5`: identical
 /// codegen on this host, but a body that does not silently mis-tune a reader's
-/// machine (docs/portability.md). `-fipa-pta` and `-fprefetch-loop-arrays` are
+/// machine (docs/design/portability.md). `-fipa-pta` and `-fprefetch-loop-arrays` are
 /// off at `-O3` and are the two passes 133 recipes used to append by hand;
 /// clang rejects the first and ignores the second, which is exactly why they
 /// live in THIS body and not in [`UNIVERSAL`]. `-fira-hoist-pressure` and
@@ -205,7 +205,7 @@ mod tests {
     fn no_body_pins_one_machines_isa() {
         // `-march=native` keeps today's codegen (znver5 here) while a reader's
         // machine is tuned for itself; a literal target in a shipped body is
-        // exactly the promise docs/portability.md makes.
+        // exactly the promise docs/design/portability.md makes.
         for body in [UNIVERSAL, GCC, CLANG] {
             assert!(!body.contains("znver"), "{body}");
             assert!(!body.contains("march=x86-64"), "{body}");

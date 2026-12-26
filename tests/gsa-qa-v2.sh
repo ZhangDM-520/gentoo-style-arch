@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/gsa-qa-v2.sh — the QA check REGISTRY of the native engine (`gsa`,
-# docs/gsa-contract.md §D.1 `--qa-check` / §E.4 QA gate line / §G rc
+# docs/design/gsa-contract.md §D.1 `--qa-check` / §E.4 QA gate line / §G rc
 # classes). Everything here is synthetic: $TMPDIR workspaces, fabricated
 # pacman local databases, and stub `makepkg`/`sudo`/`pacman`/`pacman-conf`
 # executables — no transaction ever reaches the host. Expectations are

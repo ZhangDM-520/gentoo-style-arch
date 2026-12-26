@@ -3864,7 +3864,7 @@ function install_execute -a log_file sink n_extra
                     install_emit "$sink" "$log_file" error (basename "$fields[3]")": profile-instrumented payload — "$fields[4]
                 case pgo-instrumented
                     install_emit "$sink" "$log_file" error "refusing to install "(basename "$fields[3]")": a phase-1 PGO binary is packaged, so libgcov would recreate its build tree on every run"
-                    install_emit "$sink" "$log_file" error "rebuild the recipe so phase 2 really replaces the profiled flags (docs/build-guide.md: PGO)"
+                    install_emit "$sink" "$log_file" error "rebuild the recipe so phase 2 really replaces the profiled flags (docs/design/build-guide.md: PGO)"
                 case abi-soname
                     if test "$fields[7]" = "-"
                         install_emit "$sink" "$log_file" error (basename "$fields[3]")": soname provide "$fields[5]" (installed "$fields[6]") disappears in this build — its surface consumers are not in this transaction"
@@ -8055,7 +8055,7 @@ function usage
     echo "                    Moved sources are checked against published provider sums;"
     echo "                    missing GitHub digests are labelled fetch-only. Provider"
     echo "                    outages defer, while checksum mismatches stop the run and"
-    echo "                    restore PKGBUILD. See docs/build-guide.md."
+    echo "                    restore PKGBUILD. See docs/design/build-guide.md."
     echo "  --lanes N|auto     Run N makepkg lanes, or choose from CPU/RAM (default "(string join '' -- "$_DEFAULT_LANES")"). Interactive"
     echo "                    terminals get a compact dashboard with active log tails;"
     echo "                    pipes use plain output. Packages start as soon as deps are installed;"

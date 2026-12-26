@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/gsa-sched-v2.sh — Phase-2 scheduler semantics of the NATIVE engine
-# (`gsa`, docs/gsa-contract.md §D/§F/§G/§H/§I/§K). Everything here is
+# (`gsa`, docs/design/gsa-contract.md §D/§F/§G/§H/§I/§K). Everything here is
 # synthetic: $TMPDIR workspaces with stub `makepkg` executables, no package
 # is built, no pacman transaction runs, nothing outside the fixture tree is
 # written. Expectations are DERIVED from the topology the fixture wrote and

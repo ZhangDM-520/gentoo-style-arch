@@ -73,7 +73,7 @@ fn fit(text: &str, width: usize) -> String {
 /// The terminal width, floored at 20: the ONE probe in `style` (stdout's
 /// tty, never fd 0 — a redirected stdin lost the real size) with the
 /// dashboard's 80-column fallback. Probed once per view (a mid-run resize
-/// refits on the next run; recorded deviation in docs/gsa-contract.md §L).
+/// refits on the next run; recorded deviation in docs/design/gsa-contract.md §L).
 pub(crate) fn terminal_width() -> usize {
     crate::style::terminal_width().unwrap_or(80).max(20)
 }

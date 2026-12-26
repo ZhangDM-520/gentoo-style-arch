@@ -1,5 +1,5 @@
 //! Integration tests for `gsa_recipe::sync` — the `gsa -Sy` version-sync and
-//! RULE-18 checksum-anchoring machinery (`docs/gsa-contract.md` §B.4).
+//! RULE-18 checksum-anchoring machinery (`docs/design/gsa-contract.md` §B.4).
 //!
 //! Every external tool (`pacman`, `curl`, `git`, `bash`, `updpkgsums`,
 //! `makepkg`, `vercmp`, `nvchecker`) is a PATH stub in the test scratch

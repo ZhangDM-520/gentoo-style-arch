@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/gsa-state-v2.sh — the side-car state database of the NATIVE engine
-# (`gsa`, docs/gsa-contract.md §J/§H.1/§B.3/§D.1/§G). Everything here is
+# (`gsa`, docs/design/gsa-contract.md §J/§H.1/§B.3/§D.1/§G). Everything here is
 # synthetic: $TMPDIR workspaces, stub `makepkg`/`sudo`/`pacman` executables,
 # and a `--state-dir` override per section — the real `/var/lib/gsa` is
 # never read or written (asserted in section f and again at fixture end).

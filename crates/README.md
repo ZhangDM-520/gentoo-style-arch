@@ -1,23 +1,26 @@
-# crates/ — the native `gsa` engine
+# The `gsa` Rust workspace
 
-Workspace of the native package manager (`docs/gsa-contract.md`). Phase 1 is
-the read-only core: the engine parses the recipe repository natively —
-committed `.SRCINFO` plus a strict read-only `PKGBUILD` scan fallback, and the
-strictly loaded `config/` topology — and answers queries and build-order
-plans. It never evaluates recipe shell and never touches pacman's database.
+The workspace builds one binary, `gsa`. Use the
+[architecture guide](../docs/design/architecture.md) for dependency boundaries
+and scheduler invariants, and the [engine contract](../docs/design/gsa-contract.md)
+for the CLI, install decisions, and record formats.
 
 | Crate | Responsibility |
 | --- | --- |
-| `gsa-model` | Core types: `RecipeId`, `TopologyRecord`, groups/tags, lane outcomes, plan/outcome rows, the run record and its `format: 2` machine rendering (§H) |
-| `gsa-topo` | Strict loaders for `gsa.toml`, `build-defaults.conf`, `abi-exclusions.conf`, user sets — one malformed record breaks every command, naming the offender and its line |
-| `gsa-recipe` | Committed `.SRCINFO` parser + in-memory cache, strict read-only `PKGBUILD` scan fallback, source classification |
-| `gsa-graph` | Consumer expansion (reverse build-order closure), one canonical topological sort with cycle refusal, coupled-batch and `app-cluster` grouping |
-| `gsa-cli` | The `gsa` binary: hand-rolled action-pass argv grammar (§B), selection semantics (§C), the read-only command surface and its renderings |
+| `gsa-model` | Shared domain types, configuration resolution, build layout, and the run record |
+| `gsa-topo` | Recipe-local topology, build defaults, and user-set loading |
+| `gsa-recipe` | Recipe metadata, source classification, version evidence, source preparation, and toolchain identity |
+| `gsa-graph` | Selection expansion, canonical build order, and coupled batches |
+| `gsa-abi` | Installed ELF view, ABI subscriptions, rebuild waves, and compatibility checks |
+| `gsa-sched` | Lane supervision, resource budgets, dispatch, and signal handling |
+| `gsa-build` | makepkg invocation, lane workspaces, and build cache operations |
+| `gsa-install` | Install decision rows, pacman transactions, and IgnorePkg registration |
+| `gsa-fetch` | Source verification and fetch-ahead |
+| `gsa-state` | Package archive index, run history, and other engine state |
+| `gsa-qa` | QA check registry and finding types |
+| `gsa-maint` | Maintenance, audit, doctor, and repair operations |
+| `gsa-cli` | Binary entry point, argument parsing, command orchestration, completion, and terminal output |
 
-Beyond the read-only core the workspace holds the build and install domain
-(`gsa-sched`, `gsa-build`, `gsa-install`, `gsa-fetch`), side-car state and the
-maintenance surface (`gsa-state`, `gsa-qa`, `gsa-maint`), and the ABI view
-(`gsa-abi`); `docs/architecture.md` owns the split.
-
-Build and check: `cargo build`, `cargo test`, `cargo fmt --check`.
-Run: `./target/release/gsa --help`.
+From the repository root, use `cargo build --release` and
+`./target/release/gsa --help`. See [Contributing](../CONTRIBUTING.md#validation)
+for the local validation commands and fixture requirements.

@@ -1,5 +1,5 @@
 //! Freshness gates for the `--skip` / `--skip-built` resume idiom
-//! (`docs/gsa-contract.md` §B.8, `docs/build-guide.md` "Skip and resume").
+//! (`docs/design/gsa-contract.md` §B.8, `docs/design/build-guide.md` "Skip and resume").
 //!
 //! Local part: complete output set (every expected archive present,
 //! `pacman -Qp`-readable, manifest-v2 sha256+size identity match) plus the

@@ -298,7 +298,7 @@ PYTHON
     [[ $FIXTURE_OUTPUT != *'--complete'* ]] ||
         fail "6: --help names a hidden seam: $FIXTURE_OUTPUT"
     for seam in '--complete' '--print-completion' '--seam-roster'; do
-        grep -Fq -- "\`$seam" "$repo/docs/gsa-contract.md" ||
+        grep -Fq -- "\`$seam" "$repo/docs/design/gsa-contract.md" ||
             fail "6: the contract does not own $seam (§D.1)"
     done
     # `--seam-roster` publishes TEXT_SEAMS, which gsa-pm's packaging battery
@@ -312,9 +312,9 @@ PYTHON
         fail "6: --seam-roster omits --print-completion: $FIXTURE_OUTPUT"
     [[ $FIXTURE_OUTPUT != *'--seam-roster'* ]] ||
         fail "6: --seam-roster names itself (it would owe a shipped file)"
-    grep -Fq -- '--seam-roster' "$repo/docs/gsa-contract.md" ||
+    grep -Fq -- '--seam-roster' "$repo/docs/design/gsa-contract.md" ||
         fail "6: the contract does not own --seam-roster (§D.1)"
-    grep -Fq 'fail-soft' "$repo/docs/gsa-contract.md" ||
+    grep -Fq 'fail-soft' "$repo/docs/design/gsa-contract.md" ||
         fail "6: the contract does not state the fail-soft exception"
     printf '6: the seam is hidden but contractual\n'
 )

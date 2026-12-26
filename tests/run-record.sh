@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # The run record — the machine block's contract, `format: 2`
-# (docs/gsa-contract.md §H), driven through the NATIVE engine (`gsa`).
+# (docs/design/gsa-contract.md §H), driven through the NATIVE engine (`gsa`).
 # Everything is synthetic: $TMPDIR workspaces with stub `makepkg`
 # executables, no package is built, no pacman transaction runs.
 #

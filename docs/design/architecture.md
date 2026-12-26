@@ -57,19 +57,17 @@ schema version the engine must understand before it may read the store at all
 read. `config/abi-exclusions.conf` holds the reviewed ABI-exclusion rows the
 audit reads.
 
-The strict loader resolves every record — map, graph and a complete
-topological sort — on EVERY invocation, and one malformed record (or cycle)
-breaks every command, naming the offender and its line. Tooling reads the
-resolved records through `gsa -Qt`; nothing parses `config/` directly. The
-file is declarative so maintainers can review graph changes without reading
-scheduler implementation.
+Topology-backed commands validate the complete graph. A malformed record
+or cycle fails that command with a diagnostic. Queries that only inspect
+the installed database or an archive can run before a catalog is loaded.
+Tooling that needs the resolved graph reads it through `gsa -Qt`.
 
 ## 2. The `gsa` engine
 
 The engine is the Rust workspace under `crates/`, shipped as one binary, `gsa`
 (installed as `/usr/bin/gsa` by the `gsa-pm` recipe, which lives in the recipe
 repository because it is a recipe); it has been the engine of record since the
-2026-10-14 Phase 5 cutover. `docs/gsa-contract.md`
+2026-10-14 Phase 5 cutover. The [engine contract](gsa-contract.md)
 is the authoritative interface contract: where this document and the contract
 disagree, the contract wins.
 
@@ -90,7 +88,7 @@ disagree, the contract wins.
   wave uses the broader live installed-package and link view (§E.3).
   Both views derive from `gsa-cli::world::InstalledWorld`.
 - `gsa-sched` — the lane supervisor: intensity budgets
-  (`docs/portability.md` formulas as data), the typed lane-result codec, the
+  ([portability formulas](portability.md#formulas) as data), the typed lane-result codec, the
   dispatch state machine (core-solo, the `build-tools` band, the failure
   policy), signal handling, the run lock and orphan sweeps. Machine projects
   one settled row for the supervisor event and final record. The supervisor
@@ -136,7 +134,8 @@ These are part of the maintainer contract, not implementation details:
   computed ABI wave (§E.3) is diagnostic under it: the `abi-wave` rows
   render, no member joins the plan and none refuses.
 - The `-S` family installs each package before its consumers compile.
-- `core` packages run alone with a separate memory-aware job budget.
+- `core` packages run alone. Dispatch assigns workers using per-package
+  history when available or configured memory baselines otherwise.
 - **Cone-stop is the default failure policy**: a failed package parks its
   transitive consumer cone (`parked waits-on-failed` rows) while dispatch
   continues outside the cone, in-flight lanes drain and their rows stand, and
@@ -156,8 +155,8 @@ These are part of the maintainer contract, not implementation details:
   continuation, then exits **130**
   (`gsa-sched`'s handler: one `SIGTERM` per child process group, a shared
   grace window, then `SIGKILL` for survivors).
-- Resource budgets are host-derived (intensity profiles); never predict a
-  plan — the `parallelism:` line the run prints is the truth.
+- Intensity scales host-derived resource budgets. Startup output reports
+  baseline estimates. Lane-start events report the actual worker assignments.
 
 ### Deep seams in plain terms
 
@@ -177,7 +176,7 @@ view of it — the drift class the house style exists to prevent.
   (`format: 2`) — plan rows, one outcome row per package, and the
   continuation — is computed once and rendered three ways: the interactive
   dashboard (live), the prose summary, and a machine-readable block on
-  stdout in machine mode between `--- run record begin ---` and
+  stdout for dry runs and in machine mode between `--- run record begin ---` and
   `--- run record end ---`. One seam with three renderings means no drift
   between what a human sees and what a script parses. The record is also
   persisted to the side-car run history (`gsa-state`; `gsa -Mh`) — storage
@@ -230,8 +229,9 @@ migration utility. State overrides never select a recipe source.
 **makepkg state** — build trees, staging, and finished package archives —
 lands in the **build user's cache**, never beside the recipe (the W4a
 relocation): the engine passes `BUILDDIR`/`PKGDIR`/`PKGDEST` at
-`<build_dir>/build|pkg|pkgs`, where `build_dir` resolves as `GSA_BUILD_DIR`
-beats `gsa.conf` `build_dir` beats `<build-user-home>/.cache/gsa`. `SRCDEST`
+`<build_dir>/build|pkg|pkgs`. The run's `--build-dir` or prompt answer takes
+precedence over `GSA_BUILD_DIR`, then the `gsa.conf` `build_dir` key, then
+`<build-user-home>/.cache/gsa`. `SRCDEST`
 is engine-owned since the config rework (contract §B.11): the `srcdest` key,
 built-in `~/.gsa-src`, no environment rung and no makepkg.conf rung. Each
 lane's makepkg is handed a generated `--config` composite

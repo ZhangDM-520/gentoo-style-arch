@@ -1,12 +1,12 @@
 # gentoo-style-arch
 
 `gsa`, the native Rust engine (workspace `crates/`; interface contract in
-`docs/gsa-contract.md`) that builds and installs a curated Arch Linux package
+`docs/design/gsa-contract.md`) that builds and installs a curated Arch Linux package
 set. The set itself — recipes and declarative topology — lives in its own
 repository (`ZhangDM-520/gsa-recipe`), which keeps the same glossary for its
 readers; the terms below are the data model this engine implements, so they
 appear in code, the contract and the run record. Implementation lives in
-`docs/architecture.md`, history in the maintainer's private warehouse, rules in
+`docs/design/architecture.md`, history in the maintainer's private warehouse, rules in
 `AGENTS.md`.
 
 ## Language

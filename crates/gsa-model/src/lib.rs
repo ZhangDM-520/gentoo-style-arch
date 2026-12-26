@@ -1,4 +1,4 @@
-//! Core types of the native `gsa` engine (`docs/gsa-contract.md`).
+//! Core types of the native `gsa` engine (`docs/design/gsa-contract.md`).
 //!
 //! `gsa-model` owns the typed vocabulary every other crate shares: recipe
 //! identity, topology records, and the run record (`format: 2`, contract §H)
@@ -112,7 +112,7 @@ impl AsRef<str> for RecipeId {
 // ---------------------------------------------------------------------------
 
 /// A scheduling class. Membership is stated by the topology record only and
-/// never inferred from directory names (`docs/architecture.md`).
+/// never inferred from directory names (`docs/design/architecture.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Group {
     Git,

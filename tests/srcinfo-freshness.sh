@@ -13,7 +13,7 @@ set -euo pipefail
 # simply never re-run when the version was bumped.
 #
 # The recipe list comes from `gsa -Qt`, the engine's topology data channel
-# (docs/gsa-contract.md §B.3: one resolved record per package,
+# (docs/design/gsa-contract.md §B.3: one resolved record per package,
 # id|path|groups|edges|tags), which resolves the recipe manifests — the only
 # place that binds a package id to a recipe path — so a new recipe is covered
 # without touching this file. Read-only: each recipe is generated into

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # app group + TTY multi-select prompt fixture — FULLY FLIPPED to the native
-# engine (`gsa`, docs/gsa-contract.md §B.4/§B.5/§C/§C.4/§G.1/§H.2): the
+# engine (`gsa`, docs/design/gsa-contract.md §B.4/§B.5/§C/§C.4/§G.1/§H.2): the
 # loader/selection sections (`gsa 1`-`gsa 7`) and the PTY multi-select prompt
 # sections (5-12) all run through the engine — the §C.4 prompt landed in
 # crates/gsa-cli (prompt.rs + select.rs's build_selection_for_build) and the

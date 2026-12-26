@@ -3,14 +3,14 @@ set -euo pipefail
 
 # tests/toolchain-drift.sh — the GCC build-identity drift gate
 # (crates/gsa-recipe/src/toolchain.rs: gcc_identity/check_identity/write_marker/
-# clean_targets, docs/gsa-contract.md §J.1), driven through the NATIVE engine
+# clean_targets, docs/design/gsa-contract.md §J.1), driven through the NATIVE engine
 # (`gsa -B`). Synthetic $TMPDIR workspaces with stub `gcc`/`makepkg`/`pacman`:
 # no package is built, no pacman transaction runs, nothing outside the fixture
 # tree is written and no host toolchain is touched — the rustc sanity probe is
 # kept off the host by the pacman stub answering "rust-git absent"
 # (`pacman -Q …` → 1), so the probe skips before it ever resolves `rustc`.
 #
-# The gate contract pinned here (docs/build-guide.md "Skip and resume"):
+# The gate contract pinned here (docs/design/build-guide.md "Skip and resume"):
 #   * per-recipe marker `<state-dir>/toolchains/<id>`; missing or changed ⇒
 #     ONE-TIME CLEAN (recipe `src/`, `pkg/`, `build/` trees + built archives +
 #     `*.gsa-vcs-revisions` VCS baselines) and rebuild EVEN under --skip, with

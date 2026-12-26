@@ -5,7 +5,7 @@ set -euo pipefail
 # library that the staged engine migration introduces (docs/gsa-fixture-
 # migration.md). Pinned here:
 #   1. the golden `format: 2` block (the annotated example of
-#      docs/gsa-contract.md §H.4 with its `<-` comments stripped) parses
+#      docs/design/gsa-contract.md §H.4 with its `<-` comments stripped) parses
 #      STRICTLY: every scalar, plan row, outcome row (incl. `parked` with
 #      `- -`), and continuation line extracts correctly, and the derived
 #      resume set agrees with the `remaining:` continuation line.
@@ -38,7 +38,7 @@ fail() {
     exit 1
 }
 
-# The golden format: 2 block: docs/gsa-contract.md §H.4's annotated example,
+# The golden format: 2 block: docs/design/gsa-contract.md §H.4's annotated example,
 # comments removed. It is the parser fixture §L.2 requires a grammar change to
 # update in the same change.
 cat >"$fixture/golden.txt" <<'EOF'

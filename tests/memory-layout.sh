@@ -20,7 +20,7 @@ set -euo pipefail
 # The agent-era doc class is retired with it (2026-11-18): `docs/plans/`, the
 # ADRs, the fixture inventory and the review/audit records were agent-produced
 # design and campaign records, and git history is their archive. `crates/` and
-# `docs/gsa-contract.md` still cite them by path and section — those citations
+# `docs/design/gsa-contract.md` still cite them by path and section — those citations
 # are provenance, so they stay and resolve through `git show <commit>:<path>`
 # rather than a re-created file.
 #

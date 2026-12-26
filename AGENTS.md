@@ -2,7 +2,7 @@
 
 `gsa` builds and installs a curated Arch Linux package set: it reads a declarative topology, resolves the build order, builds each package and installs it before its consumers compile, and keeps the run accountable as one `format: 2` record. This repository is the **engine only** — a thirteen-crate Rust workspace producing `/usr/bin/gsa`, a `$TMPDIR` fixture battery, diagnostics, and the contract and operating docs. `packages/`, `config/` and recipe policy live in `ZhangDM-520/gsa-recipe`, whose `gsa-pm` recipe packages this binary.
 
-Operational detail stays where it belongs and is not restated here: build, test, lint and dev-smoke commands, the crate map, seam conventions and hazards are `.github/copilot-instructions.md`; the validation block and commit policy are `CONTRIBUTING.md`; the trust and privilege model is `SECURITY.md`; the domain vocabulary is `CONTEXT.md`; the authoritative interface is `docs/gsa-contract.md`; the crate split and scheduler invariants are `docs/architecture.md`.
+Operational detail stays where it belongs and is not restated here: developer workflow and seam conventions are in `docs/design/development.md`; the validation block and commit policy are `CONTRIBUTING.md`; the trust and privilege model is `SECURITY.md`; the domain vocabulary is `CONTEXT.md`; the authoritative interface is `docs/design/gsa-contract.md`; the crate split and scheduler invariants are `docs/design/architecture.md`.
 
 ## Mental model
 
@@ -13,7 +13,7 @@ Operational detail stays where it belongs and is not restated here: build, test,
 
 ## How to work here
 
-1. Read the document the task touches before editing it: `docs/gsa-contract.md` first (**authoritative — it wins over every other document, including this one**), then `docs/architecture.md`, `docs/build-guide.md` or `docs/portability.md` as the area demands.
+1. Read the document the task touches before editing it: `docs/design/gsa-contract.md` first (**authoritative — it wins over every other document, including this one**), then `docs/design/architecture.md`, `docs/design/build-guide.md` or `docs/design/portability.md` as the area demands.
 2. Reproduce the defect before fixing it. Judge by artifacts and read output, never by exit codes; falsify every new check red-first, and never weaken an assertion to reach green.
 3. Verify with the narrowest command that covers the change, then the `CONTRIBUTING.md` block. There is no CI: that block is the gate, and a deviation (`GSA_TEST_GSA_BIN`, a missing recipe checkout) is reported, never presented as a full pass.
 4. Change hygiene: surgical edits; a behaviour change ships its fixture and its dead-code removal in the same pass, and unrelated pre-existing defects stay out of the commit.

@@ -1,5 +1,5 @@
 //! `gsa-abi` — the ABI subsystem of the native `gsa` engine
-//! (`docs/gsa-contract.md` §B.3/§E/§I/§J; `docs/plans/plan-native-pm.md` §4;
+//! (`docs/design/gsa-contract.md` §B.3/§E/§I/§J; `docs/plans/plan-native-pm.md` §4;
 //! `docs/plans/plan-gentoo-qol.md` M1+M2).
 //!
 //! Four surfaces, one vocabulary:

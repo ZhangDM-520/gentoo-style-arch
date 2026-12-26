@@ -4,7 +4,7 @@ The recipes are Arch/x86_64-oriented, but nothing assumes the author's CPU
 count, memory size, home path, or Zen 5 target. Resource planning is entirely
 host-derived; this file is the home of the intensity profiles, the
 parallelism rules, and the CPU/ISA policy. Build and install operations live
-in `docs/build-guide.md`.
+in the [build guide](build-guide.md).
 
 ## Parallelism
 
@@ -91,10 +91,10 @@ scheduler uses the configured core or normal memory baseline. Set
 ### Overrides
 
 ```sh
-gsa -S @git --lanes 1 --jobs 4
-gsa -S @git --intensity medium
-GSA_LANES=2 GSA_JOBS=1 gsa -S @git
-GSA_INTENSITY=low gsa -S @git
+sudo gsa -S @git --lanes 1 --jobs 4
+sudo gsa -S @git --intensity medium
+sudo GSA_LANES=2 GSA_JOBS=1 gsa -S @git
+sudo GSA_INTENSITY=low gsa -S @git
 ```
 
 A flag beats its env twin (`--lanes`/`--jobs`/`--intensity` over
@@ -103,7 +103,7 @@ A flag beats its env twin (`--lanes`/`--jobs`/`--intensity` over
 sets a maximum for normal lanes. Requests above the baseline per-lane
 ceiling are clamped and announced on stderr. Actual assignments can be
 lower when active reservations or package history call for it. Core packages
-retain their separate budget. An explicit `--lanes` (or
+use their per-package estimate or the core memory baseline. An explicit `--lanes` (or
 `GSA_LANES`) above the selection's package count is clamped to one lane per
 package and announced the same way; the automatic lane count already includes
 that bound. Explicit lane counts can exceed the automatic lane limit.
@@ -130,10 +130,8 @@ assignment by assignment), and every lane is handed it as a generated
 `makepkg --config` composite. `/etc/makepkg.conf` and `~/.makepkg.conf` are
 never sourced.
 
-The compiler line is `-march=native -mtune=native`, deliberately not a pinned
-target: it compiles for whatever host runs the build, so a body shipped to a
-reader is not mis-tuned for their machine (on this host it resolves to
-`znver5`, so today's codegen is unchanged). Besides `-O3`, the bodies carry
+The default compiler flags `-march=native -mtune=native` target the build
+host. Besides `-O3`, the bodies carry
 `-fno-plt`, `-fno-semantic-interposition`, `-falign-functions=32
 -falign-loops=32`, `-mprefer-vector-width=256`, `-ffp-contract=fast`,
 `-fcf-protection=none`, `-fno-math-errno`, `-fno-trapping-math`,
@@ -178,16 +176,13 @@ That last point separates two things that are easy to conflate:
   kernel's `_processor_opt` is a knob with `zen4` and `generic` alternatives
   beside its `native` default. Copy those patterns rather than adding a new
   hard-coded `-march`.
-* **An artifact is not.** The engine's baseline body supplies
-  `-march=znver5` (or whatever the site's `/etc/gsa` body says), so a package
-  built from this tree is tuned to its target and is not a redistributable
-  binary. Hard-coding a target in a recipe would only move that problem from
-  the build host to the reader.
+* **A package targets the configured ISA.** The compiler resolves
+  `-march=native` on the build host unless the site supplies another target.
+  A binary built this way may require instructions unavailable elsewhere.
 
-The set is maintained against AMD laptop hardware (see `README.md`), and the
-hardware-support trims are validated on one such model. The recipes build on
-any Arch x86_64 host; it is the trims that a second, non-AMD model would be
-needed to re-verify.
+The recipe set's hardware-support trims are validated on AMD laptop
+hardware. Check the recipe's target and dependencies when adapting it to
+another system.
 
 ## Host-specific profiles
 

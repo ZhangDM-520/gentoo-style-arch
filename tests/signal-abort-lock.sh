@@ -3,7 +3,7 @@ set -uo pipefail
 
 # Signal honesty, transaction-safe lane abort, stale-lock probe, and the
 # run-lock/orphan/sweep machinery — one synthetic workspace, driven through
-# the NATIVE engine (`gsa`, docs/gsa-contract.md §D/§F/§G/§H/§K). The origin
+# the NATIVE engine (`gsa`, docs/design/gsa-contract.md §D/§F/§G/§H/§K). The origin
 # incident (2026-09-23): a signal-killed lane left no result at all (rc=125
 # "no valid result"), and a teardown blitz re-interrupted pacman's db.lck
 # unlock into a stale lock.

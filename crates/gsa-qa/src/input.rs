@@ -97,7 +97,7 @@ pub struct Workspace {
 /// Load the QA view of a workspace: every topology recipe with a committed
 /// `.SRCINFO` (parsed section-tagged) plus `config/abi-exclusions.conf`'s
 /// ids. A malformed `.SRCINFO` or exclusions entry is an error naming the
-/// file (the strict-loader contract, `docs/architecture.md`).
+/// file (the strict-loader contract, `docs/design/architecture.md`).
 pub fn load_workspace(root: &Path) -> Result<Workspace, String> {
     let project = gsa_topo::load_project(root).map_err(|e| format!("config: {e}"))?;
     selected_workspace(&project, root, |_| Ok(None))

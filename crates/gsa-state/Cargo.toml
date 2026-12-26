@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The side-car state database under the state root: hash-bound binpkg index, run history, key-value (docs/gsa-contract.md §J)"
+description = "The side-car state database under the state root: hash-bound binpkg index, run history, key-value (docs/design/gsa-contract.md §J)"
 
 [dependencies]
 gsa-model = { workspace = true }

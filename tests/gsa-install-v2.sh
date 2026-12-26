@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/gsa-install-v2.sh — Phase-3 install semantics of the NATIVE engine
-# (`gsa`, docs/gsa-contract.md §D/§E/§G/§I/§K). Everything here is synthetic:
+# (`gsa`, docs/design/gsa-contract.md §D/§E/§G/§I/§K). Everything here is synthetic:
 # $TMPDIR workspaces, fabricated pacman local databases, and stub
 # `makepkg`/`sudo`/`pacman`/`pacman-conf` executables — no transaction ever
 # reaches the host, no conf outside the fixture tree is read or written.

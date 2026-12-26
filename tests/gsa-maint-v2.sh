@@ -3,7 +3,7 @@ set -euo pipefail
 
 # tests/gsa-maint-v2.sh — the `-M` maintain surface of the NATIVE engine
 # (`gsa`, crates/gsa-maint + crates/gsa-cli/src/maint.rs; contract
-# docs/gsa-contract.md §B.7/§E.2/§E.4/§G.1/§J/§K.3/§H/§L). Everything here is
+# docs/design/gsa-contract.md §B.7/§E.2/§E.4/§G.1/§J/§K.3/§H/§L). Everything here is
 # synthetic: $TMPDIR workspaces, stub `makepkg`/`sudo`/`pacman` executables,
 # scratch `pacman.conf`/`config/sets/` targets and a `--state-dir` override on
 # EVERY engine call — the real `/var/lib/gsa` is never read or written

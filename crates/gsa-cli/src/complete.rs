@@ -14,7 +14,7 @@
 //!   `#mode files` to hand a path position back to the shell;
 //! * rc 0 always, and silence on every failure — completion is advisory, so
 //!   the fail-closed read discipline (rule 71) deliberately does not apply:
-//!   nothing here decides anything. See `docs/gsa-contract.md` §D.1.
+//!   nothing here decides anything. See `docs/design/gsa-contract.md` §D.1.
 
 use crate::output::{legacy, Line};
 use std::io::Write;

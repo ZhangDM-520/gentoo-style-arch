@@ -581,7 +581,7 @@ fn falsify_clean_targets_checker_names_the_missing_class() {
 
 #[test]
 fn identity_marker_survives_a_failed_build_so_the_retry_cleans_again() {
-    // Caller contract (docs/build-guide.md): the marker is written ONLY after
+    // Caller contract (docs/design/build-guide.md): the marker is written ONLY after
     // a successful build + VCS-baseline recording. Simulate the
     // toolchain-drift fixture's failed drift build — the gate observes drift
     // and the caller never calls write_marker — the retry must drift again.

@@ -1,4 +1,4 @@
-//! `gsa-build` — makepkg orchestration (`docs/gsa-contract.md` §K.1;
+//! `gsa-build` — makepkg orchestration (`docs/design/gsa-contract.md` §K.1;
 //! docs/plans/plan-native-pm.md §3.1 "gsa-build: makepkg orchestration").
 //!
 //! - [`lane`]: the `--lane-job` child entry — one package, one result file.

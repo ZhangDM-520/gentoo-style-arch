@@ -761,7 +761,7 @@ fn prepare_one(
     let external = cfg.external.contains(name);
     let mut skip_allowed = !external;
 
-    // ── 1. compiler toolchain drift gate (docs/build-guide.md "Skip and
+    // ── 1. compiler toolchain drift gate (docs/design/build-guide.md "Skip and
     //       resume"; the identity folds in the engine's config bytes, rule 6) ─
     let toolchain = match resolve_toolchain(name, graph.record(idx).toolchain(), recipe_dir) {
         CompilerFamily::Resolved(toolchain) => toolchain,

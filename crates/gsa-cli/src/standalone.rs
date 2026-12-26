@@ -420,7 +420,7 @@ fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// Fetch a URL with `curl` through PATH (the engine's URL intakes all go
-/// through PATH — `docs/gsa-contract.md` §D.2).
+/// through PATH — `docs/design/gsa-contract.md` §D.2).
 fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
         .args([

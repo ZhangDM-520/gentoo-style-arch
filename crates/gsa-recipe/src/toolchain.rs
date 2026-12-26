@@ -1,6 +1,6 @@
 //! Toolchain probes: the GCC build-identity drift gate and the rustc/cargo
-//! sanity probe (`docs/build-guide.md` "Skip and resume",
-//! `docs/gsa-contract.md` §B.8 `--allow-broken-rustc`).
+//! sanity probe (`docs/design/build-guide.md` "Skip and resume",
+//! `docs/design/gsa-contract.md` §B.8 `--allow-broken-rustc`).
 //!
 //! A recipe's recorded GCC build identity (`<state>/toolchains/<id>`,
 //! written only after a successful build + VCS-baseline recording) that is
@@ -13,7 +13,7 @@
 //! 2026-09-25: the run's own llvm-git install broke rustc after the
 //! preflight had passed). A failing probe drives a remediation plan — a
 //! narrow force-build chain escalating to the whole `core` group — and the
-//! run refuses (rc 3 class, `docs/gsa-contract.md` §G.1) only when
+//! run refuses (rc 3 class, `docs/design/gsa-contract.md` §G.1) only when
 //! remediation is impossible or its build failed (2026-10-02 owner rule:
 //! remediation-by-rebuild, never abort-while-remediable).
 //! `--allow-broken-rustc` skips the probe entirely; that decision belongs to
@@ -91,7 +91,7 @@ fn version_line(program: &str, label: &str, unavailable: &str) -> io::Result<Str
 }
 
 /// Where the per-recipe GCC identity marker lives:
-/// `<state_dir>/toolchains/<recipe_id>` (`docs/gsa-contract.md` §J.1).
+/// `<state_dir>/toolchains/<recipe_id>` (`docs/design/gsa-contract.md` §J.1).
 ///
 /// The recipe id comes from the topology loader, which already validates its
 /// charset — this fn deliberately does not re-sanitise it, because silently
@@ -114,7 +114,7 @@ pub fn read_marker(state_dir: &Path, recipe_id: &str) -> io::Result<Option<Strin
 
 /// Records the current identity for `recipe_id`.
 ///
-/// CALLER CONTRACT — the gate's whole point (`docs/build-guide.md` "Skip and
+/// CALLER CONTRACT — the gate's whole point (`docs/design/build-guide.md` "Skip and
 /// resume"): call this ONLY after the build succeeded AND its VCS revision
 /// baseline has been recorded. A failed attempt must leave the previous
 /// marker (or none) so the retry drifts again and re-cleans;
@@ -123,7 +123,7 @@ pub fn read_marker(state_dir: &Path, recipe_id: &str) -> io::Result<Option<Strin
 ///
 /// The write is atomic (`<marker>.tmp.<pid>` + rename, mirroring the fish
 /// `record_package_toolchain`) — a half-written marker must never read as
-/// "unchanged". The build-user ownership gate (`docs/gsa-contract.md` §J.5)
+/// "unchanged". The build-user ownership gate (`docs/design/gsa-contract.md` §J.5)
 /// is the wiring's to enforce around this call; this fn writes as the current
 /// process user.
 pub fn write_marker(state_dir: &Path, recipe_id: &str, identity: &str) -> io::Result<()> {
@@ -294,7 +294,7 @@ pub struct CleanTargets {
 /// The recipe-dir scan stays: old trees and fixture stubs
 /// still write there (contract §J.2).
 ///
-/// ORDERING HARD RULE for the wiring (`docs/build-guide.md` "Skip and
+/// ORDERING HARD RULE for the wiring (`docs/design/build-guide.md` "Skip and
 /// resume"): when `--skip` might skip this recipe's current-mtime VCS
 /// archive, resolve the selected refs BEFORE running this clean — an
 /// unreachable ref must refuse while the archive and its VCS baseline still
@@ -722,7 +722,7 @@ pub enum Remediation {
     Core(Vec<String>),
     /// No chain can be built (empty core roster and no narrow hit): the
     /// caller keeps the refusal contract — [`remediation_refusal_text`], the
-    /// rc 3 class (`docs/gsa-contract.md` §G.1).
+    /// rc 3 class (`docs/design/gsa-contract.md` §G.1).
     Impossible,
 }
 

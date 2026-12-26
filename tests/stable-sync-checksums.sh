@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/stable-sync-checksums.sh — version-sync + checksum anchoring across
-# stubbed providers, driven through the NATIVE engine (docs/gsa-contract.md
+# stubbed providers, driven through the NATIVE engine (docs/design/gsa-contract.md
 # §B.4/§B.8, §G.1, §H.2–§H.3). Stable recipes track the Arch repository
 # version, tagged recipes track an upstream source; the engine rewrites
 # pkgver/pkgrel in place and RE-ANCHORS the sums to the value the provider

@@ -1,5 +1,5 @@
 //! `gsa-state` — the side-car state database under the state root
-//! (`docs/gsa-contract.md` §J; docs/plans/plan-native-pm.md §5.2, docs/plans/plan-gentoo-qol.md
+//! (`docs/design/gsa-contract.md` §J; docs/plans/plan-native-pm.md §5.2, docs/plans/plan-gentoo-qol.md
 //! M3). Three stores, all append-only JSONL: the hash-bound binpkg index
 //! (`index/binpkg.jsonl`, §J.4), the run history (`runs/history.jsonl`, the
 //! §H.1 persistence amendment), and a small key-value (`kv/kv.jsonl`) that

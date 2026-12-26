@@ -26,8 +26,8 @@ $ gsa ...
 
 Expected:
 
-Actual (paste the run record's `format: 2` block when there is one — it is
-the assertion surface, and prose alone cannot be re-checked):
+Actual (include the diagnostic and, if available, the relevant `format: 2`
+record from `gsa -Mh --show <run-id>` or a captured `--machine` run):
 
 ```
 --- run record begin ---
@@ -38,7 +38,7 @@ the assertion surface, and prose alone cannot be re-checked):
 ## Version and environment
 
 ```
-gsa --version            # or: pacman -Q gsa-pm
+pacman -Q gsa-pm
 uname -r
 pacman -Qm | head        # only if a house package is involved
 ```

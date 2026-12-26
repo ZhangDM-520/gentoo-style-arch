@@ -27,8 +27,8 @@ unfamiliar — even metadata discovery can evaluate top-level recipe code.
 - The engine never weakens source verification: `--skippgpcheck`,
   `--skipchecksums` and `--skipinteg` are rejected everywhere in `gsa`.
   Checksums and `#signed`/`validpgpkeys` stay in recipes; verify signing keys
-  against the maintainer's published key (`CONTRIBUTING.md`).
-- Install runs execute `pacman -U`: inspect the plan first (`gsa --dry-run`,
+  against a trusted fingerprint published by the upstream project.
+- Install runs execute `pacman -U`: inspect the plan first (`gsa -S --dry-run …`,
   `gsa -Sl …`) and keep the system package database backed up. The engine
   serializes its own transactions but never deletes `/var/lib/pacman/db.lck`;
   investigate the owning process or a stale lock manually.
@@ -52,5 +52,7 @@ immediately if it was exposed.
 ## Reporting
 
 Report a suspected secret, malicious recipe change, unsafe install behavior,
-or source-integrity issue privately to the project maintainers rather than
-opening a public issue with the sensitive material.
+or source-integrity issue privately to the
+[maintainer](mailto:jixianqiang1540@gmail.com). Include the affected GSA
+version, relevant recipe revision, and reproduction details with credentials
+and private paths removed. Keep sensitive material out of public issues.

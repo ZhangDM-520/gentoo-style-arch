@@ -32,7 +32,7 @@
 # vocabulary. ONE table owns the vocabulary since the Phase 5 cutover:
 # tests/lib/rr-v2.bash's declared knob set (`rr2_stub_knob` / `rr2_stub_knobs`
 # print it) — one fact, one home; a new knob is declared in the change that
-# introduces it (docs/gsa-contract.md §D.2).
+# introduces it (docs/design/gsa-contract.md §D.2).
 
 # Direct fixtures also keep synthetic measurements out of the user's history.
 export GSA_BUILD_HISTORY=off
@@ -129,7 +129,7 @@ make_workspace() {
     mkdir -p "$dir/config" "$dir/packages" "$dir/bin"
     # No engine is installed: since the Phase 5 cutover the engine of record
     # is the native `gsa`, which locates the workspace from its working
-    # directory (docs/gsa-contract.md §B.8) — a synthetic workspace needs
+    # directory (docs/design/gsa-contract.md §B.8) — a synthetic workspace needs
     # only config/ + packages/. A fixture's fish-only deviation section
     # installs the FROZEN ORACLE explicitly with install_fish_oracle below.
     make_install_conf "$dir/pacman.conf"

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # tests/project.sh — package-reference resolution, range semantics, consumer
 # expansion, strict loader errors and one failing run's continuation
-# idempotence, driven through the NATIVE engine (`gsa`, docs/gsa-contract.md
+# idempotence, driven through the NATIVE engine (`gsa`, docs/design/gsa-contract.md
 # §B.3-§B.4, §C.1-§C.5, §G.1, §H.2). Real-repo sections are READ-ONLY (`-Sl`,
 # `-Qt`, `-B --dry-run`); the synthetic sections build stub packages inside
 # $TMPDIR trees only. Expectations are DERIVED (AGENTS.md rule 25(j)):

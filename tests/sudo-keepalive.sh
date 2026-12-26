@@ -8,7 +8,7 @@ set -euo pipefail
 # believing a failure here.
 #
 # Sudo liveness for privileged install runs. Under the W5 privilege model
-# (docs/gsa-contract.md §B.10) a mutating run is a ROOT run: the user's call
+# (docs/design/gsa-contract.md §B.10) a mutating run is a ROOT run: the user's call
 # is `sudo gsa -S …` (run_engine models it with the host's REAL sudo), the
 # engine and its pacman transactions run as root, build-side commands drop
 # to the build user, and the engine's own `sudo -n pacman` calls — observed

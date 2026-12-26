@@ -13,7 +13,7 @@
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib/rr-v2.bash"
 #
 # SCOPE: the v2 successor of tests/lib/fixture-lib.bash's run-record parser and
-# stub-vocabulary role (docs/gsa-contract.md §D.2). The fish-era fixture
+# stub-vocabulary role (docs/design/gsa-contract.md §D.2). The fish-era fixture
 # synthesis helpers (make_workspace, add_package, stub_*, run_builder) and the
 # `format: 1` rr_* parser stay in fixture-lib.bash until their fixtures flip
 # per docs/gsa-fixture-migration.md; fixture-lib.bash itself must remain
@@ -59,7 +59,7 @@ vgrep() {
     grep "$@" < <(printf '%s\n' "$vgrep_value")
 }
 
-# ─── format: 2 grammar — docs/gsa-contract.md §H.2 ──────────────────────────
+# ─── format: 2 grammar — docs/design/gsa-contract.md §H.2 ──────────────────────────
 # block   = "--- run record begin ---" NL *scalar
 #           "--- plan ---" NL *plan-row
 #           "--- outcome ---" NL *outcome-row
@@ -450,7 +450,7 @@ rr2_remaining() {
 # Engine selection: GSA_TEST_ENGINE=gsa|fish (default gsa — the engine of
 # record since the Phase 5 cutover).
 #   gsa  — the native engine: `gsa ARG...` with WORKSPACE as the working
-#          directory (docs/gsa-contract.md §B.8: the workspace is found from
+#          directory (docs/design/gsa-contract.md §B.8: the workspace is found from
 #          the cwd upward). The binary is GSA_TEST_GSA_BIN (a fixture's
 #          `cargo build --offline --target-dir <fixture>/cargo -p gsa-cli`
 #          product, or a prebuilt binary) or `gsa` from PATH.
@@ -611,7 +611,7 @@ rr2_env_forward() {
     done
 }
 
-# ─── Stub-knob vocabulary (docs/gsa-contract.md §D.2) ───────────────────────
+# ─── Stub-knob vocabulary (docs/design/gsa-contract.md §D.2) ───────────────────────
 # GSA_FAKE_* names belong to FIXTURES, never to the engine: every knob a stub
 # script reads is declared HERE and added here in the same change that
 # introduces it. The engine's own inputs are exactly the §B.8 roster
@@ -708,7 +708,7 @@ EOF
 unset _knob _desc
 
 # ─── §E.2 decision rows — the --install-decide seam's row grammar ────────────
-# docs/gsa-contract.md §E.2: `<pkgbase> <decision> <reason…>`, one row per
+# docs/design/gsa-contract.md §E.2: `<pkgbase> <decision> <reason…>`, one row per
 # archive candidate in plan order, single spaces between the first two fields,
 # `<reason…>` the remainder of the line (a kebab reason key, optionally
 # followed by detail). This framing REPLACES the tab-framed plan_row codec of

@@ -1,4 +1,4 @@
-//! Resource budgets: the `docs/portability.md` intensity formulas as data.
+//! Resource budgets: the `docs/design/portability.md` intensity formulas as data.
 //!
 use gsa_model::{INTENSITY_LEVELS, INTENSITY_PROFILES};
 
@@ -116,7 +116,7 @@ fn memory_gib_from_read(read: Result<String, String>) -> Result<u32, String> {
 }
 
 /// Host facts honouring `GSA_CPU_THREADS` / `GSA_MEMORY_GIB` overrides
-/// (docs/portability.md: "for a container or a deterministic scheduler
+/// (docs/design/portability.md: "for a container or a deterministic scheduler
 /// fixture"). An unparsable override is a usage error, never a silent fall
 /// back to discovery.
 pub fn host_facts() -> Result<HostFacts, String> {
@@ -246,7 +246,7 @@ impl Budget {
     }
 
     /// The `parallelism:` line — the one place the resolved plan is printed
-    /// (docs/portability.md).
+    /// (docs/design/portability.md).
     pub fn parallelism_line(&self) -> String {
         format!(
             "parallelism: {} CPU threads, {} GiB available, intensity {}, {} lane(s), normal -j{}, core -j{}",

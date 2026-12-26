@@ -3,7 +3,7 @@ set -euo pipefail
 
 # tests/anchor-defer.sh — ONE unanchorable recipe defers; its dependent parks
 # on it, unrelated work still builds, and the resume set is exactly the
-# non-succeeded rows. Driven through the NATIVE engine (docs/gsa-contract.md
+# non-succeeded rows. Driven through the NATIVE engine (docs/design/gsa-contract.md
 # §B.5/§B.8, §F.1, §G.1, §H.2–§H.3, §I.3): synthetic $TMPDIR workspaces and a
 # stub `makepkg`, no package is built, no pacman transaction runs, nothing
 # outside the fixture tree is written. Expectations are DERIVED from the

@@ -11,7 +11,7 @@ the fish engine is NOT a goal. The 55 bash fixtures, the `rr_*` run-record
 parser (`tests/lib/fixture-lib.bash`), and any user scripts are re-contracted
 once, against this document. What IS binding is **behavioural equivalence of
 scheduling and install semantics** with `build-all.fish` as documented in
-`docs/architecture.md`, `docs/build-guide.md` and `CONTEXT.md`, unless this
+`docs/design/architecture.md`, `docs/design/build-guide.md` and `CONTEXT.md`, unless this
 document names the change explicitly (the deliberate changes are: cone-stop
 default, the action-pass grammar, `format: 2`, the side-car database, and the
 hidden-seam set).
@@ -21,8 +21,8 @@ Grounding that constrains this contract (cited inline where binding):
 (phases), §9 (testing), §10 (non-goals); `docs/plans/plan.md` §2 (fetch-ahead process
 model), §3 (advisory failure semantics), §4 (fetch result codec, verdict
 vocabulary); `docs/plans/plan-gentoo-qol.md` §1 (shortlist items that become verbs/rows)
-and M4; `docs/build-guide.md` (current flags, `--install-decide` rows and rc
-contract, run-record `format: 1`); `docs/architecture.md` (four-module split,
+and M4; `docs/design/build-guide.md` (current flags, `--install-decide` rows and rc
+contract, run-record `format: 1`); `docs/design/architecture.md` (four-module split,
 scheduler invariants); `CONTEXT.md` (vocabulary and terms to avoid);
 `AGENTS.md` rules 11, 15, 19, 20, 23, 25 (rule numbers, not page dumps);
 `docs/adr/0003-run-record.md` (one record, three renderings);
@@ -47,10 +47,10 @@ restated here or encoded in `AGENTS.md` or a fixture.
 ### A.1 Purpose
 
 `gsa` is the native build-and-install orchestrator for the curated recipe set
-in this repository, and the package-management surface over it. It replaces the
+in `ZhangDM-520/gsa-recipe`, and the package-management surface over it. It replaces the
 fish builder (`build-all.fish`, `lib/sources.fish`, `lib/audit.fish`) with one
 compiled binary that keeps the same architecture: Recipes / Topology / Builder
-/ Runtime state (`docs/architecture.md`), with `gsa` as the new Builder.
+/ Runtime state (`docs/design/architecture.md`), with `gsa` as the new Builder.
 
 ### A.2 Scope (normative)
 
@@ -98,7 +98,7 @@ compiled binary that keeps the same architecture: Recipes / Topology / Builder
 4. **makepkg verification is never reimplemented and never weakened.**
    Checksums and PGP stay exactly where makepkg enforces them. There is no
    `--skipchecksums` and no `--skippgpcheck` anywhere in `gsa`, in any phase,
-   including hidden seams (`AGENTS.md` rule 15; `docs/build-guide.md`
+   including hidden seams (`AGENTS.md` rule 15; `docs/design/build-guide.md`
    "never passed by the builder").
 5. **No byte-compatibility promise** to the fish engine's flags, output
    strings, run-record `format: 1`, or fixture argv shapes (owner decision:
@@ -442,14 +442,14 @@ reverted to the census, drift row dropped, backfill adding the unbuilt names).
 | --- | --- |
 | `--dry-run` | render the plan without building, installing, fetching, or mutating anything (today `-n`); an install run (`-U`, `-S`) also renders its §E decision rows, while a build plan carries plan rows only — the archives do not exist yet, so there is no install decision to compute |
 | `--leaf` | leaf-only selection: build exactly the named recipes, no consumer expansion (today `--no-deps`); the §E.3 ABI wave is diagnostic under it (amendment 2026-11-18) |
-| `--skip` | skip-if-fresh resume (today `-s`): skip a package whose archive set is fresh against its recorded VCS baselines; the recipe gate is CONTENT based (the archive's `.BUILDINFO` `pkgbuild_sha256sum` vs the current PKGBUILD's hash, mtime only as the no-record fallback — amendment 2026-11-11 below); the `freshness-waived` and `abi-provider-waived` waiver reasons and the `upstream-unverified` deferral are kept verbatim (`docs/build-guide.md` "Skip and resume") |
+| `--skip` | skip-if-fresh resume (today `-s`): skip a package whose archive set is fresh against its recorded VCS baselines; the recipe gate is CONTENT based (the archive's `.BUILDINFO` `pkgbuild_sha256sum` vs the current PKGBUILD's hash, mtime only as the no-record fallback — amendment 2026-11-11 below); the `freshness-waived` and `abi-provider-waived` waiver reasons and the `upstream-unverified` deferral are kept verbatim (`docs/design/build-guide.md` "Skip and resume") |
 | `--skip-built` | skip anything already built: newest complete, payload-valid output set at any version; no upstream probes, no waivers; a recipe commit newer than the set rebuilds (kept verbatim) |
 | `--vcs-skip-tolerance N` | the `--skip` waive threshold (positive integers only; overrides `GSA_VCS_SKIP_TOLERANCE`) |
 | `--no-sync` | build the committed version and sums as-is: no provider query, no anchoring, no rewrite (kept) |
 | `--allow-broken-rustc` | skip the rustc sanity probe; escape hatch for runs that compile no Rust (kept) |
 | `--no-register-ignorepkg` | skip the dynamic IgnorePkg registration an install run performs at archive acceptance; the skip is loud (kept) |
 | `--fail-fast` | restore the stop-dispatch-and-drain failure policy (§I) |
-| `--lanes N\|auto`, `--jobs N\|auto`, `--intensity LEVEL` | parallelism overrides (kept; a flag beats its env twin; an explicit `--jobs` above the automatic per-lane ceiling is clamped to it, and an explicit `--lanes` above the package count is clamped to one lane per package — both clamps are announced with the value used — `docs/portability.md`) |
+| `--lanes N\|auto`, `--jobs N\|auto`, `--intensity LEVEL` | parallelism overrides (kept; a flag beats its env twin; an explicit `--jobs` above the automatic per-lane ceiling is clamped to it, and an explicit `--lanes` above the package count is clamped to one lane per package — both clamps are announced with the value used — `docs/design/portability.md`) |
 | `--state-dir PATH` | state-root override (§J.3); flag beats `GSA_STATE_DIR`. Accepted by every dispatched spelling, inert where the verb never opens the state root — the env twin is honoured process-wide, so refusing the flag made one input spellable two ways (rule 73) and broke a uniform per-job flag set on `-Qg`/`-Qs`/`-Ql`/`-Qu`/`-Qt`/`-Sl`/`-Bl` |
 | `--toolchain gcc\|clang` | the run's compiler family, selecting which engine-owned makepkg body every lane is given (§B.11); beats a recipe's `toolchain=` tag, which beats the PKGBUILD inference |
 | `--build-dir PATH` | build-cache override (§J.2): `BUILDDIR`/`PKGDIR`/`PKGDEST` land below it; flag beats `GSA_BUILD_DIR` beats config `build_dir` beats the build user's `~/.cache/gsa`. Mirrored into the continuation. Real on build-shaped runs only |
@@ -771,7 +771,7 @@ by the lane contract (a relative one does not survive the fakeroot phase), and
 makepkg records it plus `startdir` in every archive's `.BUILDINFO`; archives
 built from identical sources under different build roots therefore differ in
 that member. The engine never rewrites archive metadata — the field's meaning
-and the reproducibility consequence are documented in `docs/build-guide.md`
+and the reproducibility consequence are documented in `docs/design/build-guide.md`
 ("Archives record the build root").
 
 **What the built-in bodies carry** (amended 2026-11-10, second audit). The
@@ -927,7 +927,7 @@ startup refusal (rc 3, `startup-refused`, 2026-11-14, round-2 audit
 F-R2-C-06) — never a degradation to the committed half: the surviving rows are
 not the whole selection, and `AGENTS.md` rule 71 forbids presenting a broken
 read as absence. Group membership comes from
-the topology record only (`docs/architecture.md`); it is never inferred from
+the topology record only (`docs/design/architecture.md`); it is never inferred from
 directory names. The `build-tools` band (members dispatch before other ready
 packages, never over build-order edges) and core-runs-alone are scheduler
 invariants (§K.2), not selection semantics.
@@ -1076,11 +1076,15 @@ separate in listings, the run record, ranges, and lanes.
 
 ### C.5 Build order
 
-The order is one topological sort over the build-order graph, validated on
-every invocation; a cycle or a malformed topology record breaks every command,
-naming the offender and line. Plan, listing, run-record and range order are all
-that same topological order. The `build-tools` dispatch band changes when a
-ready package is dispatched, never the order the record reports.
+The order is one topological sort over the build-order graph. Plan, listing,
+run-record and range order all share it. The `build-tools` dispatch band changes
+when a ready package is dispatched, never the order the record reports.
+
+*Amendment (2026-12-26, documenting local query routing).* Commands that need
+recipe topology validate it and report cycles and malformed records. Help and
+local-only operations such as `-Q`, `-Qs`, `-Ql`, `-Qo`, `-Qd`, `-Qp` and
+`-Qr` can run without loading topology. `-Qb` also uses the local archive index
+directly when it can answer the request there.
 
 ---
 
@@ -1446,7 +1450,7 @@ mapping from lane code to status is total and defined in §H.3.
 | 0 | success | every selected package `succeeded` (including skip reasons); no `failed`, `deferred`, or `parked` row |
 | 1 | build failure under `--fail-fast` | ≥1 `failed` row and dispatch stopped (drain completed) |
 | 2 | usage error | bad flags, unknown reference/typo (with nearest candidates), invalid range, **empty selection** (`selection resolved to no packages`), malformed config record or `gsa.conf` layer (§B.11), a standalone-target refusal (mixed with workspace references, query/report verb, staging failure — §C.1) |
-| 3 | refusal | the run refused to start or aborted at a fail-closed gate: privilege refusal (§B.10 — not root, no build user, or `-Mm` under root), preflight (`sudo cannot install non-interactively`), integrity stop (published checksum mismatch — `docs/build-guide.md`), **a host prerequisite a build cannot start without is absent** (`fakeroot` off the PATH a lane inherits; reason `host-prerequisite-missing`, §H.3), install refusal (a `refuse` decision row reached execution), confirmation gate (`-Mcc`/`-Mccc`/`-Mm` on a destructive plan without `--noconfirm`: plan printed, `confirmation-required` — §B.7), **the operator declined a prompt** (`q`/EOF at the `@app` or build-dir dialogue; reason `prompt-declined`, §C.4) |
+| 3 | refusal | the run refused to start or aborted at a fail-closed gate: privilege refusal (§B.10 — not root, no build user, or `-Mm` under root), preflight (`sudo cannot install non-interactively`), integrity stop (published checksum mismatch — `docs/design/build-guide.md`), **a host prerequisite a build cannot start without is absent** (`fakeroot` off the PATH a lane inherits; reason `host-prerequisite-missing`, §H.3), install refusal (a `refuse` decision row reached execution), confirmation gate (`-Mcc`/`-Mccc`/`-Mm` on a destructive plan without `--noconfirm`: plan printed, `confirmation-required` — §B.7), **the operator declined a prompt** (`q`/EOF at the `@app` or build-dir dialogue; reason `prompt-declined`, §C.4) |
 | 4 | parked-cone-with-failures | **cone-stop (default) run with ≥1 `failed` row** — dispatch continued with unrelated work; parked rows may be empty when the failed package is a leaf |
 | 5 | deferral-only | ≥1 `deferred`/`parked` row and no `failed` row (extension of the six-class list; preserves "a deferral exits non-zero" without claiming a build failure) |
 | 130 | interrupted | a signal terminated the run; the outcome is reported and the record is saved |
@@ -1874,7 +1878,7 @@ escape flag**, and both are normative here:
 | `/var/lib/gsa/runs/` | run history: one recorded run record per run (the `format: 2` struct), its continuation, and the bounded retention bookkeeping |
 | `/var/lib/gsa/logs/` | per-package build logs (today `.state/logs/`): `logs/<pkg>.log` is the live log, rotated once to `.log.1` at lane start, so the live file is bounded by one run |
 | `/var/lib/gsa/locks/` | the pacman mutex and run lock |
-| `/var/lib/gsa/toolchains/` | per-recipe toolchain identity records (GCC-identity invalidation, `docs/architecture.md` §4) |
+| `/var/lib/gsa/toolchains/` | per-recipe toolchain identity records (GCC-identity invalidation, `docs/design/architecture.md` §3) |
 | `/var/lib/gsa/abi-repair/` | forced-rebuild markers for in-run ABI repair (rule 25(d)) |
 
 Logs live under the state root, not `/var/log/gsa`: one root means one
@@ -2127,10 +2131,10 @@ written under the state root through the ownership gate (§J.5).
 ### K.2 Scheduling invariants (kept)
 
 Selection is mandatory; build order is meaningful; under `-S` each package is
-installed before its consumers compile; `core` members run alone with a
-separate memory-aware job budget; the `build-tools` band dispatches its members
-before other ready packages but never over build-order edges; resource budgets
-are host-derived. The run prints its baseline and each lane’s worker count.
+installed before its consumers compile; `core` members run alone; the
+`build-tools` band dispatches its members before other ready packages while
+respecting build-order edges. Resource budgets are host-derived. The run
+prints its baseline and each lane’s worker count.
 A deferral parks one recipe and never stops dispatch; a failure parks a cone (§I).
 
 *Amendment (2026-11-25).* Intensity scales detected CPU threads and memory
@@ -2145,10 +2149,11 @@ continuation that carries `--intensity max`.
 *Amendment (2026-11-25, adaptive workers).* Dispatch reserves one CPU slot
 and estimated memory per worker across active lanes. It admits ready lanes
 in existing dispatch order and reserves one worker per admitted lane before
-sharing extra workers. Core still runs alone. An idle scheduler may start
-its first ready lane with one worker when the estimate exceeds the budget.
-Explicit normal-job limits still apply. Format-2 job scalars describe the
-baseline; lane-start reports the assigned count. History is advisory,
+sharing extra workers. Core still runs alone and uses the core memory
+baseline when package-specific history is unavailable. An idle scheduler may
+start its first ready lane with one worker when the estimate exceeds the
+budget. Explicit normal-job limits still apply. Format-2 job scalars
+describe the baseline. Lane-start reports the assigned count. History is advisory,
 snapshotted at run start, and separate from run records and privileged
 state. Successful measured lanes merge their usage into build-user history. When an accounting scope remains populated after its lane exits, the scheduler attempts to terminate its remaining processes and discards the sample. Cleanup failures are reported and stop further dispatch.
 See [portability](portability.md) for measurement, precedence and fallback.

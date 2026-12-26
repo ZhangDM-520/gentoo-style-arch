@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # tests/scheduler-dispatch-order.sh — the `build-tools` dispatch band and the
-# closed six-name roster, driven through the NATIVE engine (docs/gsa-contract.md
+# closed six-name roster, driven through the NATIVE engine (docs/design/gsa-contract.md
 # §B.4/§C.2/§C.5/§G.1/§H.2/§K.2). Everything here is synthetic: $TMPDIR
 # workspaces with stub `makepkg`/`sudo`/`pacman` executables — nothing is
 # built for real, no pacman transaction runs, nothing outside the fixture

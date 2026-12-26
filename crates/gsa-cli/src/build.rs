@@ -2,7 +2,7 @@
 //! `gsa -S <targets…> [ranges…]`, §B.4): the selection runs through
 //! `gsa-build` + `gsa-sched` — makepkg children in `exec`'d lane
 //! supervisors, topological dispatch over the build-order graph,
-//! host-derived budgets (`gsa-sched::budget`, docs/portability.md). `-B` is
+//! host-derived budgets (`gsa-sched::budget`, docs/design/portability.md). `-B` is
 //! install-free; `-S` adds the post-build install hook (install-before-
 //! dependents, rule 11). Cone-stop is the default failure policy (§I.1);
 //! `--fail-fast` is the escape (§I.3).
@@ -829,7 +829,7 @@ fn run_build_with(
     // N=1 elsewhere); the in-flight lane ids the supervisor passes are the
     // guard — pruning never deletes an archive the run is using. The same
     // hook carries the post-BUILD half of "skip and resume"
-    // (docs/build-guide.md): the VCS freshness baselines and the GCC
+    // (docs/design/build-guide.md): the VCS freshness baselines and the GCC
     // identity marker — never for a `--skip` claim (`built = false`), whose
     // existing manifest is the claim's evidence and must not be re-blessed.
     let retention = gsa_state::Retention::from_graph(graph);
@@ -1655,7 +1655,7 @@ fn resolve_prefetch(inv: &Invocation) -> Result<Option<usize>, String> {
     }
 }
 
-/// Resolve the host-derived budget (contract §B.8 / docs/portability.md):
+/// Resolve the host-derived budget (contract §B.8 / docs/design/portability.md):
 /// `--lanes`/`--jobs`/`--intensity` beat their env twins, which beat
 /// `config/build-defaults.conf`. The second value is the warning an explicit
 /// job count owes when it exceeded the host's automatic ceiling and
@@ -1697,7 +1697,7 @@ fn resolve_budget(
     if let Override::Value(requested) = lanes {
         if budget.lanes < requested {
             warnings.push(format!(
-                "warning: {} {} exceeds the selection ({} package(s)); using {} (one lane per package, docs/portability.md)",
+                "warning: {} {} exceeds the selection ({} package(s)); using {} (one lane per package, docs/design/portability.md)",
                 lanes_source,
                 requested,
                 package_count.max(1),
@@ -1708,7 +1708,7 @@ fn resolve_budget(
     if let Override::Value(requested) = jobs {
         if budget.normal_jobs < requested {
             warnings.push(format!(
-                "warning: {} {} exceeds the host budget; using {} (jobs are capped by CPU threads and memory, docs/portability.md)",
+                "warning: {} {} exceeds the host budget; using {} (jobs are capped by CPU threads and memory, docs/design/portability.md)",
                 jobs_source,
                 requested,
                 budget.normal_jobs

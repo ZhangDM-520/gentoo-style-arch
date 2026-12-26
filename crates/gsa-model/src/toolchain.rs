@@ -25,7 +25,7 @@ impl Toolchain {
     /// Both members, in report order.
     pub const ALL: [Toolchain; 2] = [Toolchain::Gcc, Toolchain::Clang];
 
-    /// The set's default when no rung answers (`docs/portability.md`).
+    /// The set's default when no rung answers (`docs/design/portability.md`).
     pub const DEFAULT: Toolchain = Toolchain::Gcc;
 
     /// The spelling used by the flag, the tag and the config file names.

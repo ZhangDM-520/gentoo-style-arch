@@ -1,5 +1,5 @@
 //! Version-sync providers and checksum anchoring (`gsa -Syu`;
-//! `docs/gsa-contract.md` §B.4, `docs/build-guide.md` "Stable version sync and
+//! `docs/design/gsa-contract.md` §B.4, `docs/design/build-guide.md` "Stable version sync and
 //! checksum verification", `AGENTS.md` rule 18).
 //!
 //! Providers: Arch official (`pacman -Si` + the official packaging repo's
@@ -4805,7 +4805,7 @@ pub enum DispositionRow {
     },
 }
 
-/// Render the run-level disposition block in the `docs/build-guide.md` shape.
+/// Render the run-level disposition block in the `docs/design/build-guide.md` shape.
 /// A run never commits; the disposition of these edits is the maintainer's.
 pub fn render_disposition(rows: &[DispositionRow]) -> String {
     if rows.is_empty() {

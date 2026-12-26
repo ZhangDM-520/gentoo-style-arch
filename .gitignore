@@ -55,3 +55,6 @@ config-[0-9]*
 # Temporary metadata and local reports
 *.tmp.*
 .srcinfo.err
+
+# Local assistant instructions
+/.github/copilot-instructions.md
