@@ -1,6 +1,10 @@
-<p align="center"><img src="./docs/assets/banner.svg" alt="Gentoo Style Arch banner" width="100%"></p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+  <img src="docs/assets/banner.svg" alt="The Package Manager - GSA. Recipe planning, makepkg builds with pacman installs, and run history." width="100%">
+</picture>
 
-# Gentoo Style Arch
+# The Package Manager - GSA
 
 `gsa` builds and installs a curated set of Arch Linux packages. It reads
 the recipe set's build order, builds with makepkg, and installs each
