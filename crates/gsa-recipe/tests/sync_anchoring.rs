@@ -18,7 +18,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 
 use gsa_recipe::sync::*;
 
@@ -26,81 +25,68 @@ use gsa_recipe::sync::*;
 // Harness: scratch dirs, PATH stubs, env plumbing
 // ---------------------------------------------------------------------------
 
-/// PATH/TMPDIR are process-global; serialize the tests that swap them.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
+
+macro_rules! scratch {
+    ($name:literal $(, $configure:expr)?) => {{
+        let root = Scratch::path($name);
+        if run_with_env(|cmd| {
+            let path = std::env::join_paths(
+                std::iter::once(root.join("bin")).chain(
+                    std::env::var_os("PATH").iter().flat_map(std::env::split_paths)
+                ),
+            ).unwrap();
+            cmd.env("PATH", path)
+                .env("TMPDIR", root.join("tmp"))
+                .env("STUB_LOG", root.join("stub.log"))
+                .env("STUB_DIR", root.join("stub"));
+            for key in ["SRCDEST", "STUB_BASH_FAIL_SOURCE", "STUB_PACMAN_FAIL",
+                "STUB_UPDPKGSUMS_FAIL", "STUB_MAKEPKG_FAIL", "STUB_GIT_FAIL",
+                "STUB_NVCHECKER_FAIL"] {
+                cmd.env_remove(key);
+            }
+            $( $configure(cmd, &root); )?
+        }) {
+            return;
+        }
+        Scratch::new(root)
+    }};
+}
 
 struct Scratch {
-    _guard: MutexGuard<'static, ()>,
     root: PathBuf,
     workspace: PathBuf,
     bin: PathBuf,
-    stub: PathBuf,
     tmp: PathBuf,
     log: PathBuf,
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join("sync_anchoring")
-            .join(name);
+            .join(name)
+    }
+
+    fn new(root: PathBuf) -> Scratch {
         let _ = fs::remove_dir_all(&root);
         for d in ["workspace", "bin", "stub", "tmp"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
         let log = root.join("stub.log");
         fs::write(&log, "").unwrap();
-        let ambient_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut saved = Vec::new();
-        for key in [
-            "PATH",
-            "TMPDIR",
-            "SRCDEST",
-            "STUB_LOG",
-            "STUB_DIR",
-            "STUB_BASH_FAIL_SOURCE",
-            "STUB_PACMAN_FAIL",
-            "STUB_UPDPKGSUMS_FAIL",
-            "STUB_MAKEPKG_FAIL",
-            "STUB_GIT_FAIL",
-            "STUB_NVCHECKER_FAIL",
-        ] {
-            saved.push((key, std::env::var_os(key)));
-            std::env::remove_var(key);
-        }
         let scratch = Scratch {
-            _guard: guard,
             workspace: root.join("workspace"),
             bin: root.join("bin"),
-            stub: root.join("stub"),
             tmp: root.join("tmp"),
             log,
             root,
-            saved,
         };
-        std::env::set_var("STUB_LOG", &scratch.log);
-        std::env::set_var("STUB_DIR", &scratch.stub);
         scratch.write_stubs();
-        scratch.use_stub_path_with_ambient(ambient_path);
         scratch
-    }
-
-    fn use_stub_path_with_ambient(&self, ambient: std::ffi::OsString) {
-        let mut path = self.bin.as_os_str().to_os_string();
-        path.push(":");
-        path.push(ambient);
-        std::env::set_var("PATH", path);
-        std::env::set_var("TMPDIR", &self.tmp);
-    }
-
-    /// PATH = stub bin only: for the "tool missing" gate tests, so a real
-    /// `updpkgsums`/`vercmp` further along the ambient PATH cannot shadow the
-    /// intended absence.
-    fn use_stub_path_only(&self) {
-        std::env::set_var("PATH", &self.bin);
-        std::env::set_var("TMPDIR", &self.tmp);
     }
 
     fn write_stubs(&self) {
@@ -347,12 +333,6 @@ cp "$STUB_DIR/nvchecker/new_ver.json" "$state"
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -489,7 +469,7 @@ sha256sums=('old-a' 'old-b' 'old-c' 'SKIP')
 
 #[test]
 fn stock_version_cannot_relabel_an_unchanged_primary_git_pin() {
-    let s = Scratch::new("unchanged_stock_pin");
+    let s = scratch!("unchanged_stock_pin");
     for (name, pin, kind) in [
         ("signed-tag", "tag=v1.0?signed", "tag"),
         ("fixed-commit", "commit=1234567890abcdef", "commit"),
@@ -564,7 +544,7 @@ fn stage_rule18_fetches(scratch: &Scratch, dir: &Path) -> (Vec<u8>, Vec<u8>, Vec
 /// disposition rows render in the run-level shape.
 #[test]
 fn rule18_positive_anchors_provider_sums_and_renders_disposition() {
-    let s = Scratch::new("rule18_positive");
+    let s = scratch!("rule18_positive");
     let dir = s.recipe("stable", "rule18", RULE18_PKG);
     let (a, b, _c) = stage_rule18_fetches(&s, &dir);
 
@@ -640,7 +620,7 @@ fn rule18_positive_anchors_provider_sums_and_renders_disposition() {
 /// this test by name.
 #[test]
 fn rule18_violation_integrity_stop_restores_pkgbuild() {
-    let s = Scratch::new("rule18_violation");
+    let s = scratch!("rule18_violation");
     let dir = s.recipe("stable", "rule18v", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     let (a, b, _c) = stage_rule18_fetches(&s, &dir);
@@ -701,7 +681,7 @@ fn rule18_violation_integrity_stop_restores_pkgbuild() {
 /// invent a version, restore the already-rewritten recipe.
 #[test]
 fn provider_outage_defers_and_restores_without_inventing_version() {
-    let s = Scratch::new("provider_outage");
+    let s = scratch!("provider_outage");
     let dir = s.recipe("stable", "outage", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     stage_rule18_fetches(&s, &dir);
@@ -728,7 +708,7 @@ fn provider_outage_defers_and_restores_without_inventing_version() {
 /// freshness is UNVERIFIED and must never fold into "nothing to do".
 #[test]
 fn query_outage_is_query_failed_not_nochange() {
-    let s = Scratch::new("query_outage");
+    let s = scratch!("query_outage");
     let dir = s.recipe("stable", "qout", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
 
@@ -759,7 +739,7 @@ sha256sums=('old' 'SKIP')
 /// inside `prepare()`, never in `source=()` (2026-10-09 gcc-snapshot).
 #[test]
 fn aur_recipe_superset_defers_anchoring_refused_and_restores() {
-    let s = Scratch::new("aur_superset");
+    let s = scratch!("aur_superset");
     let dir = s.recipe("misc", "aur1", AUR_PKG);
     let before = pkgbuild_bytes(&dir);
 
@@ -786,7 +766,7 @@ fn aur_recipe_superset_defers_anchoring_refused_and_restores() {
 /// coverage direction, 2026-10-07 gcc-snapshot).
 #[test]
 fn aur_provider_extras_reported_never_anchored() {
-    let s = Scratch::new("aur_extras");
+    let s = scratch!("aur_extras");
     let dir = s.recipe("misc", "aur2", AUR_PKG);
     let bytes = b"AA".to_vec();
     fs::write(dir.join("a-2.0.tar.gz"), &bytes).unwrap();
@@ -832,7 +812,7 @@ fn aur_provider_extras_reported_never_anchored() {
 /// reference parks the metadata race), with the recipe untouched.
 #[test]
 fn aur_pkgbase_pkgver_mismatch_refuses_to_anchor() {
-    let s = Scratch::new("aur_mismatch");
+    let s = scratch!("aur_mismatch");
     let dir = s.recipe("misc", "aur3", AUR_PKG);
     let before = pkgbuild_bytes(&dir);
 
@@ -884,7 +864,7 @@ fn github_fixture(s: &Scratch, name: &str, release_json: &str) -> PathBuf {
 /// whose source URL is outside the release download pattern can never bind.
 #[test]
 fn github_digest_binds_repo_tag_and_remote_basename() {
-    let s = Scratch::new("github_binding");
+    let s = scratch!("github_binding");
     let release = format!(
         r#"{{"tag_name":"1.1","assets":[
         {{"name":"asset-name.tar.gz","digest":"sha256:{renamed}"}},
@@ -962,7 +942,7 @@ fn github_digest_binds_repo_tag_and_remote_basename() {
 /// loudly recorded — never described as upstream verification.
 #[test]
 fn github_no_published_digest_is_loud_refresh_only() {
-    let s = Scratch::new("github_refresh_only");
+    let s = scratch!("github_refresh_only");
     let release = r#"{"tag_name":"1.1","assets":[{"name":"asset-name.tar.gz"},{"name":"nodash.tar.gz"},{"name":"trap.tar.gz"}]}"#;
     let dir = github_fixture(&s, "gh2", release);
 
@@ -1030,7 +1010,7 @@ fn policy_recipe(s: &Scratch, name: &str, ver: &str, rel: &str, epoch: &str) -> 
 /// version into a downgrade).
 #[test]
 fn arch_policy_never_downgrades_keeps_local_pkgrel_ahead_adopts_repo_pkgrel() {
-    let s = Scratch::new("arch_policy");
+    let s = scratch!("arch_policy");
 
     // Higher local content pkgver is kept even when the repo carries an epoch.
     let dir = policy_recipe(&s, "pol_a", "7.2", "1", "");
@@ -1097,7 +1077,7 @@ fn arch_policy_never_downgrades_keeps_local_pkgrel_ahead_adopts_repo_pkgrel() {
 /// pin a dev-branch build to the repo release.
 #[test]
 fn arch_pkgver_function_recipe_skipped() {
-    let s = Scratch::new("pkgver_function");
+    let s = scratch!("pkgver_function");
     let dir = s.recipe(
         "stable",
         "fnpkg",
@@ -1120,7 +1100,7 @@ fn arch_pkgver_function_recipe_skipped() {
 /// is untouched and the provider is never queried.
 #[test]
 fn arch_path_gate_leaves_non_stable_untouched() {
-    let s = Scratch::new("path_gate");
+    let s = scratch!("path_gate");
     let dir = s.recipe("git", "gitpkg", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     let provider = FakeProvider::new(ProviderFamily::Arch, "1.1");
@@ -1142,7 +1122,7 @@ fn arch_path_gate_leaves_non_stable_untouched() {
 /// the charset gate refuses BEFORE the first write.
 #[test]
 fn charset_refusal_happens_before_first_write() {
-    let s = Scratch::new("charset");
+    let s = scratch!("charset");
     let dir = s.recipe("stable", "unsafe", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     let mut provider = FakeProvider::new(ProviderFamily::Arch, "1.1");
@@ -1168,7 +1148,7 @@ fn charset_refusal_happens_before_first_write() {
 /// committed version's freshness unverified — never the same claim.
 #[test]
 fn unknown_name_is_nochange_query_failure_is_unverified() {
-    let s = Scratch::new("unknown_vs_query_failure");
+    let s = scratch!("unknown_vs_query_failure");
 
     let dir = s.recipe("stable", "unknown", RULE18_PKG);
     let mut provider = FakeProvider::new(ProviderFamily::Arch, "1.1");
@@ -1212,7 +1192,7 @@ sha256sums=('old')
 /// its variables are bumped so it evaluates to the new version.
 #[test]
 fn computed_pkgver_bumps_variables_never_expression() {
-    let s = Scratch::new("computed_pkgver");
+    let s = scratch!("computed_pkgver");
     let dir = s.recipe("stable", "comp", COMPUTED_PKG);
     fs::write(dir.join("c-1.5.tar.gz"), b"CC").unwrap();
 
@@ -1247,7 +1227,7 @@ fn computed_pkgver_bumps_variables_never_expression() {
 /// unchanged recipe.
 #[test]
 fn unsupported_pkgver_expression_refuses_unchanged() {
-    let s = Scratch::new("unsupported_expression");
+    let s = scratch!("unsupported_expression");
     let dir = s.recipe(
         "stable",
         "badexpr",
@@ -1276,7 +1256,7 @@ fn unsupported_pkgver_expression_refuses_unchanged() {
 /// makes staging fail loudly instead of half-writing the recipe.
 #[test]
 fn staged_publish_failure_keeps_recipe_bytes() {
-    let s = Scratch::new("staged_publish");
+    let s = scratch!("staged_publish");
     let dir = s.recipe("stable", "stagefail", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     stage_rule18_fetches(&s, &dir);
@@ -1338,7 +1318,7 @@ fn log_field<'a>(row: &'a str, key: &str) -> &'a str {
 /// so the committed PKGBUILD is never the mutated file.
 #[test]
 fn updpkgsums_rewrites_a_staged_copy_never_the_committed_pkgbuild() {
-    let s = Scratch::new("updpkgsums_staged");
+    let s = scratch!("updpkgsums_staged");
     let dir = s.recipe("stable", "staged", RULE18_PKG);
     let (a, b, _c) = stage_rule18_fetches(&s, &dir);
 
@@ -1372,11 +1352,15 @@ fn updpkgsums_rewrites_a_staged_copy_never_the_committed_pkgbuild() {
 /// restored byte-identical (a genuine mid-rewrite failure, not a no-op path).
 #[test]
 fn updpkgsums_failure_defers_and_restores_byte_identical() {
-    let s = Scratch::new("updpkgsums_failure");
+    let s = scratch!(
+        "updpkgsums_failure",
+        |cmd: &mut std::process::Command, _: &Path| {
+            cmd.env("STUB_UPDPKGSUMS_FAIL", "1");
+        }
+    );
     let dir = s.recipe("stable", "upd", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     stage_rule18_fetches(&s, &dir);
-    std::env::set_var("STUB_UPDPKGSUMS_FAIL", "1");
 
     let provider = FakeProvider::new(ProviderFamily::Arch, "1.1").with_sums(
         vec![("a-1.1.tar.gz", "sha256", &sha256(b"AAA-artifact-bytes"))],
@@ -1399,7 +1383,7 @@ fn updpkgsums_failure_defers_and_restores_byte_identical() {
 /// that merely shares a pattern all survive).
 #[test]
 fn transaction_begin_sweeps_own_staging_litter_only() {
-    let s = Scratch::new("staging_litter");
+    let s = scratch!("staging_litter");
     let dir = policy_recipe(&s, "sweep", "1.0", "1", "");
     fs::write(dir.join(".SRCINFO"), "pkgbase = sweep\n\tpkgver = 1.0\n").unwrap();
     let litter = [
@@ -1464,14 +1448,18 @@ fn transaction_begin_sweeps_own_staging_litter_only() {
 /// run summary must not claim a clean sync.
 #[test]
 fn srcinfo_refresh_failure_folds_into_disposition_line() {
-    let s = Scratch::new("srcinfo_refresh");
+    let s = scratch!(
+        "srcinfo_refresh",
+        |cmd: &mut std::process::Command, _: &Path| {
+            cmd.env("STUB_MAKEPKG_FAIL", "1");
+        }
+    );
     let dir = policy_recipe(&s, "staleinfo", "1.0", "1", "");
     fs::write(
         dir.join(".SRCINFO"),
         "pkgbase = staleinfo\n\tpkgver = 1.0\n",
     )
     .unwrap();
-    std::env::set_var("STUB_MAKEPKG_FAIL", "1");
 
     let mut provider = FakeProvider::new(ProviderFamily::Arch, "1.0");
     provider.answer = Ok(VersionAnswer::Found(VersionFields::parse("1.0-2").unwrap()));
@@ -1492,14 +1480,18 @@ fn srcinfo_refresh_failure_folds_into_disposition_line() {
 /// never fall back to a fetch-generated hash.
 #[test]
 fn missing_updpkgsums_tool_defers_anchoring_refused() {
-    let s = Scratch::new("missing_updpkgsums");
+    let s = scratch!(
+        "missing_updpkgsums",
+        |cmd: &mut std::process::Command, root: &Path| {
+            cmd.env("PATH", root.join("bin"));
+        }
+    );
     let dir = s.recipe("stable", "notool", RULE18_PKG);
     let before = pkgbuild_bytes(&dir);
     stage_rule18_fetches(&s, &dir);
     // PATH = the stub bin only (so no real updpkgsums can shadow the
     // absence) minus the stub itself.
     fs::remove_file(s.bin.join("updpkgsums")).unwrap();
-    s.use_stub_path_only();
 
     let provider = FakeProvider::new(ProviderFamily::Arch, "1.1").with_sums(
         vec![("a-1.1.tar.gz", "sha256", &sha256(b"AAA-artifact-bytes"))],
@@ -1521,7 +1513,7 @@ fn missing_updpkgsums_tool_defers_anchoring_refused() {
 /// directory listing.
 #[test]
 fn vcs_tag_source_verified_via_git_archive() {
-    let s = Scratch::new("vcs_tag");
+    let s = scratch!("vcs_tag");
     let dir = s.recipe(
         "stable",
         "vcspkg",
@@ -1581,7 +1573,7 @@ sha256sums=('SKIP' 'old')
 /// (`hip-runtime` builds `hip-runtime-amd`), under `LC_ALL=C`.
 #[test]
 fn pacman_candidate_order_pkgbase_then_pkgnames() {
-    let s = Scratch::new("pacman_candidates");
+    let s = scratch!("pacman_candidates");
     let dir = s.recipe(
         "stable",
         "hip",

@@ -49,7 +49,7 @@ pub fn signal_lane_code(sig: i32) -> i32 {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     /// `signal(2)`; the handler is a raw pointer so `SIG_DFL` (null) and a
     /// real handler share one declaration.
     fn signal(sig: i32, handler: usize) -> usize;
@@ -321,18 +321,29 @@ mod tests {
         assert_eq!(signal_lane_code(SIGTERM), 143);
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn grace_default_is_thirty_seconds() {
         assert_eq!(STOP_GRACE_DEFAULT_S, 30);
-        // Without the override the default applies; the test process does
-        // not set one.
-        std::env::remove_var("_GSA_STOP_GRACE_S");
-        assert_eq!(stop_grace_seconds(), 30);
-        std::env::set_var("_GSA_STOP_GRACE_S", "2");
-        assert_eq!(stop_grace_seconds(), 2);
-        std::env::set_var("_GSA_STOP_GRACE_S", "nonsense");
-        assert_eq!(stop_grace_seconds(), 30);
-        std::env::remove_var("_GSA_STOP_GRACE_S");
+        for (value, seconds) in [(None, 30), (Some("2"), 2), (Some("nonsense"), 30)] {
+            if run_with_env(|cmd| match value {
+                Some(value) => {
+                    cmd.env("_GSA_STOP_GRACE_S", value);
+                }
+                None => {
+                    cmd.env_remove("_GSA_STOP_GRACE_S");
+                }
+            }) {
+                continue;
+            }
+            if std::env::var("_GSA_STOP_GRACE_S").ok().as_deref() == value {
+                assert_eq!(stop_grace_seconds(), seconds);
+            }
+        }
     }
 
     #[test]

@@ -54,6 +54,9 @@ fn workspace(name: &str) -> (Fixture, PathBuf, PathBuf) {
 
 #[test]
 fn strength1_touches_only_the_named_recipes() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, alpha, beta) = workspace("prune-strength1");
     let keep = alpha.join("keepme.txt");
     std::fs::write(&keep, "keep\n").unwrap();
@@ -129,6 +132,9 @@ fn strength1_touches_only_the_named_recipes() {
 
 #[test]
 fn strength2_removes_archives_but_never_deletes_or_follows_symlinks() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, alpha, beta) = workspace("prune-strength2");
     let target = alpha.join("target.bin");
     std::fs::write(&target, "bytes\n").unwrap();
@@ -176,6 +182,9 @@ fn strength2_removes_archives_but_never_deletes_or_follows_symlinks() {
 
 #[test]
 fn strength3_also_removes_pulled_sources_and_companions() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("prune-strength3");
     let alpha = fx.add_recipe(
         "alpha",
@@ -285,6 +294,9 @@ fn strength3_also_removes_pulled_sources_and_companions() {
 
 #[test]
 fn a_run_referenced_archive_is_never_pruned() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, alpha, beta) = workspace("prune-referenced");
     std::fs::write(alpha.join("src").join("inner.txt"), "still here\n").unwrap();
     let state = fx.state();
@@ -362,6 +374,9 @@ fn seed_live_home(fx: &Fixture, id: &str, pkgbase: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn strength1_prunes_both_homes_for_the_selection() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, alpha, beta) = workspace("prune-strength1-live");
     let (cache, pkgdest) = seed_live_home(&fx, "alpha", "alpha");
     let (beta_cache, beta_pkgdest) = seed_live_home(&fx, "beta", "beta");
@@ -424,6 +439,9 @@ fn strength1_prunes_both_homes_for_the_selection() {
 
 #[test]
 fn strength2_sweeps_archives_in_both_homes() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, alpha, _beta) = workspace("prune-strength2-live");
     let (cache, pkgdest) = seed_live_home(&fx, "alpha", "alpha");
 
@@ -456,6 +474,9 @@ fn strength2_sweeps_archives_in_both_homes() {
 
 #[test]
 fn strength3_prunes_pulled_sources_in_both_homes() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("prune-strength3-live");
     let alpha = fx.add_recipe(
         "alpha",
@@ -533,6 +554,9 @@ fn strength3_prunes_pulled_sources_in_both_homes() {
 
 #[test]
 fn an_unreadable_index_refuses_the_strength_instead_of_keeping_everything() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, alpha, _beta) = workspace("prune-unreadable-index");
     seed_live_home(&fx, "alpha", "alpha");
     let state = fx.state();

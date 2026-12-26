@@ -2,6 +2,7 @@
 name = "gsa-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "The gsa binary: action-pass argv parsing, selection semantics, and the read-only command surface"
 

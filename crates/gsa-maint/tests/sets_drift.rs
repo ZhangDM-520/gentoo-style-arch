@@ -38,6 +38,9 @@ fn sets_fixture(name: &str) -> Fixture {
 
 #[test]
 fn set_drift_is_reported_and_config_is_never_written() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = sets_fixture("sets-drift");
     let state = fx.state();
     let mut err = Vec::new();
@@ -71,6 +74,9 @@ fn set_drift_is_reported_and_config_is_never_written() {
 
 #[test]
 fn world_edits_touch_only_the_kv_side() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = sets_fixture("sets-world");
     let state = fx.state();
     let mut err = Vec::new();
@@ -139,6 +145,9 @@ fn world_edits_touch_only_the_kv_side() {
 
 #[test]
 fn set_edits_touch_only_the_kv_side() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = sets_fixture("sets-edit");
     let state = fx.state();
     let set_file = fx.root.join("config").join("sets").join("myset");
@@ -166,6 +175,9 @@ fn set_edits_touch_only_the_kv_side() {
 
 #[test]
 fn computed_sets_are_listed_but_never_edited() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = sets_fixture("sets-computed");
     let state = fx.state();
 
@@ -193,6 +205,9 @@ fn computed_sets_are_listed_but_never_edited() {
 
 #[test]
 fn stale_set_membership_comes_from_the_side_car_records() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = sets_fixture("sets-stale");
     let state = fx.state();
     let alpha_dir = fx.root.join("packages").join("git").join("alpha");
@@ -225,6 +240,9 @@ fn sets_referenced_answers_run_membership() {
 
 #[test]
 fn set_rows_propagates_unreadable_kv_error() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = sets_fixture("sets-unreadable-kv");
     let dir = fx.root.join("bad-kv-state");
     let bad_state = gsa_state::StateRoot::open_readonly(&dir);

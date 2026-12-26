@@ -3,21 +3,17 @@
 //! helpers driven through PATH stubs (git/pacman/svn/hg/bzr) with an injected
 //! sleeper so nothing here ever sleeps or touches the network.
 //!
-//! Scratch lives under `CARGO_TARGET_TMPDIR` (never `/tmp`); every test that
-//! mutates process env (PATH/TMPDIR/GSA_VCS_SKIP_TOLERANCE) holds `ENV_LOCK`,
-//! so the harness's parallel threads cannot race the environment.
+//! Subprocesses isolate fixture PATH and TMPDIR under `CARGO_TARGET_TMPDIR`.
 //!
 //! Red-first: every family carries a mutated-input negative alongside its
 //! happy path (tampered manifest sha, at-tolerance distance, exit-2 retry
 //! count, fail-closed payload map entries, …) so each check is proven able to
 //! fail.
 
-use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 use gsa_recipe::freshness::*;
@@ -27,35 +23,37 @@ use gsa_recipe::VcsKind;
 // Harness: scratch dirs, env guard, PATH stubs
 // ---------------------------------------------------------------------------
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
 
-struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
-
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
+macro_rules! fixture {
+    ($name:literal $(, $configure:expr)?) => {{
+        let dir = Fixture::path($name);
+        if run_with_env(|cmd| {
+            let path = std::env::join_paths(
+                std::iter::once(dir.join("stubs")).chain(
+                    std::env::var_os("PATH").iter().flat_map(std::env::split_paths)
+                ),
+            ).unwrap();
+            cmd.env("PATH", path)
+                .env("TMPDIR", dir.join("tmp"))
+                .env_remove("GSA_VCS_SKIP_TOLERANCE");
+            $( $configure(cmd, &dir); )?
+        }) {
+            return;
         }
-    }
+        Fixture::new(dir)
+    }};
 }
 
-/// One test's private scratch + PATH stub dir + restored environment.
-/// Field order is load-bearing: fields drop in declaration order, so
-/// `_restore` must be declared BEFORE `_lock` — the environment is restored
-/// while ENV_LOCK is still held, never after it is released (a later test
-/// could otherwise acquire the lock, swap PATH to its own stubs, and have
-/// this test's still-pending restore clobber them).
 struct Fixture {
     #[allow(dead_code)]
     dir: PathBuf,
     stubs: PathBuf,
     recipe: PathBuf,
     log: PathBuf,
-    _restore: EnvRestore,
-    _lock: MutexGuard<'static, ()>,
 }
 
 fn write_script(path: &Path, body: &str) {
@@ -66,34 +64,23 @@ fn write_script(path: &Path, body: &str) {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Fixture {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+    fn path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("freshness-matrix")
-            .join(name);
+            .join(name)
+    }
+
+    fn new(dir: PathBuf) -> Fixture {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("tmp")).unwrap();
         fs::create_dir_all(dir.join("stubs")).unwrap();
         fs::create_dir_all(dir.join("recipe")).unwrap();
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut restore = EnvRestore(Vec::new());
-        for key in ["PATH", "TMPDIR", "GSA_VCS_SKIP_TOLERANCE"] {
-            restore.0.push((key, std::env::var_os(key)));
-        }
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
         let stubs = dir.join("stubs");
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", stubs.display(), old_path.to_string_lossy()),
-        );
-        std::env::set_var("TMPDIR", dir.join("tmp"));
-        std::env::remove_var("GSA_VCS_SKIP_TOLERANCE");
         Fixture {
             dir: dir.clone(),
             log: dir.join("git.log"),
             stubs,
             recipe: dir.join("recipe"),
-            _lock: lock,
-            _restore: restore,
         }
     }
 
@@ -588,7 +575,7 @@ fn verdict_reason(verdict: &Verdict) -> &str {
 
 #[test]
 fn skip_built_verdict_touches_no_network_probe_at_all() {
-    let fx = Fixture::new("skip_built_no_network");
+    let fx = fixture!("skip_built_no_network");
     // A poison git stub: loud failure if anything invokes it. The context
     // carries the precomputed recipe-change gate, so nothing here may fork
     // git — least of all a network probe.
@@ -629,7 +616,7 @@ fn skip_built_verdict_touches_no_network_probe_at_all() {
 
 #[test]
 fn discovery_assigns_longest_prefix_and_groups_by_pv_pr_key() {
-    let fx = Fixture::new("discovery_grouping");
+    let fx = fixture!("discovery_grouping");
     fx.write(
         ".SRCINFO",
         b"pkgbase = p1\npkgver = 1.0\npkgrel = 1\npkgname = p1\npkgname = p1-extra\n",
@@ -676,7 +663,7 @@ fn discovery_assigns_longest_prefix_and_groups_by_pv_pr_key() {
 
 #[test]
 fn discovery_never_counts_a_longer_output_as_a_shorter_one() {
-    let fx = Fixture::new("discovery_longest_prefix");
+    let fx = fixture!("discovery_longest_prefix");
     fx.write(
         ".SRCINFO",
         b"pkgbase = p1\npkgver = 1.0\npkgrel = 1\npkgname = p1\npkgname = p1-extra\n",
@@ -693,7 +680,7 @@ fn discovery_never_counts_a_longer_output_as_a_shorter_one() {
 
 #[test]
 fn discovery_ranks_sets_by_version_before_mtime() {
-    let fx = Fixture::new("discovery_version_rank");
+    let fx = fixture!("discovery_version_rank");
     fx.write(
         ".SRCINFO",
         b"pkgbase = p1\npkgver = 1.0\npkgrel = 1\npkgname = p1\n",
@@ -714,7 +701,7 @@ fn discovery_ranks_sets_by_version_before_mtime() {
 
 #[test]
 fn discovery_keeps_split_outputs_of_one_version_together() {
-    let fx = Fixture::new("discovery_set_scoped");
+    let fx = fixture!("discovery_set_scoped");
     fx.write(
         ".SRCINFO",
         b"pkgbase = p1\npkgver = 1.0\npkgrel = 1\npkgname = p1\npkgname = p1-extra\n",
@@ -742,7 +729,9 @@ fn discovery_keeps_split_outputs_of_one_version_together() {
 
 #[test]
 fn discovery_without_vercmp_keeps_the_mtime_order() {
-    let fx = Fixture::new("discovery_no_vercmp");
+    let fx = fixture!("discovery_no_vercmp", |cmd: &mut Command, dir: &Path| {
+        cmd.env("PATH", dir.join("stubs"));
+    });
     fx.write(
         ".SRCINFO",
         b"pkgbase = p1\npkgver = 1.0\npkgrel = 1\npkgname = p1\n",
@@ -753,7 +742,6 @@ fn discovery_without_vercmp_keeps_the_mtime_order() {
     set_mtime(&high, 100, 0);
     // PATH without vercmp (the stub dir carries no stubs at all): the version
     // rank degrades to the mtime order, never to string order.
-    std::env::set_var("PATH", &fx.stubs);
     let discovery = discover_newest_complete_set(&fx.recipe);
     assert_eq!(discovery.version_key.as_deref(), Some("1.0-1"));
     assert_eq!(discovery.archives, vec![low]);
@@ -761,19 +749,19 @@ fn discovery_without_vercmp_keeps_the_mtime_order() {
 
 #[test]
 fn payload_probe_runs_pacman_through_path() {
-    let fx = Fixture::new("payload_probe");
+    let fx = fixture!("payload_probe", |cmd: &mut Command, dir: &Path| {
+        cmd.env("PACMAN_LOG", dir.join("pacman.log"));
+    });
     let archive = fx.write("p1-1.0-1-x86_64.pkg.tar.zst", b"payload");
     fx.stub_tool("pacman", "echo \"$@\" >> \"$PACMAN_LOG\"; exit 0\n");
-    std::env::set_var("PACMAN_LOG", fx.dir.join("pacman.log"));
     assert!(archive_payload_ok(&archive));
     fx.stub_tool("pacman", "exit 1\n");
     assert!(!archive_payload_ok(&archive));
-    std::env::remove_var("PACMAN_LOG");
 }
 
 #[test]
 fn recipe_changed_since_build_gits_commit_time_with_second_ceil() {
-    let fx = Fixture::new("recipe_change_git");
+    let fx = fixture!("recipe_change_git");
     let pkgbuild = fx.write("PKGBUILD", b"pkgname=p1\n");
     let archive = fx.write("p1-1.0-1-x86_64.pkg.tar.zst", b"archive");
     // Archive mtime 1000.5s → ceil boundary is 1001; a commit AT the ceil
@@ -794,7 +782,7 @@ fn recipe_changed_since_build_gits_commit_time_with_second_ceil() {
 
 #[test]
 fn recipe_changed_since_build_falls_back_to_mtime_without_git() {
-    let fx = Fixture::new("recipe_change_mtime");
+    let fx = fixture!("recipe_change_mtime");
     let pkgbuild = fx.write("PKGBUILD", b"pkgname=p1\n");
     let archive = fx.write("p1-1.0-1-x86_64.pkg.tar.zst", b"archive");
     fx.stub_git("exit 128\n"); // no git metadata at all
@@ -866,7 +854,7 @@ fn baseline_render_parse_round_trips_and_shape_mutations_fail() {
 
 #[test]
 fn record_binds_baseline_to_exact_archive_bytes_atomically() {
-    let fx = Fixture::new("record_happy");
+    let fx = fixture!("record_happy");
     let archive = record_baseline(&fx);
     let manifest = manifest_path(&archive);
     let text = fs::read_to_string(&manifest).unwrap();
@@ -911,7 +899,7 @@ fn record_binds_baseline_to_exact_archive_bytes_atomically() {
 
 #[test]
 fn record_refuses_when_archive_cannot_be_fingerprinted() {
-    let fx = Fixture::new("record_no_fingerprint");
+    let fx = fixture!("record_no_fingerprint");
     fx.stub_git(&format!(
         "case \"$cmd\" in\n  rev-parse) echo '{SHA_LOCAL}' ;;\nesac"
     ));
@@ -936,7 +924,7 @@ fn record_refuses_when_archive_cannot_be_fingerprinted() {
 
 #[test]
 fn record_without_vcs_sources_removes_stale_manifest() {
-    let fx = Fixture::new("record_no_vcs");
+    let fx = fixture!("record_no_vcs");
     let archive = fx.write("p1-1.0-1-x86_64.pkg.tar.zst", b"plain archive");
     let manifest = manifest_path(&archive);
     fs::write(&manifest, "stale").unwrap();
@@ -956,7 +944,7 @@ fn record_without_vcs_sources_removes_stale_manifest() {
 
 #[test]
 fn probe_tampered_manifest_sha_reports_identity_mismatch() {
-    let fx = Fixture::new("probe_tampered_sha");
+    let fx = fixture!("probe_tampered_sha");
     let archive = record_baseline(&fx);
     let manifest = manifest_path(&archive);
     let text = fs::read_to_string(&manifest).unwrap();
@@ -983,7 +971,7 @@ fn probe_tampered_manifest_sha_reports_identity_mismatch() {
 
 #[test]
 fn probe_replaced_archive_bytes_reports_identity_mismatch() {
-    let fx = Fixture::new("probe_replaced_bytes");
+    let fx = fixture!("probe_replaced_bytes");
     let archive = record_baseline(&fx);
     // Same size, different bytes: only the checksum can reject this one.
     fs::write(&archive, b"archive bytes V2").unwrap();
@@ -1004,7 +992,7 @@ fn probe_replaced_archive_bytes_reports_identity_mismatch() {
 
 #[test]
 fn probe_missing_baseline_rebuilds_only_after_refs_are_queryable() {
-    let fx = Fixture::new("probe_missing_baseline");
+    let fx = fixture!("probe_missing_baseline");
     let archive = record_baseline(&fx);
     fs::remove_file(manifest_path(&archive)).unwrap();
     // Queryable ref: rebuild once to record a baseline.
@@ -1062,7 +1050,7 @@ fn probe_missing_baseline_rebuilds_only_after_refs_are_queryable() {
 
 #[test]
 fn probe_moved_ref_waives_within_tolerance_end_to_end() {
-    let fx = Fixture::new("probe_moved_waived");
+    let fx = fixture!("probe_moved_waived");
     let archive = record_baseline(&fx);
     fx.stub_git(&format!(
         "case \"$cmd\" in\n  ls-remote) printf '%s\\t%s\\n' '{SHA_B}' 'refs/heads/main' ;;\n  init) exit 0 ;;\n  fetch) exit 0 ;;\n  rev-list) echo 2 ;;\nesac"
@@ -1121,7 +1109,7 @@ fn probe_moved_ref_waives_within_tolerance_end_to_end() {
 
 #[test]
 fn probe_key_mismatch_names_the_source_and_rebuilds() {
-    let fx = Fixture::new("probe_key_mismatch");
+    let fx = fixture!("probe_key_mismatch");
     let archive = record_baseline(&fx);
     let manifest = manifest_path(&archive);
     let text = fs::read_to_string(&manifest).unwrap();
@@ -1154,7 +1142,7 @@ fn probe_key_mismatch_names_the_source_and_rebuilds() {
 
 #[test]
 fn probe_pinned_commit_mismatch_is_local_inconsistency_without_a_query() {
-    let fx = Fixture::new("probe_pinned");
+    let fx = fixture!("probe_pinned");
     let pinned_entry = "git+https://ex.com/foo.git#commit=abc1234";
     fx.stub_git(&format!(
         "case \"$cmd\" in\n  rev-parse) echo '{SHA_LOCAL}' ;;\nesac"
@@ -1223,7 +1211,7 @@ fn ctx_from_probe(archive: &Path, probe: ArchiveFreshness) -> FreshnessContext {
 
 #[test]
 fn transport_exit_zero_answers_after_one_invocation() {
-    let fx = Fixture::new("transport_ok");
+    let fx = fixture!("transport_ok");
     fx.stub_git("printf '%s\\t%s\\n' 'abcd' 'refs/heads/main'; exit 0\n");
     let mut sleeps = Vec::new();
     let outcome = git_ls_remote(
@@ -1243,7 +1231,7 @@ fn transport_exit_zero_answers_after_one_invocation() {
 
 #[test]
 fn transport_exit_two_is_a_permanent_answer_never_retried() {
-    let fx = Fixture::new("transport_no_such_ref");
+    let fx = fixture!("transport_no_such_ref");
     fx.stub_git("exit 2\n");
     let mut sleeps = Vec::new();
     let outcome = git_ls_remote(
@@ -1264,7 +1252,7 @@ fn transport_exit_two_is_a_permanent_answer_never_retried() {
 
 #[test]
 fn transport_failures_retry_exactly_six_times_with_bounded_backoff() {
-    let fx = Fixture::new("transport_exhausted");
+    let fx = fixture!("transport_exhausted");
     fx.stub_git("exit 128\n");
     let mut sleeps = Vec::new();
     let outcome = git_ls_remote(
@@ -1295,7 +1283,7 @@ fn transport_failures_retry_exactly_six_times_with_bounded_backoff() {
 
 #[test]
 fn advance_distance_measures_and_fails_closed() {
-    let fx = Fixture::new("advance_distance");
+    let fx = fixture!("advance_distance");
     let mut sleeps = Vec::new();
     let scratch_root = fx.dir.join("tmp");
 
@@ -1388,19 +1376,25 @@ fn tolerance_flag_beats_env_and_garbage_warns_loudly() {
 
 #[test]
 fn tolerance_env_reads_the_process_environment() {
-    let fx = Fixture::new("tolerance_env");
-    std::env::set_var("GSA_VCS_SKIP_TOLERANCE", "11");
-    assert_eq!(resolve_vcs_skip_tolerance(None).tolerance, 11);
-    // The flag still beats a valid env value.
-    assert_eq!(resolve_vcs_skip_tolerance(Some(4)).tolerance, 4);
-    std::env::set_var("GSA_VCS_SKIP_TOLERANCE", "banana");
-    let res = resolve_vcs_skip_tolerance(None);
-    assert_eq!(res.tolerance, DEFAULT_VCS_SKIP_TOLERANCE);
-    assert!(res
-        .warning
-        .unwrap()
-        .contains("GSA_VCS_SKIP_TOLERANCE='banana'"));
-    drop(fx); // restores GSA_VCS_SKIP_TOLERANCE
+    for value in ["11", "banana"] {
+        if run_with_env(|cmd| {
+            cmd.env("GSA_VCS_SKIP_TOLERANCE", value);
+        }) || std::env::var("GSA_VCS_SKIP_TOLERANCE").as_deref() != Ok(value)
+        {
+            continue;
+        }
+        let res = resolve_vcs_skip_tolerance(None);
+        if value == "11" {
+            assert_eq!(res.tolerance, 11);
+            assert_eq!(resolve_vcs_skip_tolerance(Some(4)).tolerance, 4);
+        } else {
+            assert_eq!(res.tolerance, DEFAULT_VCS_SKIP_TOLERANCE);
+            assert!(res
+                .warning
+                .unwrap()
+                .contains("GSA_VCS_SKIP_TOLERANCE='banana'"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,7 +1403,7 @@ fn tolerance_env_reads_the_process_environment() {
 
 #[test]
 fn remote_revision_resolves_declared_branch_and_tag_refs() {
-    let fx = Fixture::new("remote_refs");
+    let fx = fixture!("remote_refs");
 
     // Branch: the declared ref, never a bare HEAD.
     fx.stub_git(&format!(
@@ -1447,7 +1441,7 @@ fn remote_revision_resolves_declared_branch_and_tag_refs() {
 
 #[test]
 fn remote_revision_immutable_inputs_never_query_upstream() {
-    let fx = Fixture::new("remote_immutable");
+    let fx = fixture!("remote_immutable");
     fx.stub_git("echo 'git must not be called' >&2; exit 99\n");
 
     // Pinned Git commit: lowercased, no query at all.
@@ -1464,7 +1458,7 @@ fn remote_revision_immutable_inputs_never_query_upstream() {
 
 #[test]
 fn remote_revision_svn_hg_and_bzr_resolve_through_path_stubs() {
-    let fx = Fixture::new("remote_other_vcs");
+    let fx = fixture!("remote_other_vcs");
     fx.stub_tool("svn", "echo 42\n");
     let vref = vcs_source_ref_info("svn+https://ex.com/s").unwrap();
     assert_eq!(vcs_remote_revision(&vref, &mut no_sleeps()).unwrap(), "42");
@@ -1483,7 +1477,7 @@ fn remote_revision_svn_hg_and_bzr_resolve_through_path_stubs() {
 
 #[test]
 fn dangling_srcinfo_never_grants_an_archive_claim() {
-    let fx = Fixture::new("dangling_srcinfo");
+    let fx = fixture!("dangling_srcinfo");
     fs::write(
         fx.recipe.join("PKGBUILD"),
         "pkgname=demo\npkgver=1\npkgrel=1\n",
@@ -1496,7 +1490,7 @@ fn dangling_srcinfo_never_grants_an_archive_claim() {
 
 #[test]
 fn discovery_combines_published_metadata_with_static_fallback() {
-    let fx = Fixture::new("discovery_metadata_fallback");
+    let fx = fixture!("discovery_metadata_fallback");
     fs::write(fx.recipe.join(".SRCINFO"), "pkgbase = demo\npkgver = 1\n").unwrap();
     fs::write(
         fx.recipe.join("PKGBUILD"),

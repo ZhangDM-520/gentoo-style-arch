@@ -5,10 +5,8 @@
 //! scratch tree.
 #![allow(dead_code)]
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use gsa_model::{
@@ -26,50 +24,18 @@ pub const CACHE_DIR: &str = ".gsa-cache";
 /// The pulled-source home `Fixture::with_ctx` pins `SRCDEST` to.
 pub const SRCDEST_DIR: &str = ".gsa-srcdest";
 
-/// The layout seams (`GSA_CONF`/`GSA_BUILD_DIR`/`SRCDEST`) are resolved from
-/// process env, and Rust runs one test binary's tests in parallel threads —
-/// so every ctx pass pins them to THIS fixture's scratch under a crate-wide
-/// lock (tests/lib/rr-v2.bash's `rr2_invoke` guard, mirrored for unit tests:
-/// a scan must never reach the host's real build cache or SRCDEST mirror)
-/// and restores the previous values on the way out.
-static LAYOUT_LOCK: Mutex<()> = Mutex::new(());
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
 
-struct LayoutEnv {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl LayoutEnv {
-    fn pin(root: &Path) -> LayoutEnv {
-        let lock = LAYOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Filesystem-silent: the conf file itself is fixture construction
-        // (`Fixture::new`), because dry-run tests snapshot the tree across
-        // a `with_ctx` pass and must see no change.
-        // SRCDEST is not an environment input any more (§B.11): the fixture
-        // pins it through the `srcdest` key in the gsa.conf that GSA_CONF
-        // points at (`Fixture::new` writes it).
-        let pinned: [(&'static str, OsString); 2] = [
-            ("GSA_CONF", root.join("gsa.conf").into_os_string()),
-            ("GSA_BUILD_DIR", root.join(CACHE_DIR).into_os_string()),
-        ];
-        let mut saved = Vec::new();
-        for (key, value) in pinned {
-            saved.push((key, std::env::var_os(key)));
-            std::env::set_var(key, &value);
-        }
-        LayoutEnv { _lock: lock, saved }
-    }
-}
-
-impl Drop for LayoutEnv {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
+pub fn isolate_layout() -> bool {
+    run_with_env(|cmd| {
+        let root = scratch_dir("layout");
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root)
+            .env("GSA_CONF", root.join("gsa.conf"))
+            .env("GSA_BUILD_DIR", root.join(CACHE_DIR));
+    })
 }
 
 /// A unique scratch directory under the harness `$TMPDIR`, removed first so
@@ -93,7 +59,7 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(name: &str) -> Fixture {
-        let root = scratch_dir(name);
+        let root = isolated_root(|| scratch_dir(name));
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::create_dir_all(root.join("packages")).unwrap();
         std::fs::write(
@@ -177,12 +143,12 @@ impl Fixture {
     }
 
     /// Run one closure with a fully loaded `MaintCtx` over the fixture.
-    /// The layout env is pinned to this fixture's scratch for the closure's
-    /// duration (see [`LayoutEnv`]), so every maintain scan resolves its
-    /// live homes (`<cache>/build|pkg|pkgs`, `SRCDEST`) inside the scratch
-    /// tree and can never touch the host's real ones.
+    /// Layout-sensitive tests enter an isolated fixture environment first.
     pub fn with_ctx<R>(&self, f: impl FnOnce(&gsa_maint::MaintCtx<'_>) -> R) -> R {
-        let _layout_env = LayoutEnv::pin(&self.root);
+        assert_eq!(
+            std::env::var_os("GSA_BUILD_DIR"),
+            Some(self.root.join(CACHE_DIR).into_os_string())
+        );
         let project = gsa_topo::load_project(&self.root).expect("fixture project loads");
         let graph =
             gsa_graph::Graph::build(&project.topology.records).expect("fixture graph builds");

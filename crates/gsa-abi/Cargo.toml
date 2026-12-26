@@ -2,6 +2,7 @@
 name = "gsa-abi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "The ABI subsystem: derived abi-tokens with the abi-rev= override, := subscription records and computed rebuild waves, preserved-libs detection, revdep queries, and the install-seam ABI refusal rows"
 

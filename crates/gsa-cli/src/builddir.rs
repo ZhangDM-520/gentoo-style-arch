@@ -108,6 +108,5 @@ fn operator_path(raw: &str) -> Result<PathBuf, String> {
 /// mirror reads the invocation, so the answer lands there too.
 fn apply(inv: &mut Invocation, root: PathBuf) {
     gsa_model::config::set_build_root_override(root.clone());
-    std::env::set_var("GSA_BUILD_DIR", &root);
     inv.build_dir = Some(root.display().to_string());
 }

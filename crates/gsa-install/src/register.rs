@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-extern "C" {
+unsafe extern "C" {
     fn flock(fd: RawFd, operation: i32) -> i32;
 }
 

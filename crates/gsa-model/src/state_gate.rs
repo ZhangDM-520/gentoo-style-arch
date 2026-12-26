@@ -12,7 +12,7 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-extern "C" {
+unsafe extern "C" {
     fn getuid() -> u32;
 }
 

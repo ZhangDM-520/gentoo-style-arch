@@ -41,6 +41,9 @@ fn doctor_fixture(name: &str) -> Fixture {
 
 #[test]
 fn doctor_names_an_orphan_archive_and_fix_reindexes_it() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-orphan-archive");
     let archive = fx
         .root
@@ -78,6 +81,9 @@ fn doctor_names_an_orphan_archive_and_fix_reindexes_it() {
 
 #[test]
 fn doctor_names_an_orphan_row_and_fix_tombstones_it() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-orphan-row");
     let state = fx.state();
     let archive = fx
@@ -107,6 +113,9 @@ fn doctor_names_an_orphan_row_and_fix_tombstones_it() {
 
 #[test]
 fn an_unreadable_index_is_named_and_refuses_the_repair() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-unreadable-index");
     let archive = fx
         .root
@@ -147,6 +156,9 @@ fn an_unreadable_index_is_named_and_refuses_the_repair() {
 /// absent one.
 #[test]
 fn doctor_names_an_unreadable_side_car_store_instead_of_reading_it_as_empty() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-unreadable-side-car");
     let state = fx.state();
     // A directory where each store file belongs: a read failure, never the
@@ -178,6 +190,9 @@ fn doctor_names_an_unreadable_side_car_store_instead_of_reading_it_as_empty() {
 
 #[test]
 fn fix_dry_run_plans_the_named_repairs_and_mutates_nothing() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-dry-run");
     let state = fx.state();
     let archive = fx
@@ -216,6 +231,9 @@ fn fix_dry_run_plans_the_named_repairs_and_mutates_nothing() {
 
 #[test]
 fn a_failed_repair_is_counted_for_the_refusal_class() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-failure");
     let broken = fx
         .root
@@ -235,6 +253,9 @@ fn a_failed_repair_is_counted_for_the_refusal_class() {
 
 #[test]
 fn audit_report_is_read_only_and_renders_row_grammar() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("audit-report");
     fx.add_recipe(
         "alpha",
@@ -302,6 +323,9 @@ fn audit_report_is_read_only_and_renders_row_grammar() {
 
 #[test]
 fn doctor_scans_the_pkgdest_home_and_attributes_by_pkginfo_truth() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-pkgdest");
     let pkgdest = fx.root.join(common::CACHE_DIR).join("pkgs");
     std::fs::create_dir_all(&pkgdest).unwrap();
@@ -361,6 +385,9 @@ fn doctor_scans_the_pkgdest_home_and_attributes_by_pkginfo_truth() {
 
 #[test]
 fn doctor_and_prune_do_not_tombstone_unreadable_archive_symlink_loop() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("doctor-eloop");
     fx.add_recipe(
         "alpha",
@@ -411,6 +438,9 @@ fn doctor_and_prune_do_not_tombstone_unreadable_archive_symlink_loop() {
 
 #[test]
 fn audit_report_surfaces_unreadable_pkgbuild() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("audit-unreadable-pkgbuild");
     fx.add_recipe(
         "alpha",
@@ -443,6 +473,9 @@ fn audit_report_surfaces_unreadable_pkgbuild() {
 /// it.
 #[test]
 fn doctor_names_a_corrupt_store_row_and_never_applies_its_repair() {
+    if common::isolate_layout() {
+        return;
+    }
     let fx = doctor_fixture("doctor-corrupt-row");
     let state = fx.state();
     let archive = fx

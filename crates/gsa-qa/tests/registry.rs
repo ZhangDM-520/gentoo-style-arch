@@ -18,7 +18,9 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Scratch {
-        let root = std::env::temp_dir().join(format!("gsa-qa-tests-{tag}-{}", std::process::id()));
+        let root = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-qa-tests-{tag}-{}", std::process::id()))
+        });
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::create_dir_all(root.join("packages")).unwrap();
@@ -446,9 +448,21 @@ fn collect_archives_prefers_the_higher_version_over_the_newer_mtime() {
     );
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
+
 #[test]
 fn collect_archives_finds_archives_in_shared_pkgdest() {
     let scratch = Scratch::new("shared-pkgdest");
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &scratch.root);
+        cmd.env("GSA_BUILD_DIR", scratch.root.join("build-cache"));
+    }) {
+        return;
+    }
+
     scratch.recipe(
         "qafoo",
         "pkgbase = qafoo\npkgver = 1.0\npkgrel = 1\npkgname = qafoo\n",
@@ -475,13 +489,7 @@ fn collect_archives_finds_archives_in_shared_pkgdest() {
         builder.into_inner().unwrap().finish().unwrap();
     }
 
-    let prev = std::env::var_os("GSA_BUILD_DIR");
-    std::env::set_var("GSA_BUILD_DIR", &build_dir);
     let archives = collect_archives(&workspace.recipes, &[]);
-    match prev {
-        Some(v) => std::env::set_var("GSA_BUILD_DIR", v),
-        None => std::env::remove_var("GSA_BUILD_DIR"),
-    }
     assert_eq!(
         archives.len(),
         1,

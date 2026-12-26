@@ -497,10 +497,10 @@ shows the resolved root WITH its provenance (`gsa.conf build_dir`,
 environment override is visible before it is accepted; Enter keeps it, an
 absolute or `~/…` path replaces it for that run, `q`/EOF aborts (rc 3,
 `prompt-declined`). The
-answer is pinned process-wide, exported to lane and fetch children through
-`GSA_BUILD_DIR`, and mirrored as `--build-dir PATH` in the continuation. A
-relative path, or an existing non-directory, is a usage error naming
-`--build-dir`. Both spellings are refused by non-build families through the
+answer is pinned in the process configuration, passed as `GSA_BUILD_DIR` in
+the lane and fetch child commands, and mirrored as `--build-dir PATH` in the
+continuation. A relative path or an existing non-directory produces a usage
+error naming `--build-dir`. Both spellings are refused by non-build families through the
 ordinary deferred vocabulary. Pinned by `tests/build-dir-prompt.sh`.
 
 *Amendment (2026-12-15, continuation environment inputs).* Replay uses

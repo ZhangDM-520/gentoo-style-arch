@@ -1229,44 +1229,10 @@ pub fn pacman_delegate(
 mod tests {
     use super::*;
 
-    /// Pin the process-global layout/state seams to one scratch tree for
-    /// the closure (env is process-global and test threads share it), and
-    /// restore whatever was there before on the way out.
-    struct EnvPin {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl EnvPin {
-        fn take(root: &Path) -> EnvPin {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let conf = root.join("gsa.conf");
-            std::fs::write(&conf, "# fixture: empty layers\n").unwrap();
-            let pinned: [(&'static str, std::ffi::OsString); 3] = [
-                ("GSA_CONF", conf.into_os_string()),
-                ("GSA_BUILD_DIR", root.join("cache").into_os_string()),
-                ("GSA_STATE_DIR", root.join("state").into_os_string()),
-            ];
-            let mut saved = Vec::new();
-            for (key, value) in pinned {
-                saved.push((key, std::env::var_os(key)));
-                std::env::set_var(key, &value);
-            }
-            EnvPin { _lock: lock, saved }
-        }
-    }
-
-    impl Drop for EnvPin {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
 
     /// The orphan-archive oracle must see the two homes archives actually
     /// live in: the topology's recipe dirs (§J.2's legacy home) AND the
@@ -1274,10 +1240,19 @@ mod tests {
     /// is a finding, named.
     #[test]
     fn local_db_check_scans_the_pkgdest_home_for_orphans() {
-        let scratch = std::env::temp_dir().join(format!("gsa-cli-query-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
+        let scratch = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-cli-query-{}", std::process::id()))
+        });
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &scratch);
+            cmd.env("GSA_CONF", scratch.join("gsa.conf"));
+            cmd.env("GSA_BUILD_DIR", scratch.join("cache"));
+            cmd.env("GSA_STATE_DIR", scratch.join("state"));
+        }) {
+            return;
+        }
         std::fs::create_dir_all(&scratch).unwrap();
-        let _env = EnvPin::take(&scratch);
+        std::fs::write(scratch.join("gsa.conf"), "# fixture: empty layers\n").unwrap();
 
         // A clean state root; one orphan archive in the live PKGDEST home.
         let pkgdest = scratch.join("cache").join("pkgs");

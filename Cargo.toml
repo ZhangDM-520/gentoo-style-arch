@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 # Recipe build trees land under packages/<tier>/<name>/src/… when a recipe
 # is built in place (makepkg in the recipe dir); cargo's workspace walk-up
 # would otherwise claim them ("current package believes it's in a workspace
@@ -23,7 +23,8 @@ members = [
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.101"
 license = "MIT"
 
 [workspace.dependencies]

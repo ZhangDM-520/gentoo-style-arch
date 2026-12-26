@@ -556,12 +556,23 @@ mod tests {
         dir
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn the_unadvertised_probe_root_override_steers_load() {
         // `_GSA_TEST_PROBE_ROOT` (leading underscore = not an advertised
         // `GSA_` operator knob) redirects the liveness half of rule 25(b)
         // for fixtures; `load_at` remains the direct seam.
-        let root = scratch("probe-root-env");
+        let root = isolated_root(|| scratch("probe-root-env"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+            cmd.env("_GSA_TEST_PROBE_ROOT", root.join("root"));
+        }) {
+            return;
+        }
         let probe = root.join("root");
         fs::create_dir_all(probe.join("usr/lib")).unwrap();
         fs::write(probe.join("usr/lib/libprobe.so.1"), b"\x7fELF").unwrap();
@@ -572,14 +583,7 @@ mod tests {
             "%FILES%\nusr/lib/libprobe.so.1\n",
         );
 
-        let saved = std::env::var_os("_GSA_TEST_PROBE_ROOT");
-        std::env::set_var("_GSA_TEST_PROBE_ROOT", &probe);
-        let db = LocalDb::load(&root);
-        match saved {
-            Some(value) => std::env::set_var("_GSA_TEST_PROBE_ROOT", value),
-            None => std::env::remove_var("_GSA_TEST_PROBE_ROOT"),
-        }
-        let db = db.unwrap();
+        let db = LocalDb::load(&root).unwrap();
         assert!(db.get("probe").is_some(), "the synthetic entry parses");
         assert!(
             db.owns_file("usr/lib/libprobe.so.1"),

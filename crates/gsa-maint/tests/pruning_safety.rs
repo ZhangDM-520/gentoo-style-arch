@@ -178,6 +178,9 @@ fn a_busy_state_lock_never_falls_back() {
 
 #[test]
 fn report_classifies_the_closure_and_names_missing_wanted_names() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, conf) = closure_fixture("ignorepkg-report");
     fx.with_ctx(|ctx| {
         let rows = ignorepkg::report(ctx, &conf).unwrap();
@@ -204,6 +207,9 @@ fn report_classifies_the_closure_and_names_missing_wanted_names() {
 
 #[test]
 fn prune_never_removes_a_name_a_committed_recipe_declares() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, conf) = closure_fixture("ignorepkg-prune");
     let before = std::fs::read_to_string(&conf).unwrap();
 
@@ -247,6 +253,9 @@ fn prune_never_removes_a_name_a_committed_recipe_declares() {
 
 #[test]
 fn backfill_adds_only_missing_names_and_is_idempotent() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("ignorepkg-backfill");
     fx.add_recipe(
         "alpha",
@@ -381,6 +390,9 @@ fn protect_refuses_when_the_history_cannot_be_read() {
 
 #[test]
 fn shipped_names_sees_the_pkgdest_home_too() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("ignorepkg-pkgdest");
     fx.add_recipe(
         "alpha",
@@ -417,6 +429,9 @@ fn shipped_names_sees_the_pkgdest_home_too() {
 
 #[test]
 fn ignorepkg_prune_refuses_when_config_db_fails() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("ignorepkg-bad-conf");
     fx.add_recipe(
         "alpha",
@@ -453,6 +468,9 @@ fn ignorepkg_prune_refuses_when_config_db_fails() {
 
 #[test]
 fn strength3_cleans_unbuilt_live_staging_without_srcinfo_metadata() {
+    if common::isolate_layout() {
+        return;
+    }
     let mut fx = Fixture::new("prune-s3-no-meta");
     fx.add_recipe(
         "alpha",

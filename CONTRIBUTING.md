@@ -54,8 +54,8 @@ gsa -Ma                                      # audit lints are report-only; read
   items you ran, and report any deviation (a `GSA_TEST_GSA_BIN` run, a missing
   recipe checkout) rather than presenting it as a full pass.
 - **Formatting is gated.** Use `tools/fmt.sh` (`--write` to apply): `cargo fmt`
-  shells out to `cargo-fmt`, which aborts at startup on the nightly toolchain
-  this repository builds with, so the script calls `rustfmt` directly.
+  shells out to `cargo-fmt`. The script calls `rustfmt` directly so the check
+  also works on nightly toolchains where the wrapper fails at startup.
 - `tests/run-all.sh` defaults to the installed `/usr/bin/gsa` — the contract's
   smoke-the-shipped-binary rule — and prints the binary and its owning package.
   `GSA_TEST_GSA_BIN=$PWD/target/release/gsa` is the explicit pre-install

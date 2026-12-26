@@ -27,7 +27,7 @@ fn on_path(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-extern "C" {
+unsafe extern "C" {
     #[link_name = "kill"]
     fn kill_syscall(pid: i32, sig: i32) -> i32;
 }
@@ -79,6 +79,9 @@ pub fn spawn(
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .process_group(0);
+    if let Some(root) = gsa_model::config::build_root_override() {
+        cmd.env("GSA_BUILD_DIR", root);
+    }
     cmd.spawn()
 }
 

@@ -7,7 +7,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gsa_install::{
@@ -1321,11 +1320,7 @@ fn rollback_registration_names_on_the_interrupt_set() {
 // Selection ranks archives by canonical version first and breaks version ties
 // (and unrankable pairs) by mtime: a same-version rebuild with a newer mtime
 // must never shadow a higher-version archive into an `already-current` skip.
-// Ranking resolves `vercmp` through PATH, so the fixtures whose outcome
-// DEPENDS on version order hold `ENV_LOCK` against the one fixture that
-// empties PATH — the others are deliberately fallback-invariant.
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+// The no-vercmp case sets PATH in its own subprocess.
 
 fn discovered_archives(found: &gsa_install::RecipeArchives) -> Vec<PathBuf> {
     found.candidates.iter().map(|c| c.archive.clone()).collect()
@@ -1333,7 +1328,6 @@ fn discovered_archives(found: &gsa_install::RecipeArchives) -> Vec<PathBuf> {
 
 #[test]
 fn discovery_ranks_by_version_before_mtime() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("version-rank");
     let recipe = dir.join("recipe");
     std::fs::create_dir_all(&recipe).unwrap();
@@ -1374,7 +1368,6 @@ fn discovery_reports_a_dangling_archive_symlink_as_unreadable() {
     // dangling symlink, a symlink loop and an unreadable file alike, so
     // gating on it made a damaged archive look ABSENT — the very archive the
     // operator pointed at then reported as an empty list.
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("dangling-archive");
     let recipe = dir.join("recipe");
     std::fs::create_dir_all(&recipe).unwrap();
@@ -1398,7 +1391,6 @@ fn discovery_reports_a_dangling_archive_symlink_as_unreadable() {
 
 #[test]
 fn discovery_ranks_versions_numerically_not_lexically() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("version-lexical");
     let recipe = dir.join("recipe");
     std::fs::create_dir_all(&recipe).unwrap();
@@ -1476,10 +1468,20 @@ fn discovery_keeps_split_outputs_of_one_version_together() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
+
 #[test]
 fn discovery_without_vercmp_keeps_the_mtime_order() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = scratch("no-vercmp");
+    let dir = isolated_root(|| scratch("no-vercmp"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+        cmd.env("PATH", dir.join("path"));
+    }) {
+        return;
+    }
     let recipe = dir.join("recipe");
     std::fs::create_dir_all(&recipe).unwrap();
     std::fs::write(recipe.join(".SRCINFO"), "pkgbase = foo\npkgname = foo\n").unwrap();
@@ -1494,14 +1496,7 @@ fn discovery_without_vercmp_keeps_the_mtime_order() {
     // order (which would pick the 2.0-1 archive here).
     let empty_path = dir.join("path");
     std::fs::create_dir_all(&empty_path).unwrap();
-    let saved = std::env::var_os("PATH");
-    std::env::set_var("PATH", &empty_path);
-    let found = discover_recipe(&recipe);
-    match saved {
-        Some(path) => std::env::set_var("PATH", path),
-        None => std::env::remove_var("PATH"),
-    }
-    let found = found.unwrap();
+    let found = discover_recipe(&recipe).unwrap();
     assert_eq!(
         discovered_archives(&found),
         vec![low],
@@ -1825,7 +1820,6 @@ fn discovery_skips_a_fifo_that_would_hang_the_open() {
     // (measured: a bare `exec 3<input-fifo` never returns). A special file is
     // not a damaged archive — it is not an archive — so it is skipped, while
     // the dangling symlink above stays reportable.
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("fifo-archive");
     let recipe = dir.join("recipe");
     std::fs::create_dir_all(&recipe).unwrap();

@@ -340,23 +340,20 @@ pub fn answer(words: &[String], names: impl FnOnce() -> Names) -> Answer {
 
     // `--toolchain=gc`: the value rides in the same token as the flag, so a
     // candidate has to spell the whole token back.
-    if let Some(rest) = partial.strip_prefix("--") {
-        if let Some((name, value)) = rest.split_once('=') {
-            if let Some(spec) = flag_spec(name) {
-                if spec.takes_value && family.is_none_or(|f| spec.applies_to(f)) {
-                    return match value_answer(spec.name, value) {
-                        Answer::Values(list) => Answer::Values(
-                            list.into_iter()
-                                .map(|(candidate, description)| {
-                                    (format!("--{name}={candidate}"), description)
-                                })
-                                .collect(),
-                        ),
-                        Answer::Files => Answer::Files,
-                    };
-                }
-            }
-        }
+    if let Some(rest) = partial.strip_prefix("--")
+        && let Some((name, value)) = rest.split_once('=')
+        && let Some(spec) = flag_spec(name)
+        && spec.takes_value
+        && family.is_none_or(|f| spec.applies_to(f))
+    {
+        return match value_answer(spec.name, value) {
+            Answer::Values(list) => Answer::Values(
+                list.into_iter()
+                    .map(|(candidate, description)| (format!("--{name}={candidate}"), description))
+                    .collect(),
+            ),
+            Answer::Files => Answer::Files,
+        };
     }
 
     if partial.starts_with('-') {

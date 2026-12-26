@@ -878,10 +878,6 @@ fn pacman_db_path() -> Result<(PathBuf, Option<String>), String> {
 mod tests {
     use super::*;
 
-    /// PATH-mutating tests serialize: the probe resolves `pacman-conf`
-    /// through the process-global PATH.
-    static PATH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gsa-lock-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -987,12 +983,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn lock_probe_never_deletes_the_lock_file() {
-        let _guard = PATH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = scratch("probe");
+        let dir = isolated_root(|| scratch("probe"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        }) {
+            return;
+        }
         let lock = dir.join("db.lck");
         std::fs::write(&lock, "").unwrap();
         // Route the probe at the scratch db by shadowing pacman-conf.
@@ -1002,12 +1013,9 @@ mod tests {
         std::fs::write(&stub, format!("#!/bin/sh\necho '{}'\n", dir.display())).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{}", bin.display(), path));
         let mut out = Vec::new();
         let mut err = Vec::new();
         let rc = pacman_lock_probe(&mut out, &mut err);
-        std::env::set_var("PATH", path);
         assert_eq!(rc, 0);
         let text = String::from_utf8_lossy(&out).into_owned();
         assert!(text.contains("lock:"), "{text}");
@@ -1171,29 +1179,35 @@ mod tests {
         assert!(!arg_in_state("/var/lib/gsa-extra", "/var/lib/gsa"));
     }
 
-    fn shadow_pacman_conf(dir: &Path, body: &str) -> String {
+    fn shadow_pacman_conf(dir: &Path, body: &str) {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let stub = bin.join("pacman-conf");
         std::fs::write(&stub, body).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{}", bin.display(), path));
-        path
     }
 
     #[test]
     fn lock_probe_fails_loud_when_pacman_conf_errors() {
-        let _guard = PATH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = scratch("conf-err");
-        let path = shadow_pacman_conf(&dir, "#!/bin/sh\necho boom >&2\nexit 3\n");
+        let dir = isolated_root(|| scratch("conf-err"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        }) {
+            return;
+        }
+        shadow_pacman_conf(&dir, "#!/bin/sh\necho boom >&2\nexit 3\n");
         let mut out = Vec::new();
         let mut err = Vec::new();
         let rc = pacman_lock_probe(&mut out, &mut err);
-        std::env::set_var("PATH", path);
         assert_ne!(
             rc, 0,
             "a pacman-conf that exists but errors must fail loud, never silently mean /var/lib/pacman"
@@ -1205,19 +1219,19 @@ mod tests {
 
     #[test]
     fn lock_probe_announces_the_fallback_when_pacman_conf_is_missing() {
-        let _guard = PATH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = scratch("conf-missing");
+        let dir = isolated_root(|| scratch("conf-missing"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("PATH", dir.join("bin"));
+        }) {
+            return;
+        }
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
         // No pacman-conf anywhere on PATH.
-        std::env::set_var("PATH", bin.display().to_string());
         let mut out = Vec::new();
         let mut err = Vec::new();
         let rc = pacman_lock_probe(&mut out, &mut err);
-        std::env::set_var("PATH", path);
         assert_eq!(rc, 0, "the lock report itself is report-only (§D.1)");
         let text = String::from_utf8_lossy(&err).into_owned();
         assert!(
@@ -1234,21 +1248,29 @@ mod tests {
 
     #[test]
     fn lock_probe_reports_non_notfound_stat_error_instead_of_free() {
-        let _guard = PATH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = scratch("stat-err");
+        let dir = isolated_root(|| scratch("stat-err"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        }) {
+            return;
+        }
         let not_a_dir = dir.join("not-a-dir");
         std::fs::write(&not_a_dir, "file").unwrap();
-        let saved_path = std::env::var("PATH").unwrap_or_default();
-        let path = shadow_pacman_conf(
+        shadow_pacman_conf(
             &dir,
             &format!("#!/bin/sh\necho '{}'\n", not_a_dir.display()),
         );
         let mut out = Vec::new();
         let mut err = Vec::new();
         let rc = pacman_lock_probe(&mut out, &mut err);
-        std::env::set_var("PATH", path);
         assert_ne!(
             rc, 0,
             "ENOTDIR on db.lck must fail instead of returning 0/free"
@@ -1261,7 +1283,6 @@ mod tests {
             !out_str.lines().any(|line| line == "status: free"),
             "ENOTDIR must never misreport status: free: {out_str}"
         );
-        std::env::set_var("PATH", saved_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

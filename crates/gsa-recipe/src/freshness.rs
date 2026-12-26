@@ -359,10 +359,12 @@ pub fn collect_archive_evidence(
                 std::fs::metadata(recipe_dir.join("PKGBUILD")).and_then(|m| m.modified());
             for archive in &ctx.discovery.archives {
                 let recorded = crate::pkginfo::buildinfo_field(archive, "pkgbuild_sha256sum");
-                if let Some(built) = recorded {
-                    if current_hash != built {
-                        ctx.recipe_changed_since.push(archive.clone());
-                    }
+                if let Some(built) = recorded.as_ref()
+                    && &current_hash != built
+                {
+                    ctx.recipe_changed_since.push(archive.clone());
+                }
+                if recorded.is_some() {
                     continue;
                 }
                 match recipe_time {
@@ -1919,16 +1921,20 @@ mod discovery_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn list_archives_propagates_layout_error_instead_of_legacy_fallback() {
-        let dir = recipe_with_srcinfo("layout-err");
-        let prev = std::env::var_os("GSA_CONF");
-        std::env::set_var("GSA_CONF", "/nonexistent-gsa-conf-freshness.conf");
-        let res = super::discover_current_set(&dir);
-        match prev {
-            Some(v) => std::env::set_var("GSA_CONF", v),
-            None => std::env::remove_var("GSA_CONF"),
+        if run_with_env(|cmd| {
+            cmd.env("GSA_CONF", "/nonexistent-gsa-conf-freshness.conf");
+        }) {
+            return;
         }
+        let dir = recipe_with_srcinfo("layout-err");
+        let res = super::discover_current_set(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             !res.established,

@@ -164,6 +164,7 @@ if [[ " $* " == *" --verifysource "* ]]; then
     exit 0
 fi
 printf 'BUILD_START %s %s\n' "$id" "$(date +%s%N)" >>"$log"
+printf 'BUILD_CACHE %s %s\n' "$id" "${PKGDEST:-}" >>"$log"
 sleep "${GSA_FAKE_BUILD_SECONDS:-0}"
 printf 'BUILD_END %s %s\n' "$id" "$(date +%s%N)" >>"$log"
 : >"$PWD/$id-1.0.0-1-any.pkg.tar.zst"
@@ -302,7 +303,9 @@ if want a; then
         export PATH="$fixture/a/bin:$PATH"
         export GSA_FAKE_BUILD_SECONDS=2
 
-        run_engine "$ws" -B --state-dir "$ws/state" p1
+        export GSA_BUILD_DIR="$fixture/a/stale cache"
+        chosen="$fixture/a/chosen cache"
+        run_engine "$ws" -B --state-dir "$ws/state" --build-dir "$chosen" p1
         [ "$FIXTURE_RC" = 0 ] || fail_out "a: fetch-ahead must not change the run's fate (rc $FIXTURE_RC):"
 
         b1=$(event_ts BUILD_START p1)
@@ -317,6 +320,14 @@ if want a; then
         [ "$b1" -lt "$f2" ] || fail "a: p2's fetch ($f2) must start while p1 compiles (build start $b1)" "$GSA_FAKE_FETCH_LOG"
         [ "$f2" -lt "$e1" ] || fail "a: p2's fetch ($f2) must start before p1's build ends ($e1)" "$GSA_FAKE_FETCH_LOG"
         [ "$(fetch_attempts p2)" = 1 ] || fail "a: p2 must fetch exactly once" "$GSA_FAKE_FETCH_LOG"
+        missing_cache=()
+        grep -qF "BUILD_CACHE p1 $chosen/pkgs" "$GSA_FAKE_FETCH_LOG" \
+            || missing_cache+=("the lane did not use the selected cache")
+        grep -F 'FETCH_CONF p2 ' "$GSA_FAKE_FETCH_LOG" | grep -qF " $chosen/" \
+            || missing_cache+=("the fetch did not use the selected cache")
+        if (("${#missing_cache[@]}")); then
+            fail "a: ${missing_cache[*]}" "$GSA_FAKE_FETCH_LOG"
+        fi
 
         [ "$(rr2_outcome p1 status <<<"$FIXTURE_OUTPUT")" = succeeded ] || fail_out "a: p1 row must succeed:"
         [ "$(rr2_outcome p2 status <<<"$FIXTURE_OUTPUT")" = succeeded ] || fail_out "a: p2 row must succeed:"

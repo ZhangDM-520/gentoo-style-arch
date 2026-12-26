@@ -40,7 +40,8 @@ carries one.
 
 ## Quickstart
 
-Development, from an Arch-based system:
+Development on Arch requires Rust 1.101 or newer. Arch's `rust` package
+provides both rustc and Cargo. The workspace uses edition 2024.
 
 ```sh
 cargo build --release      # ./target/release/gsa

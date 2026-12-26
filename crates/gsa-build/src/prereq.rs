@@ -130,20 +130,23 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// PATH is process-global: these tests serialize.
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
 
     fn with_path(f: impl FnOnce(&std::path::Path)) {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = std::env::temp_dir().join(format!("gsa-prereq-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-prereq-{}", std::process::id()))
+        });
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("PATH", &dir);
+        }) {
+            return;
+        }
         std::fs::create_dir_all(&dir).unwrap();
-        let saved = std::env::var_os("PATH");
-        std::env::set_var("PATH", &dir);
         f(&dir);
-        std::env::set_var("PATH", saved.unwrap_or_default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -166,11 +169,16 @@ mod tests {
 
     #[test]
     fn a_site_config_that_links_elsewhere_does_not_require_mold() {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = std::env::temp_dir().join(format!("gsa-prereq-conf-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-prereq-conf-{}", std::process::id()))
+        });
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("PATH", &dir);
+            cmd.env("GSA_CONF_DIR", &dir);
+        }) {
+            return;
+        }
         std::fs::create_dir_all(&dir).unwrap();
         // A site that replaces BOTH linker lines: gcc's C links and rustc's
         // link-arg. Refusing this host for a missing mold would be a false
@@ -182,13 +190,7 @@ mod tests {
             )
             .unwrap();
         }
-        let saved_conf = std::env::var_os("GSA_CONF_DIR");
-        let saved_path = std::env::var_os("PATH");
-        std::env::set_var("GSA_CONF_DIR", &dir);
-        std::env::set_var("PATH", &dir);
         let answered = missing(&[gsa_model::toolchain::Toolchain::Gcc]);
-        std::env::set_var("GSA_CONF_DIR", saved_conf.unwrap_or_default());
-        std::env::set_var("PATH", saved_path.unwrap_or_default());
         let _ = std::fs::remove_dir_all(&dir);
         // fakeroot is still absent, but mold is not required by this config.
         assert_eq!(

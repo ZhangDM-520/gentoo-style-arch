@@ -11,12 +11,10 @@
 //! — a checker that cannot fail is itself caught here.
 
 use std::cell::Cell;
-use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use gsa_recipe::toolchain::{
     check_identity, clean_targets, clean_targets_in, force_queue, gcc_identity, marker_path,
@@ -25,37 +23,10 @@ use gsa_recipe::toolchain::{
     IdentityState, ProbeStatus, Remediation, GCC_UNAVAILABLE_IDENTITY,
 };
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-/// Serialises every test that mutates the process environment (PATH, TMPDIR,
-/// USER) or spawns PATH-resolved stubs, and restores the environment on
-/// drop: the Rust harness runs tests as parallel threads of ONE process, and
-/// env mutation is process-global.
-struct EnvGuard {
-    _lock: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl EnvGuard {
-    fn lock() -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let saved = ["PATH", "TMPDIR", "USER", "GSA_CONF"]
-            .map(|key| (key, std::env::var_os(key)))
-            .to_vec();
-        EnvGuard { _lock: lock, saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
 
 static SCRATCH_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -280,7 +251,13 @@ fn identity_marker_round_trip() {
 
 #[test]
 fn gcc_identity_reads_the_first_build_line_under_lc_all_c() {
-    let root = scratch("gcc-first-line");
+    let root = isolated_root(|| scratch("gcc-first-line"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let log = root.join("gcc.log");
@@ -291,8 +268,6 @@ fn gcc_identity_reads_the_first_build_line_under_lc_all_c() {
         )
         .replace("@@LOG@@", &log.display().to_string());
     write_exec(&bin.join("gcc"), &body);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     assert_eq!(
         gcc_identity().unwrap(),
         "gcc (fixture) 17.0.0 20260906",
@@ -307,11 +282,15 @@ fn gcc_identity_reads_the_first_build_line_under_lc_all_c() {
 
 #[test]
 fn gcc_identity_sentinel_when_gcc_is_absent() {
-    let root = scratch("gcc-absent");
+    let root = isolated_root(|| scratch("gcc-absent"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     assert_eq!(
         gcc_identity().unwrap(),
         GCC_UNAVAILABLE_IDENTITY,
@@ -321,7 +300,13 @@ fn gcc_identity_sentinel_when_gcc_is_absent() {
 
 #[test]
 fn gcc_identity_errors_when_the_build_line_is_unusable() {
-    let root = scratch("gcc-broken");
+    let root = isolated_root(|| scratch("gcc-broken"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let log = root.join("gcc.log");
@@ -332,8 +317,6 @@ fn gcc_identity_errors_when_the_build_line_is_unusable() {
             log.display()
         ),
     );
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let err = gcc_identity().unwrap_err().to_string();
     assert!(
         err.contains("could not determine the GCC build identity"),
@@ -542,13 +525,17 @@ fn clean_targets_scopes_implicit_pkgbase_and_refuses_unproven_tree_names() {
 
 #[test]
 fn clean_targets_refuses_an_unusable_layout_instead_of_degrading() {
-    let _env = EnvGuard::lock();
-    let root = scratch("clean-targets-unusable-layout");
+    let root = isolated_root(|| scratch("clean-targets-unusable-layout"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("GSA_CONF", root.join("gsa.conf"));
+    }) {
+        return;
+    }
     let recipe = recipe_fixture(&root);
     // An unknown gsa.conf key is a named error, so the layout cannot resolve.
     let conf = root.join("gsa.conf");
     fs::write(&conf, "not_a_key = 1\n").unwrap();
-    std::env::set_var("GSA_CONF", &conf);
 
     let error = clean_targets(&recipe)
         .err()
@@ -650,7 +637,13 @@ fn rustc_body(log: &Path, rc: u32, create_output: bool) -> String {
 
 #[test]
 fn probe_skips_and_never_invokes_rustc_without_house_rust_git() {
-    let root = scratch("probe-skip-no-rust-git");
+    let root = isolated_root(|| scratch("probe-skip-no-rust-git"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = stub_bin(&root);
     let pacman_log = root.join("pacman.log");
     let rustc_log = root.join("rustc.log");
@@ -658,8 +651,6 @@ fn probe_skips_and_never_invokes_rustc_without_house_rust_git() {
     stub_rc(&bin, "pacman", PACMAN_TMPL, &pacman_log, 1);
     write_exec(&bin.join("rustc"), &rustc_body(&rustc_log, 0, true));
     stub_rc(&bin, "cargo", CARGO_TMPL, &cargo_log, 0);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let base = probe_scratch_base(&root.join("scratch"), "tester");
     match rustc_sanity_probe(&base) {
         ProbeStatus::Skipped { reason } => assert!(
@@ -680,12 +671,16 @@ fn probe_skips_and_never_invokes_rustc_without_house_rust_git() {
 
 #[test]
 fn probe_skips_when_rustc_is_not_on_path() {
-    let root = scratch("probe-skip-no-rustc");
+    let root = isolated_root(|| scratch("probe-skip-no-rustc"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = stub_bin(&root);
     let pacman_log = root.join("pacman.log");
     stub_rc(&bin, "pacman", PACMAN_TMPL, &pacman_log, 0);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let scratch_dir = root.join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
     let base = probe_scratch_base(&scratch_dir, "tester");
@@ -702,7 +697,13 @@ fn probe_skips_when_rustc_is_not_on_path() {
 
 #[test]
 fn probe_ok_scratch_lives_under_the_resolved_base_and_is_removed() {
-    let root = scratch("probe-ok");
+    let root = isolated_root(|| scratch("probe-ok"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = stub_bin(&root);
     let pacman_log = root.join("pacman.log");
     let rustc_log = root.join("rustc.log");
@@ -710,8 +711,6 @@ fn probe_ok_scratch_lives_under_the_resolved_base_and_is_removed() {
     stub_rc(&bin, "pacman", PACMAN_TMPL, &pacman_log, 0);
     write_exec(&bin.join("rustc"), &rustc_body(&rustc_log, 0, true));
     stub_rc(&bin, "cargo", CARGO_TMPL, &cargo_log, 0);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let scratch_dir = root.join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
     let base = probe_scratch_base(&scratch_dir, "tester");
@@ -748,7 +747,13 @@ fn probe_ok_scratch_lives_under_the_resolved_base_and_is_removed() {
 
 #[test]
 fn probe_failure_detail_names_the_skew_and_both_recovery_options() {
-    let root = scratch("probe-fail-rustc");
+    let root = isolated_root(|| scratch("probe-fail-rustc"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = stub_bin(&root);
     let pacman_log = root.join("pacman.log");
     let rustc_log = root.join("rustc.log");
@@ -756,8 +761,6 @@ fn probe_failure_detail_names_the_skew_and_both_recovery_options() {
     stub_rc(&bin, "pacman", PACMAN_TMPL, &pacman_log, 0);
     write_exec(&bin.join("rustc"), &rustc_body(&rustc_log, 139, false));
     stub_rc(&bin, "cargo", CARGO_TMPL, &cargo_log, 0);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let scratch_dir = root.join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
     let base = probe_scratch_base(&scratch_dir, "tester");
@@ -783,7 +786,13 @@ fn probe_failure_detail_names_the_skew_and_both_recovery_options() {
 
 #[test]
 fn falsify_probe_failure_checker_names_the_missing_recovery_option() {
-    let root = scratch("probe-detail-falsify");
+    let root = isolated_root(|| scratch("probe-detail-falsify"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = stub_bin(&root);
     let pacman_log = root.join("pacman.log");
     let rustc_log = root.join("rustc.log");
@@ -791,8 +800,6 @@ fn falsify_probe_failure_checker_names_the_missing_recovery_option() {
     stub_rc(&bin, "pacman", PACMAN_TMPL, &pacman_log, 0);
     write_exec(&bin.join("rustc"), &rustc_body(&rustc_log, 139, false));
     stub_rc(&bin, "cargo", CARGO_TMPL, &cargo_log, 0);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let scratch_dir = root.join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
     let base = probe_scratch_base(&scratch_dir, "tester");
@@ -819,7 +826,13 @@ fn falsify_probe_failure_checker_names_the_missing_recovery_option() {
 
 #[test]
 fn probe_fails_when_the_cargo_probe_fails() {
-    let root = scratch("probe-fail-cargo");
+    let root = isolated_root(|| scratch("probe-fail-cargo"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("PATH", root.join("bin"));
+    }) {
+        return;
+    }
     let bin = stub_bin(&root);
     let pacman_log = root.join("pacman.log");
     let rustc_log = root.join("rustc.log");
@@ -827,8 +840,6 @@ fn probe_fails_when_the_cargo_probe_fails() {
     stub_rc(&bin, "pacman", PACMAN_TMPL, &pacman_log, 0);
     write_exec(&bin.join("rustc"), &rustc_body(&rustc_log, 0, true));
     stub_rc(&bin, "cargo", CARGO_TMPL, &cargo_log, 3);
-    let _env = EnvGuard::lock();
-    std::env::set_var("PATH", &bin);
     let scratch_dir = root.join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
     let base = probe_scratch_base(&scratch_dir, "tester");
@@ -849,16 +860,20 @@ fn probe_fails_when_the_cargo_probe_fails() {
 
 #[test]
 fn resolve_probe_scratch_honours_tmpdir_and_sanitizes_the_user_tag() {
-    let root = scratch("probe-scratch-resolution");
+    let root = isolated_root(|| scratch("probe-scratch-resolution"));
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &root);
+        cmd.env("TMPDIR", root.join("tmpx"));
+        cmd.env("USER", "we-ird.user");
+    }) {
+        return;
+    }
     assert_eq!(sanitize_user_tag("ok_User9"), "ok_User9");
     assert_eq!(
         sanitize_user_tag("we-ird.user"),
         "we_ird_user",
         "only [A-Za-z0-9_] survives; every other character becomes one _"
     );
-    let _env = EnvGuard::lock();
-    std::env::set_var("TMPDIR", root.join("tmpx"));
-    std::env::set_var("USER", "we-ird.user");
     assert_eq!(
         resolve_probe_scratch(),
         root.join("tmpx").join("build_all_rustc_probe_we_ird_user"),

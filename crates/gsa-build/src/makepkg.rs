@@ -483,25 +483,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn srcdest_is_absolutized_and_overrides_inherited_env() {
-        struct EnvGuard {
-            vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        let dir = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-makepkg-srcdest-{}", std::process::id()))
+        });
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("HOME", dir.join("home"));
+            cmd.env("GSA_CONF", dir.join("gsa.conf"));
+            cmd.env("SRCDEST", "/tmp/inherited-leak");
+        }) {
+            return;
         }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                for (k, v) in self.vars.drain(..) {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("gsa-makepkg-srcdest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let conf = dir.join("gsa.conf");
@@ -513,17 +512,6 @@ mod tests {
             pkgdest: dir.join("pkgs"),
             root: dir.clone(),
         };
-
-        let _guard = EnvGuard {
-            vars: vec![
-                ("GSA_CONF", std::env::var_os("GSA_CONF")),
-                ("HOME", std::env::var_os("HOME")),
-                ("SRCDEST", std::env::var_os("SRCDEST")),
-            ],
-        };
-        std::env::set_var("HOME", &home);
-        std::env::set_var("GSA_CONF", &conf);
-        std::env::set_var("SRCDEST", "/tmp/inherited-leak");
 
         let cmd_set = makepkg_command_in(
             Path::new("/recipes/pkg"),
@@ -545,8 +533,6 @@ mod tests {
             gsa_model::toolchain::Toolchain::Gcc,
         )
         .expect("resolved layout");
-
-        drop(_guard);
 
         let src_val = cmd_set
             .get_envs()

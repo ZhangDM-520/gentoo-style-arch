@@ -21,7 +21,7 @@ use gsa_build::lane::run_lane_job;
 use gsa_model::LaneOutcome;
 use gsa_sched::signals;
 
-extern "C" {
+unsafe extern "C" {
     fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
 }
 
@@ -71,9 +71,36 @@ fn workspace() -> (PathBuf, PathBuf) {
     (ws, marker)
 }
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
+
 #[test]
 fn a_pending_receipt_never_spawns_makepkg_and_settles_interrupted() {
-    let (ws, marker) = workspace();
+    let (ws, marker) = if let Some(root) = std::env::var_os("_GSA_ISOLATED_TEST_ROOT") {
+        let ws = PathBuf::from(root);
+        let marker = ws.join("makepkg-spawned");
+        (ws, marker)
+    } else {
+        workspace()
+    };
+    if run_with_env(|cmd| {
+        cmd.env("_GSA_ISOLATED_TEST_ROOT", &ws)
+            .env("GSA_STATE_DIR", ws.join("state"))
+            .env("GSA_BUILD_DIR", ws.join("cache"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    ws.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .current_dir(&ws);
+    }) {
+        return;
+    }
     let result_path = ws.join("state/runs/test/p1.result");
     std::fs::create_dir_all(result_path.parent().unwrap()).unwrap();
     // The FIFO hold: the lane's log open blocks here until a reader exists.
@@ -85,17 +112,6 @@ fn a_pending_receipt_never_spawns_makepkg_and_settles_interrupted() {
         "mkfifo must create the log hold"
     );
 
-    std::env::set_var("GSA_STATE_DIR", ws.join("state"));
-    std::env::set_var("GSA_BUILD_DIR", ws.join("cache"));
-    std::env::set_var(
-        "PATH",
-        format!(
-            "{}:{}",
-            ws.join("bin").display(),
-            std::env::var("PATH").unwrap()
-        ),
-    );
-    std::env::set_current_dir(&ws).unwrap();
     // Install the receipt handlers BEFORE any signal can be sent: a default
     // disposition SIGTERM would take the test harness with it.
     signals::install_receipt_handlers();

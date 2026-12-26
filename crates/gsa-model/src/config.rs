@@ -1204,37 +1204,37 @@ mod tests {
         );
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn whitespace_gsa_conf_is_treated_as_unset() {
-        let dir = std::env::temp_dir().join(format!("gsa-conf-ws-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-conf-ws-{}", std::process::id()))
+        });
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("GSA_CONF", "   ");
+            cmd.env("GSA_CONF_DIR", &dir);
+        }) {
+            return;
+        }
         std::fs::create_dir_all(&dir).unwrap();
-        let prev_conf = std::env::var_os("GSA_CONF");
-        let prev_dir = std::env::var_os("GSA_CONF_DIR");
-        std::env::set_var("GSA_CONF", "   ");
-        std::env::set_var("GSA_CONF_DIR", &dir);
         let loaded = load();
-        match prev_conf {
-            Some(v) => std::env::set_var("GSA_CONF", v),
-            None => std::env::remove_var("GSA_CONF"),
-        }
-        match prev_dir {
-            Some(v) => std::env::set_var("GSA_CONF_DIR", v),
-            None => std::env::remove_var("GSA_CONF_DIR"),
-        }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(loaded.is_ok(), "whitespace GSA_CONF failed: {loaded:?}");
     }
 
     #[test]
     fn resolve_srcdest_checked_surfaces_missing_explicit_conf() {
-        let prev_conf = std::env::var_os("GSA_CONF");
-        std::env::set_var("GSA_CONF", "/nonexistent-gsa-conf-for-test.conf");
-        let res = resolve_srcdest_checked();
-        match prev_conf {
-            Some(v) => std::env::set_var("GSA_CONF", v),
-            None => std::env::remove_var("GSA_CONF"),
+        if run_with_env(|cmd| {
+            cmd.env("GSA_CONF", "/nonexistent-gsa-conf-for-test.conf");
+        }) {
+            return;
         }
+        let res = resolve_srcdest_checked();
         assert!(res.is_err(), "expected error on missing GSA_CONF: {res:?}");
     }
 }

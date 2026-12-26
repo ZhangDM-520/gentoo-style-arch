@@ -55,6 +55,9 @@ fn mirrors_fixture(name: &str) -> (common::Fixture, std::path::PathBuf, std::pat
 
 #[test]
 fn a_missing_twin_is_linked_only_when_applied() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, canonical, twin) = mirrors_fixture("mirrors-dangling");
     assert!(!canonical.exists() && !twin.exists());
 
@@ -94,6 +97,9 @@ fn a_missing_twin_is_linked_only_when_applied() {
 
 #[test]
 fn a_populated_non_git_directory_is_skipped_never_replaced() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, canonical, twin) = mirrors_fixture("mirrors-nongit");
     std::fs::create_dir_all(&canonical).unwrap();
     std::fs::write(canonical.join("keep.txt"), "hand-made tree\n").unwrap();
@@ -122,6 +128,9 @@ fn a_populated_non_git_directory_is_skipped_never_replaced() {
 
 #[test]
 fn canonical_origin_repair_is_planned_then_applied() {
+    if common::isolate_layout() {
+        return;
+    }
     let (fx, canonical, twin) = mirrors_fixture("mirrors-repair");
     std::fs::create_dir_all(&canonical).unwrap();
     git(&canonical, &["init"]);

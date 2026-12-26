@@ -95,7 +95,7 @@ struct StatVfs {
     _spare: [u32; 6],
 }
 
-extern "C" {
+unsafe extern "C" {
     fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32;
 }
 
@@ -1162,21 +1162,26 @@ mod tests {
         );
     }
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
+
     #[test]
     fn disk_floor_reports_free_space_and_gates() {
-        let dir = scratch("floor");
-        assert!(
-            disk_free_gib(&dir).is_some(),
-            "statvfs must answer on a real dir"
-        );
-        // A floor no filesystem can fail below (0 GiB) never blocks.
-        std::env::set_var("_GSA_DISK_FLOOR_GIB", "0");
-        assert!(disk_floor_ok(&dir));
-        // A floor above any plausible free space pauses prefetch.
-        std::env::set_var("_GSA_DISK_FLOOR_GIB", "1048576");
-        assert!(!disk_floor_ok(&dir));
-        std::env::remove_var("_GSA_DISK_FLOOR_GIB");
-        std::fs::remove_dir_all(&dir).ok();
+        for (floor, ok) in [("0", true), ("1048576", false)] {
+            if !run_with_env(|cmd| {
+                cmd.env("_GSA_DISK_FLOOR_GIB", floor);
+            }) {
+                if std::env::var("_GSA_DISK_FLOOR_GIB").as_deref() != Ok(floor) {
+                    continue;
+                }
+                let dir = scratch("floor");
+                assert!(disk_free_gib(&dir).is_some());
+                assert_eq!(disk_floor_ok(&dir), ok);
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
     }
 
     #[test]
@@ -1290,43 +1295,24 @@ mod tests {
 
     #[test]
     fn verifysource_command_absolutizes_srcdest_and_overrides_inherited_env() {
-        struct EnvGuard {
-            vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        let dir = isolated_root(|| scratch("srcdest-env"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("HOME", dir.join("home"));
+            cmd.env("GSA_CONF", dir.join("gsa.conf"));
+            cmd.env("GSA_BUILD_DIR", dir.join("cache"));
+            cmd.env("SRCDEST", "/tmp/inherited-fetch-leak");
+        }) {
+            return;
         }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                for (k, v) in self.vars.drain(..) {
-                    match v {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-
-        let dir = scratch("srcdest-env");
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let conf = dir.join("gsa.conf");
         std::fs::write(&conf, "srcdest = rel-fetch-src\n").unwrap();
 
-        let _guard = EnvGuard {
-            vars: vec![
-                ("GSA_CONF", std::env::var_os("GSA_CONF")),
-                ("HOME", std::env::var_os("HOME")),
-                ("SRCDEST", std::env::var_os("SRCDEST")),
-                ("GSA_BUILD_DIR", std::env::var_os("GSA_BUILD_DIR")),
-            ],
-        };
-        std::env::set_var("HOME", &home);
-        std::env::set_var("GSA_CONF", &conf);
-        std::env::set_var("GSA_BUILD_DIR", dir.join("cache"));
-        std::env::set_var("SRCDEST", "/tmp/inherited-fetch-leak");
-
         let cmd_set = verifysource_command(&dir).expect("layout resolves");
         std::fs::write(&conf, "# unset\n").unwrap();
         let cmd_home_default = verifysource_command(&dir).expect("layout resolves");
-        drop(_guard);
 
         let expected = std::path::absolute("rel-fetch-src").unwrap();
         let src_val = cmd_set
@@ -1352,7 +1338,15 @@ mod tests {
 
     #[test]
     fn setup_error_fails_fast_without_transport_sleep_and_keeps_diagnostic() {
-        let dir = scratch("setup-fail-fast");
+        let dir = isolated_root(|| scratch("setup-fail-fast"));
+        if run_with_env(|cmd| {
+            cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir);
+            cmd.env("GSA_CONF", dir.join("gsa.conf"));
+            cmd.env("GSA_BUILD_DIR", dir.join("bad-build-file"));
+            cmd.env("_GSA_FETCH_RETRY_S", "0");
+        }) {
+            return;
+        }
         let recipe = dir.join("packages/git/demo");
         std::fs::create_dir_all(&recipe).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
@@ -1375,28 +1369,8 @@ mod tests {
         std::fs::write(&bad_build, "not-a-dir").unwrap();
         let conf = dir.join("gsa.conf");
         std::fs::write(&conf, "# valid conf\n").unwrap();
-        let saved_conf = std::env::var_os("GSA_CONF");
-        let saved_build = std::env::var_os("GSA_BUILD_DIR");
-        let saved_delay = std::env::var_os("_GSA_FETCH_RETRY_S");
-        std::env::set_var("GSA_CONF", &conf);
-        std::env::set_var("GSA_BUILD_DIR", &bad_build);
-        std::env::set_var("_GSA_FETCH_RETRY_S", "0");
-
         let mut err = Vec::new();
         let result = fetch_recipe("demo", &dir, &mut err);
-
-        match saved_conf {
-            Some(v) => std::env::set_var("GSA_CONF", v),
-            None => std::env::remove_var("GSA_CONF"),
-        }
-        match saved_build {
-            Some(v) => std::env::set_var("GSA_BUILD_DIR", v),
-            None => std::env::remove_var("GSA_BUILD_DIR"),
-        }
-        match saved_delay {
-            Some(v) => std::env::set_var("_GSA_FETCH_RETRY_S", v),
-            None => std::env::remove_var("_GSA_FETCH_RETRY_S"),
-        }
 
         let text = String::from_utf8_lossy(&err);
         let attempt_count = text.matches("attempt ").count();

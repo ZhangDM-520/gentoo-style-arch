@@ -9,6 +9,11 @@ use gsa_model::config::{
 };
 use std::path::PathBuf;
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/isolated-env.rs"
+));
+
 fn cfg(build_dir: Option<&str>) -> GsaConfig {
     GsaConfig {
         build_dir: build_dir.map(PathBuf::from),
@@ -18,34 +23,39 @@ fn cfg(build_dir: Option<&str>) -> GsaConfig {
 
 #[test]
 fn precedence_is_override_then_env_then_config() {
-    std::env::remove_var("GSA_BUILD_DIR");
+    for value in [None, Some("  "), Some("/env/tree")] {
+        if run_with_env(|cmd| match value {
+            Some(value) => {
+                cmd.env("GSA_BUILD_DIR", value);
+            }
+            None => {
+                cmd.env_remove("GSA_BUILD_DIR");
+            }
+        }) || std::env::var("GSA_BUILD_DIR").ok().as_deref() != value
+        {
+            continue;
+        }
+        assert_default_and_config(value);
+    }
+}
 
-    // The built-in rung: the build user's ~/.cache/gsa, labelled as such.
-    let (root, source) = build_root_with_source(&cfg(None)).unwrap();
-    assert_eq!(
-        root,
-        gsa_model::config::build_user_home()
-            .unwrap()
-            .join(".cache")
-            .join("gsa")
-    );
-    assert_eq!(source, "the built-in default");
-
+fn assert_default_and_config(value: Option<&str>) {
     let (root, source) = build_root_with_source(&cfg(Some("/conf/tree"))).unwrap();
-    assert_eq!(root, PathBuf::from("/conf/tree"));
-    assert_eq!(source, "gsa.conf build_dir");
-
-    std::env::set_var("GSA_BUILD_DIR", "/env/tree");
-    let (root, source) = build_root_with_source(&cfg(Some("/conf/tree"))).unwrap();
+    if value != Some("/env/tree") {
+        assert_eq!(root, PathBuf::from("/conf/tree"));
+        assert_eq!(source, "gsa.conf build_dir");
+        let (root, source) = build_root_with_source(&cfg(None)).unwrap();
+        assert_eq!(
+            root,
+            gsa_model::config::build_user_home()
+                .unwrap()
+                .join(".cache/gsa")
+        );
+        assert_eq!(source, "the built-in default");
+        return;
+    }
     assert_eq!(root, PathBuf::from("/env/tree"));
     assert_eq!(source, "GSA_BUILD_DIR");
-    // A blank environment value is unset: the config rung answers again.
-    std::env::set_var("GSA_BUILD_DIR", "  ");
-    let (root, source) = build_root_with_source(&cfg(Some("/conf/tree"))).unwrap();
-    assert_eq!(root, PathBuf::from("/conf/tree"));
-    assert_eq!(source, "gsa.conf build_dir");
-    std::env::set_var("GSA_BUILD_DIR", "/env/tree");
-
     set_build_root_override(PathBuf::from("/chosen/tree"));
     assert_eq!(
         build_root(&cfg(Some("/conf/tree"))).unwrap(),
@@ -59,6 +69,4 @@ fn precedence_is_override_then_env_then_config() {
         build_root_with_source(&cfg(None)).unwrap().1,
         "this run's choice"
     );
-
-    std::env::remove_var("GSA_BUILD_DIR");
 }

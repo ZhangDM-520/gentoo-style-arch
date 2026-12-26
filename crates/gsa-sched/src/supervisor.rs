@@ -756,6 +756,9 @@ fn spawn_lane(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    if let Some(root) = gsa_model::config::build_root_override() {
+        cmd.env("GSA_BUILD_DIR", root);
+    }
     if accounting {
         cmd.env(resources::ACCOUNT_ENV, "1").stdin(Stdio::piped());
     }

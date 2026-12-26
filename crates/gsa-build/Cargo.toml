@@ -2,6 +2,7 @@
 name = "gsa-build"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "makepkg orchestration: lane child entry, makepkg argv/env contract, prune strength 1, the PACMAN shim"
 

@@ -51,7 +51,7 @@ pub enum TxnOutcome {
     SudoLost,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn flock(fd: i32, op: i32) -> i32;
 }
 

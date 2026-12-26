@@ -540,48 +540,41 @@ pub fn lane_result_path(run_dir: &Path, pkg: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// Env-mutating tests serialize: `GSA_CONF`/`GSA_STATE_DIR` are
-    /// process-global.
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/isolated-env.rs"
+    ));
 
     #[test]
     fn lane_state_dir_follows_the_j3_precedence() {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = std::env::temp_dir().join(format!("gsa-lane-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = isolated_root(|| {
+            std::env::temp_dir().join(format!("gsa-lane-test-{}", std::process::id()))
+        });
         let conf = dir.join("gsa.conf");
         let state = dir.join("state");
-        std::fs::write(&conf, format!("state_dir = {}\n", state.display())).unwrap();
-        let saved_conf = std::env::var("GSA_CONF").ok();
-        let saved_state = std::env::var("GSA_STATE_DIR").ok();
-        std::env::set_var("GSA_CONF", &conf);
-        std::env::remove_var("GSA_STATE_DIR");
-        // Without the supervisor's export, the gsa.conf layer decides
-        // (§J.3) — never a hard-coded `/var/lib/gsa`.
-        let from_conf = lane_state_dir();
-        // The supervisor's GSA_STATE_DIR export stays above the config.
-        std::env::set_var("GSA_STATE_DIR", "/from-env");
-        let from_env = lane_state_dir();
-        // Restoration keeps the process-global env as it was found, before
-        // any assertion can panic.
-        match saved_conf {
-            Some(v) => std::env::set_var("GSA_CONF", v),
-            None => std::env::remove_var("GSA_CONF"),
+        for exported in [false, true] {
+            if run_with_env(|cmd| {
+                cmd.env("_GSA_ISOLATED_TEST_ROOT", &dir)
+                    .env("GSA_CONF", &conf);
+                if exported {
+                    cmd.env("GSA_STATE_DIR", "/from-env");
+                } else {
+                    cmd.env_remove("GSA_STATE_DIR");
+                }
+            }) || std::env::var_os("GSA_STATE_DIR").is_some() != exported
+            {
+                continue;
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&conf, format!("state_dir = {}\n", state.display())).unwrap();
+            let expected = if exported {
+                PathBuf::from("/from-env")
+            } else {
+                state.clone()
+            };
+            assert_eq!(lane_state_dir().unwrap(), expected);
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        match saved_state {
-            Some(v) => std::env::set_var("GSA_STATE_DIR", v),
-            None => std::env::remove_var("GSA_STATE_DIR"),
-        }
-        assert_eq!(
-            from_conf.unwrap(),
-            state,
-            "the gsa.conf state_dir layer must decide when GSA_STATE_DIR is unset"
-        );
-        assert_eq!(from_env.unwrap(), PathBuf::from("/from-env"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
